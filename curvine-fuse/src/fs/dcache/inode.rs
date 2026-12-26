@@ -113,6 +113,13 @@ pub struct Inode {
     #[serde(default)]
     pub master_id: Option<i64>,
 
+    /// Cached mount / bind-view id under which this FUSE node was materialized.
+    ///
+    /// Scopes backend-id deduplication (hard links) to a single mount/view so
+    /// bind views with different access policies never share a FUSE node (#2904).
+    #[serde(default)]
+    pub mount_id: Option<u32>,
+
     /// Lower bound for `mtime`/`ctime` applied to backend status refreshes.
     ///
     /// A deferred unlink (last name of an open file) only updates the parent

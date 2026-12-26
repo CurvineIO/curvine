@@ -40,8 +40,33 @@ pub struct UnlinkRollback {
     pub repointed: bool,
 }
 
+/// Result of resolving a dentry's mount scope against the cached mount table.
+///
+/// Distinguishes a cleanly resolved unmounted path (`Resolved(None)`) from a
+/// path resolution failure (`Unresolved`, e.g. evicted ancestor) so lookups
+/// fail closed instead of merging unrelated entries under `None == None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountScope {
+    Resolved(Option<u32>),
+    Unresolved,
+}
+
+impl MountScope {
+    fn mount_id(self) -> Option<u32> {
+        match self {
+            Self::Resolved(id) => id,
+            Self::Unresolved => None,
+        }
+    }
+}
+
 pub struct DirTree {
     inodes: FastHashMap<u64, Inode>,
+    /// Secondary lookup index `(mount_id, backend_id) -> fuse_ino` for non-dir
+    /// inodes whose FUSE ino had to be allocated synthetically (e.g. a bind view
+    /// whose backend id was already claimed by another view). Empty when no
+    /// cross-view aliases exist.
+    mount_aliases: FastHashMap<(u32, i64), u64>,
     id_creator: AtomicCounter,
     conf: FuseConf,
     cache_ttl: u64,
@@ -52,6 +77,7 @@ impl DirTree {
         let cache_ttl = conf.node_cache_ttl.as_millis() as u64;
         let mut tree = Self {
             inodes: FastHashMap::default(),
+            mount_aliases: FastHashMap::default(),
             id_creator: AtomicCounter::new((i64::MAX / 2) as u64),
             conf,
             cache_ttl,
@@ -164,7 +190,52 @@ impl DirTree {
     }
 
     fn remove_inode(&mut self, ino: u64) {
-        self.inodes.remove(&ino);
+        if let Some(inode) = self.inodes.remove(&ino) {
+            if let (Some(mid), Some(bid)) = (inode.mount_id, inode.master_id) {
+                if ino != bid as u64 && self.mount_aliases.get(&(mid, bid)) == Some(&ino) {
+                    self.mount_aliases.remove(&(mid, bid));
+                }
+            }
+        }
+    }
+
+    fn index_mount_alias(&mut self, ino: u64) {
+        if let Some(inode) = self.inodes.get(&ino) {
+            if !inode.is_dir {
+                if let (Some(mid), Some(bid)) = (inode.mount_id, inode.master_id) {
+                    if bid > FUSE_ROOT_ID as i64 && ino != bid as u64 {
+                        self.mount_aliases.insert((mid, bid), ino);
+                    }
+                }
+            }
+        }
+    }
+
+    fn find_backend_ino(&self, status: &FileStatus, scope: MountScope) -> Option<u64> {
+        // Directories cannot be hard-linked in POSIX; two directory dentries
+        // with the same backend id are bind-view aliases and must keep distinct
+        // FUSE nodes so path-based policy checks never cross views (#2904).
+        if status.is_dir || status.id <= FUSE_ROOT_ID as i64 {
+            return None;
+        }
+        let MountScope::Resolved(mount_id) = scope else {
+            return None;
+        };
+        if let Some(inode) = self.get_inode(status.id as u64, None) {
+            if !inode.is_dir && inode.mount_id == mount_id {
+                return Some(inode.ino);
+            }
+        }
+        if let Some(mid) = mount_id {
+            if let Some(&alias_ino) = self.mount_aliases.get(&(mid, status.id)) {
+                if let Some(inode) = self.get_inode(alias_ino, None) {
+                    if !inode.is_dir && inode.mount_id == Some(mid) {
+                        return Some(inode.ino);
+                    }
+                }
+            }
+        }
+        None
     }
 
     fn validate_backend_id(cv_id: i64) -> FuseResult<()> {
@@ -208,6 +279,17 @@ impl DirTree {
         status: FileStatus,
         bump_kref: bool,
     ) -> FuseResult<&mut Inode> {
+        self.lookup_in_mount(parent, name, status, bump_kref, MountScope::Resolved(None))
+    }
+
+    pub fn lookup_in_mount(
+        &mut self,
+        parent: u64,
+        name: &str,
+        status: FileStatus,
+        bump_kref: bool,
+        scope: MountScope,
+    ) -> FuseResult<&mut Inode> {
         Self::validate_backend_id(status.id)?;
         // Resolve the parent directory before any mutation. `lookup` bumps `n_lookup` for the
         // child, and callers that batch lookups (READDIRPLUS) bail out on the first error: a
@@ -230,17 +312,18 @@ impl DirTree {
                 if bump_kref {
                     inode.add_lookup(1);
                 }
+                if inode.mount_id.is_none() {
+                    if let MountScope::Resolved(mid) = scope {
+                        inode.mount_id = mid;
+                    }
+                }
                 inode.update_status(status);
                 inode.ino
             }
 
             None => {
                 // Resolve by server-id without holding a borrow across mutation.
-                let existing_ino = if status.id > FUSE_ROOT_ID as i64 {
-                    self.get_inode(status.id as u64, None).map(|i| i.ino)
-                } else {
-                    None
-                };
+                let existing_ino = self.find_backend_ino(&status, scope);
 
                 match existing_ino {
                     Some(ino) => {
@@ -265,17 +348,21 @@ impl DirTree {
 
                     // Path C: brand-new inode.
                     None => {
-                        let ino = self.next_id(status.id)?;
+                        let backend_id = status.id;
+                        let ino = self.next_id(backend_id)?;
                         // Real LOOKUP / READDIRPLUS take a kernel lookup ref
                         // (n_lookup=1); plain READDIR takes none (n_lookup=0).
                         let n_lookup = if bump_kref { 1 } else { 0 };
-                        let inode = Inode::with_status(ino, parent, name, status, n_lookup);
+                        let mut inode = Inode::with_status(ino, parent, name, status, n_lookup);
+                        inode.mount_id = scope.mount_id();
                         self.inodes.insert(ino, inode);
                         ino
                     }
                 }
             }
         };
+
+        self.index_mount_alias(ino);
 
         // Link child name under parent directory.
         let dir = self.get_dir_mut_check(parent)?;
@@ -318,17 +405,22 @@ impl DirTree {
         name: &str,
         status: &FileStatus,
     ) -> FuseResult<FileStatus> {
+        self.preview_lookup_status_in_mount(parent, name, status, MountScope::Resolved(None))
+    }
+
+    pub fn preview_lookup_status_in_mount(
+        &self,
+        parent: u64,
+        name: &str,
+        status: &FileStatus,
+        scope: MountScope,
+    ) -> FuseResult<FileStatus> {
         Self::validate_backend_id(status.id)?;
         self.get_dir_check(parent)?;
 
-        let existing_ino = self.get_ino(parent, Some(name)).or_else(|| {
-            if status.id > FUSE_ROOT_ID as i64 {
-                self.get_inode(status.id as u64, None)
-                    .map(|inode| inode.ino)
-            } else {
-                None
-            }
-        });
+        let existing_ino = self
+            .get_ino(parent, Some(name))
+            .or_else(|| self.find_backend_ino(status, scope));
 
         if let Some(ino) = existing_ino {
             let inode = self.get_inode_check(ino, None)?;
@@ -446,6 +538,14 @@ impl DirTree {
         self.inodes
             .iter()
             .filter(|(_, inode)| inode.status.is_dir)
+            .map(|(ino, _)| *ino)
+            .collect()
+    }
+
+    pub fn cached_dir_inos_in_mount(&self, mount_id: Option<u32>) -> Vec<u64> {
+        self.inodes
+            .iter()
+            .filter(|(_, inode)| inode.status.is_dir && inode.mount_id == mount_id)
             .map(|(ino, _)| *ino)
             .collect()
     }
@@ -770,9 +870,19 @@ impl DirTree {
         if master_id <= 0 {
             return;
         }
-        if let Some(inode) = self.inodes.get_mut(&ino) {
+        let stale_key = if let Some(inode) = self.inodes.get_mut(&ino) {
+            let old = inode.mount_id.zip(inode.master_id);
             inode.master_id = Some(master_id);
+            old
+        } else {
+            return;
+        };
+        if let Some((mid, old_bid)) = stale_key {
+            if old_bid != master_id && self.mount_aliases.get(&(mid, old_bid)) == Some(&ino) {
+                self.mount_aliases.remove(&(mid, old_bid));
+            }
         }
+        self.index_mount_alias(ino);
     }
 
     pub fn persist(&self, writer: &mut StateWriter) -> FuseResult<()> {
@@ -791,9 +901,12 @@ impl DirTree {
 
         let inodes_count = reader.read_len()?;
         self.inodes.reserve(inodes_count as usize);
+        self.mount_aliases.clear();
         for _ in 0..inodes_count {
             let inode: Inode = reader.read_struct()?;
-            self.inodes.insert(inode.ino, inode);
+            let ino = inode.ino;
+            self.inodes.insert(ino, inode);
+            self.index_mount_alias(ino);
         }
 
         Ok(())
@@ -1894,7 +2007,7 @@ mod test {
 
 #[cfg(test)]
 mod preview_tests {
-    use super::DirTree;
+    use super::{DirTree, Inode, MountScope};
     use crate::FUSE_ROOT_ID;
     use curvine_config::FuseConf;
     use curvine_model::FileStatus;
@@ -1946,5 +2059,355 @@ mod preview_tests {
 
         assert!(tree.get_inode(FUSE_ROOT_ID, Some("entry")).is_none());
         assert!(tree.get_inode(300, None).is_none());
+    }
+
+    #[test]
+    fn directory_aliases_with_same_backend_id_get_distinct_fuse_nodes() {
+        let mut tree = DirTree::new(FuseConf::default());
+
+        let ro_ino = tree
+            .lookup_in_mount(
+                FUSE_ROOT_ID,
+                "ro",
+                FileStatus::with_name(1005, "ro".to_string(), true),
+                true,
+                MountScope::Resolved(Some(2)),
+            )
+            .unwrap()
+            .ino;
+        let rw_ino = tree
+            .lookup_in_mount(
+                FUSE_ROOT_ID,
+                "rw",
+                FileStatus::with_name(1005, "rw".to_string(), true),
+                true,
+                MountScope::Resolved(Some(3)),
+            )
+            .unwrap()
+            .ino;
+
+        assert_ne!(
+            ro_ino, rw_ino,
+            "bind-view directory roots must not share a node"
+        );
+        assert_eq!(tree.get_path(ro_ino).unwrap().full_path(), "/ro");
+        assert_eq!(tree.get_path(rw_ino).unwrap().full_path(), "/rw");
+
+        // Even without cached mount ids, two directory dentries sharing a
+        // backend id must never merge (POSIX forbids directory hard links).
+        let a_ino = tree
+            .lookup(
+                FUSE_ROOT_ID,
+                "dir_a",
+                FileStatus::with_name(2005, "dir_a".to_string(), true),
+                true,
+            )
+            .unwrap()
+            .ino;
+        let b_ino = tree
+            .lookup(
+                FUSE_ROOT_ID,
+                "dir_b",
+                FileStatus::with_name(2005, "dir_b".to_string(), true),
+                true,
+            )
+            .unwrap()
+            .ino;
+        assert_ne!(a_ino, b_ino);
+        assert_eq!(tree.get_path(a_ino).unwrap().full_path(), "/dir_a");
+        assert_eq!(tree.get_path(b_ino).unwrap().full_path(), "/dir_b");
+    }
+
+    #[test]
+    fn files_in_different_mounts_do_not_merge_while_same_mount_hardlinks_do() {
+        let mut tree = DirTree::new(FuseConf::default());
+
+        let ro_dir = tree
+            .lookup_in_mount(
+                FUSE_ROOT_ID,
+                "ro",
+                FileStatus::with_name(1005, "ro".to_string(), true),
+                true,
+                MountScope::Resolved(Some(2)),
+            )
+            .unwrap()
+            .ino;
+        let rw_dir = tree
+            .lookup_in_mount(
+                FUSE_ROOT_ID,
+                "rw",
+                FileStatus::with_name(1005, "rw".to_string(), true),
+                true,
+                MountScope::Resolved(Some(3)),
+            )
+            .unwrap()
+            .ino;
+
+        let ro_file = tree
+            .lookup_in_mount(
+                ro_dir,
+                "f",
+                FileStatus::with_name(1007, "f".to_string(), false),
+                true,
+                MountScope::Resolved(Some(2)),
+            )
+            .unwrap()
+            .ino;
+        let rw_file = tree
+            .lookup_in_mount(
+                rw_dir,
+                "f",
+                FileStatus::with_name(1007, "f".to_string(), false),
+                true,
+                MountScope::Resolved(Some(3)),
+            )
+            .unwrap()
+            .ino;
+
+        assert_ne!(
+            ro_file, rw_file,
+            "files under different bind views must not share a FUSE node"
+        );
+        assert_eq!(tree.get_path(ro_file).unwrap().full_path(), "/ro/f");
+        assert_eq!(tree.get_path(rw_file).unwrap().full_path(), "/rw/f");
+
+        // A hard link inside the second view must still share that view's FUSE
+        // node via the mount-scoped alias index, without touching the first view.
+        let rw_hardlink = tree
+            .lookup_in_mount(
+                rw_dir,
+                "f_link",
+                FileStatus::with_name(1007, "f_link".to_string(), false),
+                true,
+                MountScope::Resolved(Some(3)),
+            )
+            .unwrap()
+            .ino;
+        assert_eq!(rw_hardlink, rw_file);
+        assert_eq!(tree.get_path(ro_file).unwrap().full_path(), "/ro/f");
+
+        // Preflight agrees with mount isolation: a deleted file in `ro` does
+        // not reject a lookup of the same backend id in `rw`.
+        tree.unlink(ro_dir, "f", true).unwrap();
+        assert!(tree
+            .preview_lookup_status_in_mount(
+                rw_dir,
+                "f_other",
+                &FileStatus::with_name(1007, "f_other".to_string(), false),
+                MountScope::Resolved(Some(3)),
+            )
+            .is_ok());
+    }
+
+    #[test]
+    fn restore_rebuilds_mount_alias_index() {
+        use curvine_fs_api::{StateReader, StateWriter};
+
+        let mut tree = DirTree::new(FuseConf::default());
+        let ro_dir = tree
+            .lookup_in_mount(
+                FUSE_ROOT_ID,
+                "ro",
+                FileStatus::with_name(1005, "ro".to_string(), true),
+                true,
+                MountScope::Resolved(Some(2)),
+            )
+            .unwrap()
+            .ino;
+        let rw_dir = tree
+            .lookup_in_mount(
+                FUSE_ROOT_ID,
+                "rw",
+                FileStatus::with_name(1005, "rw".to_string(), true),
+                true,
+                MountScope::Resolved(Some(3)),
+            )
+            .unwrap()
+            .ino;
+        let _ro_f = tree
+            .lookup_in_mount(
+                ro_dir,
+                "f",
+                FileStatus::with_name(1007, "f".to_string(), false),
+                true,
+                MountScope::Resolved(Some(2)),
+            )
+            .unwrap()
+            .ino;
+        let rw_f = tree
+            .lookup_in_mount(
+                rw_dir,
+                "f",
+                FileStatus::with_name(1007, "f".to_string(), false),
+                true,
+                MountScope::Resolved(Some(3)),
+            )
+            .unwrap()
+            .ino;
+
+        let path = std::env::temp_dir().join(format!(
+            "dir_tree_mount_alias_restore_{}_{:?}.state",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let path_str = path.to_str().unwrap();
+        let mut writer = StateWriter::new(path_str).unwrap();
+        tree.persist(&mut writer).unwrap();
+
+        let mut restored = DirTree::new(FuseConf::default());
+        let mut reader = StateReader::new(path_str).unwrap();
+        restored.restore(&mut reader).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        let rw_link = restored
+            .lookup_in_mount(
+                rw_dir,
+                "f_link",
+                FileStatus::with_name(1007, "f_link".to_string(), false),
+                true,
+                MountScope::Resolved(Some(3)),
+            )
+            .unwrap()
+            .ino;
+        assert_eq!(rw_link, rw_f);
+    }
+
+    #[test]
+    fn set_master_id_populates_mount_alias_index_for_colliding_synthetic_ino() {
+        let mut tree = DirTree::new(FuseConf::default());
+        let ro_dir = tree
+            .lookup_in_mount(
+                FUSE_ROOT_ID,
+                "ro",
+                FileStatus::with_name(1005, "ro".to_string(), true),
+                true,
+                MountScope::Resolved(Some(2)),
+            )
+            .unwrap()
+            .ino;
+        let rw_dir = tree
+            .lookup_in_mount(
+                FUSE_ROOT_ID,
+                "rw",
+                FileStatus::with_name(1005, "rw".to_string(), true),
+                true,
+                MountScope::Resolved(Some(3)),
+            )
+            .unwrap()
+            .ino;
+        let _ro_f = tree
+            .lookup_in_mount(
+                ro_dir,
+                "f",
+                FileStatus::with_name(1007, "f".to_string(), false),
+                true,
+                MountScope::Resolved(Some(2)),
+            )
+            .unwrap()
+            .ino;
+
+        // Simulate `fs_create` inserting a synthetic-ino entry before calling
+        // `set_master_id` with the authoritative backend id 1007.
+        let synth_status = FileStatus::with_name(0, "created".to_string(), false);
+        let rw_created = tree
+            .lookup_in_mount(
+                rw_dir,
+                "created",
+                synth_status,
+                true,
+                MountScope::Resolved(Some(3)),
+            )
+            .unwrap()
+            .ino;
+        assert_ne!(rw_created, 1007);
+        tree.set_master_id(rw_created, 1007);
+
+        // A hard-link lookup for backend id 1007 in the same view must find
+        // `rw_created` through the alias index populated by `set_master_id`.
+        let rw_link = tree
+            .lookup_in_mount(
+                rw_dir,
+                "created_link",
+                FileStatus::with_name(1007, "created_link".to_string(), false),
+                true,
+                MountScope::Resolved(Some(3)),
+            )
+            .unwrap()
+            .ino;
+        assert_eq!(rw_link, rw_created);
+    }
+
+    #[test]
+    fn pre_pr_inode_json_without_mount_id_decodes_and_backfills_on_path_a() {
+        let mut tree = DirTree::new(FuseConf::default());
+        let dir_ino = tree
+            .lookup_in_mount(
+                FUSE_ROOT_ID,
+                "ro",
+                FileStatus::with_name(1005, "ro".to_string(), true),
+                true,
+                MountScope::Resolved(Some(2)),
+            )
+            .unwrap()
+            .ino;
+        let file_ino = tree
+            .lookup_in_mount(
+                dir_ino,
+                "f",
+                FileStatus::with_name(1007, "f".to_string(), false),
+                true,
+                MountScope::Resolved(Some(2)),
+            )
+            .unwrap()
+            .ino;
+
+        // Serialize the inode and strip `mount_id` to match a pre-PR state file.
+        let mut json_val = serde_json::to_value(tree.get_inode(file_ino, None).unwrap()).unwrap();
+        json_val.as_object_mut().unwrap().remove("mount_id");
+        let legacy_inode: Inode = serde_json::from_value(json_val).unwrap();
+        assert_eq!(legacy_inode.mount_id, None);
+        tree.inodes.insert(file_ino, legacy_inode);
+
+        // Path A lookup with resolved mount id back-fills `mount_id`.
+        let refreshed = tree
+            .lookup_in_mount(
+                dir_ino,
+                "f",
+                FileStatus::with_name(1007, "f".to_string(), false),
+                true,
+                MountScope::Resolved(Some(2)),
+            )
+            .unwrap();
+        assert_eq!(refreshed.ino, file_ino);
+        assert_eq!(refreshed.mount_id, Some(2));
+    }
+
+    #[test]
+    fn unresolved_mount_scope_fails_closed_without_merging() {
+        let mut tree = DirTree::new(FuseConf::default());
+        let first = tree
+            .lookup_in_mount(
+                FUSE_ROOT_ID,
+                "a",
+                FileStatus::with_name(1009, "a".to_string(), false),
+                true,
+                MountScope::Resolved(None),
+            )
+            .unwrap()
+            .ino;
+        let second = tree
+            .lookup_in_mount(
+                FUSE_ROOT_ID,
+                "b",
+                FileStatus::with_name(1009, "b".to_string(), false),
+                true,
+                MountScope::Unresolved,
+            )
+            .unwrap()
+            .ino;
+        assert_ne!(
+            first, second,
+            "unresolved mount scope must fail closed rather than merging with unmounted nodes"
+        );
     }
 }
