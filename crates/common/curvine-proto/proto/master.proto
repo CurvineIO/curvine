@@ -543,3 +543,82 @@ message CreateLeaderSnapshotResponse {
     required string dir = 1;
     required uint64 cost_ms = 2;
 }
+
+// UFS replay status, skip and unskip (RpcCode UfsReplayStatus / UfsReplaySkip /
+// UfsReplayUnskip).
+//
+// Every field of these messages is `optional` or `repeated` on the wire. The
+// sender always sets the optional ones, except `UfsReplayOpProto.dst`,
+// `UfsReplayStatusProto.failing` and `UfsReplayEntryProto.error`, which are
+// absent when they do not apply. The receiver rejects a message without an
+// always-set field instead of reading the field as a default, with one
+// exception: a client built before `UfsReplaySkipRequest.force` existed does
+// not send it, so the master reads an absent one as `false`.
+message UfsReplayOpProto {
+    optional string kind = 1;
+    optional string path = 2;
+    // Rename destination.
+    optional string dst = 3;
+}
+
+message UfsReplayFailingProto {
+    optional uint64 index = 1;
+    optional uint64 failures = 2;
+    optional uint64 failing_for_ms = 3;
+    optional string error = 4;
+    repeated UfsReplayOpProto ops = 5;
+}
+
+message UfsReplayStatusProto {
+    optional uint64 applied = 1;
+    optional uint64 ufs_applied = 2;
+    optional bool stalled = 3;
+    optional bool is_leader = 4;
+    repeated uint64 skip_indexes = 5;
+    optional UfsReplayFailingProto failing = 6;
+}
+
+// One journal entry a skip request named, and what skipping it gives up.
+message UfsReplayEntryProto {
+    optional uint64 index = 1;
+    repeated UfsReplayOpProto ops = 2;
+    // Set when the entry could not be read or decoded; `ops` is then empty.
+    optional string error = 3;
+}
+
+message UfsReplayStatusRequest {
+}
+
+message UfsReplayStatusResponse {
+    optional UfsReplayStatusProto status = 1;
+}
+
+message UfsReplaySkipRequest {
+    // Journal indexes whose UFS side effects the replayer must not perform.
+    // The master rejects an empty list.
+    repeated uint64 indexes = 1;
+    // Unset or false: every index has to be the entry the replayer is failing
+    // on. True: any index that is still owed is accepted.
+    optional bool force = 2;
+}
+
+message UfsReplaySkipResponse {
+    optional UfsReplayStatusProto status = 1;
+    // The entries the request named, in ascending index order. A master that
+    // predates the field sends none.
+    repeated UfsReplayEntryProto entries = 2;
+}
+
+message UfsReplayUnskipRequest {
+    // Journal indexes whose skip registration is withdrawn. The master
+    // rejects an empty list.
+    repeated uint64 indexes = 1;
+}
+
+message UfsReplayUnskipResponse {
+    optional UfsReplayStatusProto status = 1;
+    // Registrations removed before the replayer used them.
+    repeated uint64 withdrawn = 2;
+    // Indexes that had no registration left.
+    repeated uint64 not_registered = 3;
+}
