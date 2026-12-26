@@ -36,7 +36,7 @@ use super::pg_compat::CancelHandle;
 use super::postgres_store::repeat_store_error;
 use super::SchedulingPriority;
 use super::{
-    FailedRequeuePage, FailedTaskScan, PostgresTransferStore, TransferPlanBatch,
+    FailedRequeuePage, FailedTaskScan, PostgresTransferStore, StaleTaskDeferral, TransferPlanBatch,
     TransferPlannedTasks, TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate,
 };
 
@@ -511,12 +511,13 @@ impl TransferStore for AsyncPostgresWorker {
         owner: &str,
         lease_epoch: u64,
         now_ms: i64,
-        limit: usize,
+        task_ids: &[String],
     ) -> FsResult<Vec<StaleTaskAttempt>> {
         let job_id = job_id.to_owned();
         let owner = owner.to_owned();
+        let task_ids = task_ids.to_vec();
         self.call(move |store| {
-            store.mark_stale_attempts(&job_id, run_id, &owner, lease_epoch, now_ms, limit)
+            store.mark_stale_attempts(&job_id, run_id, &owner, lease_epoch, now_ms, &task_ids)
         })
     }
 
@@ -623,6 +624,10 @@ impl TransferStore for AsyncPostgresWorker {
 
     fn update_task_report(&self, report: TransferTaskReport) -> FsResult<bool> {
         self.call(move |store| store.update_task_report(report))
+    }
+
+    fn defer_stale_task(&self, deferral: StaleTaskDeferral) -> FsResult<bool> {
+        self.call(move |store| store.defer_stale_task(deferral))
     }
 
     fn start_task_attempts(&self, starts: Vec<TaskAttemptStart>) -> Vec<FsResult<bool>> {

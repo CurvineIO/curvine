@@ -40,7 +40,7 @@ use url::Url;
 use super::task_result::{task_report_write, TaskReportWrite};
 use crate::transfer::{
     apply_task_report_progress, failed_task_can_retry, is_store_unavailable_error,
-    FailedRequeuePage, FailedTaskScan, TransferPlanBatch, TransferPlannedTasks,
+    FailedRequeuePage, FailedTaskScan, StaleTaskDeferral, TransferPlanBatch, TransferPlannedTasks,
     TransferRequeueUpdate, TransferStore, TransferTaskOutcome, TransferTaskStateUpdate,
 };
 
@@ -2215,11 +2215,10 @@ impl TransferStore for PostgresTransferStore {
         owner: &str,
         lease_epoch: u64,
         now_ms: i64,
-        limit: usize,
+        task_ids: &[String],
     ) -> FsResult<Vec<StaleTaskAttempt>> {
         let run_id_value = db_u64(run_id)?;
         let lease_epoch_value = db_u64(lease_epoch)?;
-        let limit = db_limit(limit)?;
         self.transaction(|tx| {
             // Locking the job row keeps this transaction, which locks several
             // task rows, ordered with batched reports and attempt starts.
@@ -2236,15 +2235,15 @@ impl TransferStore for PostgresTransferStore {
             if !owner_valid {
                 return Ok(Vec::new());
             }
+            // `task_ids` is one array parameter, so no placeholder batching
+            // is needed here.
             let rows = tx
                 .query(
                     "select record_json, spec_blob from transfer_tasks
-                     where job_id = $1 and run_id = $2 and state = 2
-                       and stale_deadline_at < $3
-                     order by stale_deadline_at asc
-                     limit $4
+                     where job_id = $1 and run_id = $2 and task_id = any($3)
+                       and state = 2 and stale_deadline_at < $4
                      for update",
-                    &[&job_id, &run_id_value, &now_ms, &limit],
+                    &[&job_id, &run_id_value, &task_ids, &now_ms],
                 )
                 .map_err(postgres_err)?;
             let mut stale = Vec::with_capacity(rows.len());
@@ -2613,6 +2612,49 @@ impl TransferStore for PostgresTransferStore {
             }
         }
         results
+    }
+
+    fn defer_stale_task(&self, deferral: StaleTaskDeferral) -> FsResult<bool> {
+        self.transaction(|tx| {
+            let Some(mut job) = select_job_by_id_for_update(tx, &deferral.job_id)? else {
+                return Ok(false);
+            };
+            if job.run_id != deferral.run_id {
+                return Ok(false);
+            }
+            let Some(mut task) = select_task_for_update(
+                tx,
+                &deferral.job_id,
+                deferral.run_id,
+                &deferral.task_id,
+                true,
+            )?
+            else {
+                return Ok(false);
+            };
+            if task.attempt_id != deferral.attempt_id
+                || task.worker_id != deferral.worker_id
+                || task.worker_session_id != deferral.worker_session_id
+                || task.state != TransferTaskState::Running
+            {
+                return Ok(false);
+            }
+            let previous_progress =
+                std::mem::replace(&mut task.progress, deferral.progress.clone());
+            task.stale_deadline_at = deferral.stale_deadline_at;
+            task.updated_at = deferral.now_ms;
+            // A deferral keeps the attempt's `last_report_at` and result intact.
+            update_task(tx, &task, false)?;
+            apply_task_report_progress(
+                &mut job.summary,
+                &previous_progress,
+                &task.progress,
+                deferral.now_ms,
+            );
+            job.updated_at = deferral.now_ms;
+            update_job(tx, &job)?;
+            Ok(true)
+        })
     }
 
     fn report_batch_size(&self) -> usize {

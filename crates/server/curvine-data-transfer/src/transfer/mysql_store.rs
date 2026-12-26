@@ -27,8 +27,9 @@ use super::sql_record::{job_record_json, task_record_json, SCHEMA_LOCK_WAIT_SECS
 
 use super::task_result::{task_report_write, TaskReportWrite};
 use crate::transfer::{
-    apply_task_report_progress, FailedTaskScan, TransferPlanBatch, TransferPlannedTasks,
-    TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate,
+    apply_task_report_progress, FailedTaskScan, StaleTaskDeferral, TransferPlanBatch,
+    TransferPlannedTasks, TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate,
+    STALE_TASK_ID_BATCH,
 };
 
 const SPEC_SCHEMA_VERSION: u64 = 5;
@@ -885,17 +886,20 @@ impl TransferStore for MysqlTransferStore {
         owner: &str,
         lease_epoch: u64,
         now_ms: i64,
-        limit: usize,
+        task_ids: &[String],
     ) -> FsResult<Vec<StaleTaskAttempt>> {
         let mut conn = self.conn()?;
         let mut tx = conn
             .start_transaction(TxOpts::default())
             .map_err(mysql_err)?;
+        // Lock the job row first so this transaction, which locks several task
+        // rows, is ordered with batched reports and attempt starts.
         let valid_owner: Option<u8> = tx
             .exec_first(
                 "select 1 from transfer_jobs
                  where job_id = :job_id and run_id = :run_id and owner = :owner
-                   and lease_epoch = :lease_epoch and lease_expire_at > :now_ms",
+                   and lease_epoch = :lease_epoch and lease_expire_at > :now_ms
+                 for update",
                 params! {
                     "job_id" => job_id,
                     "run_id" => run_id,
@@ -909,32 +913,36 @@ impl TransferStore for MysqlTransferStore {
             tx.commit().map_err(mysql_err)?;
             return Ok(Vec::new());
         }
-        let rows: Vec<TaskRow> = tx
-            .exec(
+        let mut stale = Vec::with_capacity(task_ids.len());
+        for batch in task_ids.chunks(STALE_TASK_ID_BATCH) {
+            let placeholders = vec!["?"; batch.len()].join(", ");
+            let sql = format!(
                 "select record_json, spec_blob, result_json from transfer_tasks
-                 where job_id = :job_id and run_id = :run_id and state = 2
-                   and stale_deadline_at < :now_ms
-                 order by stale_deadline_at asc
-                 limit :limit for update",
-                params! {
-                    "job_id" => job_id,
-                    "run_id" => run_id,
-                    "now_ms" => now_ms,
-                    "limit" => limit as u64,
-                },
-            )
-            .map_err(mysql_err)?;
-        let mut stale = Vec::with_capacity(rows.len());
-        for row in rows {
-            let mut task = decode_task(row)?;
-            task.result_json.clear();
-            task.state = TransferTaskState::Stale;
-            task.retry_count = task.retry_count.saturating_add(1);
-            task.progress.message = "task stale timeout".to_string();
-            task.progress.update_time = now_ms;
-            task.updated_at = now_ms;
-            exec_update_task(&mut tx, &task)?;
-            stale.push(StaleTaskAttempt { task });
+                 where job_id = ? and run_id = ? and state = 2
+                   and stale_deadline_at < ? and task_id in ({placeholders})
+                 for update"
+            );
+            let mut values = Vec::with_capacity(batch.len() + 3);
+            values.push(MysqlValue::from(job_id));
+            values.push(MysqlValue::from(run_id));
+            values.push(MysqlValue::from(now_ms));
+            for task_id in batch {
+                values.push(MysqlValue::from(task_id.as_str()));
+            }
+            let rows: Vec<TaskRow> = tx
+                .exec(sql.as_str(), Params::Positional(values))
+                .map_err(mysql_err)?;
+            for row in rows {
+                let mut task = decode_task(row)?;
+                task.result_json.clear();
+                task.state = TransferTaskState::Stale;
+                task.retry_count = task.retry_count.saturating_add(1);
+                task.progress.message = "task stale timeout".to_string();
+                task.progress.update_time = now_ms;
+                task.updated_at = now_ms;
+                exec_update_task(&mut tx, &task)?;
+                stale.push(StaleTaskAttempt { task });
+            }
         }
         tx.commit().map_err(mysql_err)?;
         Ok(stale)
@@ -1144,6 +1152,56 @@ impl TransferStore for MysqlTransferStore {
             job.summary.loaded_files = job.summary.loaded_files.saturating_add(1);
         }
         job.updated_at = report.now_ms;
+        exec_update_job(&mut tx, &job)?;
+        tx.commit().map_err(mysql_err)?;
+        Ok(true)
+    }
+
+    fn defer_stale_task(&self, deferral: StaleTaskDeferral) -> FsResult<bool> {
+        let mut conn = self.conn()?;
+        let mut tx = conn
+            .start_transaction(TxOpts::default())
+            .map_err(mysql_err)?;
+        let mut job = match select_job_by_id_for_update(&mut tx, &deferral.job_id)? {
+            Some(job) if job.run_id == deferral.run_id => job,
+            _ => {
+                tx.commit().map_err(mysql_err)?;
+                return Ok(false);
+            }
+        };
+        let mut task = match select_task_for_update(
+            &mut tx,
+            &deferral.job_id,
+            deferral.run_id,
+            &deferral.task_id,
+        )? {
+            Some(task) => task,
+            None => {
+                tx.commit().map_err(mysql_err)?;
+                return Ok(false);
+            }
+        };
+        if task.attempt_id != deferral.attempt_id
+            || task.worker_id != deferral.worker_id
+            || task.worker_session_id != deferral.worker_session_id
+            || task.state != TransferTaskState::Running
+        {
+            tx.commit().map_err(mysql_err)?;
+            return Ok(false);
+        }
+        let previous_progress = task.progress.clone();
+        task.progress = deferral.progress.clone();
+        task.stale_deadline_at = deferral.stale_deadline_at;
+        task.updated_at = deferral.now_ms;
+        // A deferral keeps the attempt's `last_report_at` and result intact.
+        exec_update_task_with_result(&mut tx, &task, None)?;
+        apply_task_report_progress(
+            &mut job.summary,
+            &previous_progress,
+            &task.progress,
+            deferral.now_ms,
+        );
+        job.updated_at = deferral.now_ms;
         exec_update_job(&mut tx, &job)?;
         tx.commit().map_err(mysql_err)?;
         Ok(true)
