@@ -179,6 +179,21 @@ where
 
     pub async fn run(&self) -> CommonResult<()> {
         self.conf.validate()?;
+        // Started before binding, so a server that cannot run them never takes the port.
+        #[cfg(all(feature = "compio-net", target_os = "linux"))]
+        let shards = match self.conf.network_backend {
+            NetworkBackend::Tokio => None,
+            NetworkBackend::Compio => match self.start_shards() {
+                Ok(shards) => Some(shards),
+                Err(e) => {
+                    return err_box!(
+                        "Rpc server [{}] cannot serve on Compio shards: {}",
+                        self.conf.name,
+                        e
+                    )
+                }
+            },
+        };
         let bind_addr = self.get_bind_addr();
         // Prefer a pre-bound listener from the test port reservation map.
         // This eliminates the TOCTOU race between port discovery and actual bind
@@ -202,15 +217,8 @@ where
         );
 
         #[cfg(all(feature = "compio-net", target_os = "linux"))]
-        if self.conf.network_backend == NetworkBackend::Compio {
-            match self.start_shards() {
-                Ok(shards) => return self.run_on_shards(listener, &bind_addr, shards).await,
-                // No connection has been accepted yet, so Tokio can take over.
-                Err(e) => warn!(
-                    "Rpc server [{}] cannot use the compio backend, using tokio: {}",
-                    self.conf.name, e
-                ),
-            }
+        if let Some(shards) = shards {
+            return self.run_on_shards(listener, &bind_addr, shards).await;
         }
 
         self.monitor.advance_running();

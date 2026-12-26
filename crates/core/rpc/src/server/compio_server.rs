@@ -300,14 +300,10 @@ mod tests {
 
     impl TestServer {
         fn start(conf: ServerConf) -> Self {
-            Self::start_service(conf, false)
-        }
-
-        fn start_service(conf: ServerConf, concurrent: bool) -> Self {
             let probe = Arc::new(Probe::default());
             let service = Service {
                 probe: probe.clone(),
-                concurrent,
+                concurrent: false,
             };
             let addr = format!("127.0.0.1:{}", conf.port).parse().unwrap();
             let server = Arc::new(RpcServer::new(conf, service));
@@ -643,25 +639,51 @@ mod tests {
         assert_closed(&mut client);
     }
 
-    #[test]
-    fn compio_startup_failure_falls_back_before_accepting_bytes() {
-        let mut conf = compio_conf();
-        // Passes validation but is outside every affinity mask.
-        conf.compio.cpus = vec![usize::MAX];
-        let server = TestServer::start(conf);
-        assert!(!server.server.serves_on_shards());
-
-        let mut client = server.connect();
-        assert!(call(&mut client, &request(ECHO, 1, b"x")).is_success());
+    /// The error `run` returns for a server that must not start.
+    fn startup_error(conf: ServerConf, service: Service) -> String {
+        let server = RpcServer::new(conf, service);
+        let run = async { tokio::time::timeout(WAIT, server.run()).await };
+        let result = server.clone_rt().block_on(run).expect("the server started");
+        result.unwrap_err().to_string()
     }
 
     #[test]
-    fn a_concurrent_service_stays_on_tokio() {
-        let server = TestServer::start_service(compio_conf(), true);
-        assert!(!server.server.serves_on_shards());
+    fn the_server_does_not_start_when_its_shards_cannot() {
+        let mut conf = compio_conf();
+        // Passes validation but is outside every affinity mask.
+        conf.compio.cpus = vec![usize::MAX];
+        let port = conf.port;
 
-        let mut client = server.connect();
-        assert!(call(&mut client, &request(ECHO, 1, b"x")).is_success());
+        let error = startup_error(conf, Service::default());
+
+        assert!(error.contains("cannot serve on Compio shards"), "{error}");
+        assert!(NetUtils::take_held_listener(port).is_some(), "it bound");
+    }
+
+    #[test]
+    fn a_concurrent_service_cannot_use_compio() {
+        let service = Service {
+            concurrent: true,
+            ..Default::default()
+        };
+
+        let error = startup_error(compio_conf(), service);
+
+        assert!(error.contains("dispatches concurrently"), "{error}");
+    }
+
+    #[test]
+    fn a_startup_failure_reaches_the_startup_listener() {
+        let mut conf = compio_conf();
+        conf.compio.cpus = vec![usize::MAX];
+        let server = RpcServer::new(conf, Service::default());
+        let rt = server.clone_rt();
+
+        let mut listener = server.start();
+
+        let started = async { tokio::time::timeout(WAIT, listener.wait_startup()).await };
+        let result = rt.block_on(started).expect("startup was never reported");
+        assert!(result.is_err());
     }
 
     #[test]
