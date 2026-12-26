@@ -29,13 +29,22 @@ use std::time::{SystemTime, UNIX_EPOCH};
 type ConfMutator = Arc<dyn Fn(&mut ClusterConf) + Send + Sync>;
 type WorkerConfMutator = Arc<dyn Fn(usize, &mut ClusterConf) + Send + Sync>;
 
+struct ActiveConfGuard(String);
+
+impl Drop for ActiveConfGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 #[derive(Clone)]
 pub struct Testing {
     pub ufs_path: String,
     pub master_num: u16,
     pub worker_num: u16,
-    // Absolute path to the active cluster configuration file for this Testing instance
-    active_cluster_conf_path: String,
+    // Shared cleanup guard so cloned Testing handles (such as Testing::default())
+    // keep the active cluster config file alive until the last owner drops.
+    active_conf_guard: Arc<ActiveConfGuard>,
     cluster_conf: ClusterConf,
     #[allow(clippy::type_complexity)]
     options: Option<ConfMutator>,
@@ -66,7 +75,7 @@ impl Testing {
     /// Start the cluster using the prepared configuration, and persist to active_cluster_conf.
     pub fn start_cluster(&self) -> CommonResult<Arc<MiniCluster>> {
         // Ensure parent dir exists
-        FileUtils::create_parent_dir(&self.active_cluster_conf_path, true)?;
+        FileUtils::create_parent_dir(self.active_conf_path(), true)?;
 
         // Prepare configuration (apply mutation if provided)
         let mut conf = self.cluster_conf.clone();
@@ -99,7 +108,7 @@ impl Testing {
         }
 
         // Save configuration file to active path
-        let mut file = LocalFile::with_write(&self.active_cluster_conf_path, true)?;
+        let mut file = LocalFile::with_write(self.active_conf_path(), true)?;
         let str = cluster.cluster_conf.to_pretty_toml()?;
         file.write_all(str.as_bytes())?;
         drop(file);
@@ -110,12 +119,12 @@ impl Testing {
 
     /// Read the active cluster configuration from the persisted path.
     pub fn get_active_cluster_conf(&self) -> CommonResult<ClusterConf> {
-        ClusterConf::from(self.active_cluster_conf_path.clone())
+        ClusterConf::from(self.active_conf_path())
     }
 
     /// Expose the active config file path.
     pub fn active_conf_path(&self) -> &str {
-        &self.active_cluster_conf_path
+        &self.active_conf_guard.0
     }
 
     pub fn get_unified_fs_with_rt(&self, rt: Arc<Runtime>) -> CommonResult<UnifiedFileSystem> {
@@ -157,12 +166,6 @@ impl Default for Testing {
                 testing
             })
             .clone()
-    }
-}
-
-impl Drop for Testing {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.active_cluster_conf_path);
     }
 }
 
@@ -255,7 +258,7 @@ impl TestingBuilder {
             ufs_path: ufs_path.clone_uri(),
             master_num: self.master_num,
             worker_num: self.worker_num,
-            active_cluster_conf_path,
+            active_conf_guard: Arc::new(ActiveConfGuard(active_cluster_conf_path)),
             cluster_conf: conf,
             options: self.options,
             worker_options: self.worker_options,
@@ -266,5 +269,32 @@ impl TestingBuilder {
 impl Testing {
     pub fn builder() -> TestingBuilder {
         TestingBuilder::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cloned_testing_keeps_active_conf_until_last_drop() {
+        let testing = Testing::builder().build().unwrap();
+        let conf_path = PathBuf::from(testing.active_conf_path());
+        std::fs::create_dir_all(conf_path.parent().unwrap()).unwrap();
+        std::fs::write(&conf_path, b"test = true\n").unwrap();
+
+        let cloned = testing.clone();
+        drop(testing);
+        assert!(
+            conf_path.exists(),
+            "dropping one clone must not delete shared active_cluster_conf_path"
+        );
+
+        drop(cloned);
+        assert!(
+            !conf_path.exists(),
+            "dropping the last Testing owner must clean up active_cluster_conf_path"
+        );
+        let _ = std::fs::remove_dir_all(conf_path.parent().unwrap());
     }
 }
