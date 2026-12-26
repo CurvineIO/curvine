@@ -24,7 +24,7 @@ pub use self::fs_client::FsClient;
 mod master_peer_rpc;
 
 mod handshake;
-pub use self::handshake::MasterHandshake;
+pub use self::handshake::{MasterContract, MasterHandshake};
 
 mod worker_breaker;
 pub use self::worker_breaker::{
