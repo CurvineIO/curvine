@@ -99,6 +99,21 @@ impl CurvineFileSystem {
         &self.fs_context.conf
     }
 
+    /// Record the local mount path this client session serves.
+    ///
+    /// Set by the FUSE mount point, which is the only component that knows a
+    /// local path; every client heartbeat then reports it so the master can
+    /// attribute the session to a mount (#2930). SDK and CLI sessions never
+    /// call it and keep reporting no mount point.
+    pub fn set_session_mount_point(&self, mount_point: impl Into<String>) {
+        self.fs_context.set_session_mount_point(mount_point);
+    }
+
+    /// Local mount path reported on the client heartbeat, if any.
+    pub fn session_mount_point(&self) -> Option<String> {
+        self.fs_context.session_mount_point()
+    }
+
     pub fn rpc_conf(&self) -> &ClientConf {
         self.fs_context.rpc_conf()
     }

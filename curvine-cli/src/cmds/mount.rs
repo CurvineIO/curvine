@@ -116,10 +116,11 @@ pub struct MountCommand {
 
     /// Skip the UFS reachability probe performed before mounting.
     ///
-    /// A `role`/`auto` S3 mount resolves its credential from the runtime environment of every
-    /// participant, which the host running `cv mount` usually does not have. Use this flag when the
-    /// mount identity only exists on the cluster side; UFS access failures then surface on the
-    /// first data access instead of at mount time.
+    /// A `role`/`auto` S3 mount or a `cosn.credentials.type=auto` COSN mount resolves its
+    /// credentials/configuration from the runtime environment of every participant, which the host
+    /// running `cv mount` usually does not have. Use this flag when the identity only exists on
+    /// the cluster side; UFS access failures then surface on the first data access instead of at
+    /// mount time.
     #[arg(long = "skip-ufs-probe", default_value_t = false)]
     skip_ufs_probe: bool,
 
@@ -316,7 +317,9 @@ impl MountCommand {
             let stored = fs.fs_client().get_mount_info(&cv_path).await?;
             fill_stored_read_verify_ufs(&mut mnt_opts, stored.as_ref());
         }
-        let environment_resolved = s3_uses_environment_credential(&mnt_opts.add_properties);
+        let s3_environment_credential = s3_uses_environment_credential(&mnt_opts.add_properties);
+        let cosn_environment_credential =
+            cosn_uses_environment_credential(&mnt_opts.add_properties);
         // A first fs_mode mount imports the UFS tree's metadata. The resync runs
         // as a transfer job on the cluster, under the cluster's UFS identity,
         // so it does not depend on what this host can reach.
@@ -327,10 +330,16 @@ impl MountCommand {
         if self.skip_ufs_probe {
             println!("│ ⏭️  UFS probe skipped (--skip-ufs-probe).");
         } else {
-            if environment_resolved {
+            if s3_environment_credential {
                 eprintln!(
                     "Warning: this mount resolves its S3 credential from the runtime environment of each participant.\n  \
                      The probe below uses this host's identity; if this host has no source identity the probe fails.\n  \
+                     Re-run with --skip-ufs-probe to mount without probing."
+                );
+            } else if cosn_environment_credential {
+                eprintln!(
+                    "Warning: this mount reads its COSN configuration from the core-site.xml of each participant.\n  \
+                     The probe below uses this host's environment; if this host has no matching core-site.xml the probe fails.\n  \
                      Re-run with --skip-ufs-probe to mount without probing."
                 );
             }
@@ -784,11 +793,19 @@ fn s3_uses_environment_credential(properties: &HashMap<String, String>) -> bool 
         .unwrap_or(false)
 }
 
+/// True when the COSN mount reads its configuration from the worker's core-site.xml instead of
+/// carrying it on the mount.
+fn cosn_uses_environment_credential(properties: &HashMap<String, String>) -> bool {
+    curvine_ufs_api::CosnConf::with_map(properties.clone())
+        .map(|conf| conf.uses_environment_credentials())
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        display_config_value, fill_stored_read_verify_ufs, format_mount_detail,
-        s3_uses_environment_credential, MountCommand,
+        cosn_uses_environment_credential, display_config_value, fill_stored_read_verify_ufs,
+        format_mount_detail, s3_uses_environment_credential, MountCommand,
     };
     use clap::Parser;
     use curvine_model::{AccessMode, MountInfo, Provider, TtlAction, WriteType};
@@ -1201,6 +1218,7 @@ mod tests {
             "s3.credentials.disable_config_load",
             "s3.credentials.disable_ec2_metadata",
             "s3.endpoint_url",
+            "cosn.credentials.type",
         ] {
             assert_eq!(display_config_value(key, "value"), "value");
         }
@@ -1240,5 +1258,18 @@ mod tests {
         stat.insert("s3.credentials.access".to_string(), "ak".to_string());
         stat.insert("s3.credentials.secret".to_string(), "sk".to_string());
         assert!(!s3_uses_environment_credential(&stat));
+    }
+
+    #[test]
+    fn cosn_environment_resolved_mount_types_are_detected() {
+        let auto = HashMap::from([("cosn.credentials.type".to_string(), "auto".to_string())]);
+        assert!(cosn_uses_environment_credential(&auto));
+
+        let stat = HashMap::from([
+            ("cosn.secretId".to_string(), "AKIDxxx".to_string()),
+            ("cosn.secretKey".to_string(), "secret".to_string()),
+            ("cosn.region".to_string(), "ap-guangzhou".to_string()),
+        ]);
+        assert!(!cosn_uses_environment_credential(&stat));
     }
 }

@@ -21,6 +21,7 @@ use curvine_runtime::common::ByteUnit;
 use reqwest::Client;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -176,43 +177,11 @@ impl NodeCommand {
             return;
         }
 
-        // Create a map of requested nodes for quick lookup
-        let mut requested_map = HashMap::new();
-        for node in requested_nodes {
-            let hostname = node.split(':').next().unwrap_or(node);
-            requested_map.insert(hostname.to_string(), node.clone());
-        }
-
-        // Track successful and failed operations
-        let mut successful = Vec::new();
-        let mut failed = Vec::new();
-
-        // Process successful operations
-        for worker in result {
-            // Extract worker_id and hostname:port from worker info
-            let parts: Vec<&str> = worker.split(',').collect();
-            if parts.len() >= 2 {
-                let addr_part = parts[1].to_string();
-                successful.push(addr_part);
-            }
-        }
-
-        // Identify failed operations
-        for (hostname, full_node) in &requested_map {
-            let found = result.iter().any(|worker| {
-                let parts: Vec<&str> = worker.split(',').collect();
-                if parts.len() >= 2 {
-                    let worker_hostname = parts[1].split(':').next().unwrap_or("");
-                    worker_hostname == hostname
-                } else {
-                    false
-                }
-            });
-
-            if !found {
-                failed.push(full_node.clone());
-            }
-        }
+        let DecommissionOutcome {
+            successful,
+            unregistered,
+            failed,
+        } = Self::classify_decommission_results(result, requested_nodes);
 
         // Print successful operations
         if !successful.is_empty() {
@@ -223,6 +192,19 @@ impl NodeCommand {
             println!("Total: {} worker(s)", successful.len());
         }
 
+        // The master records the decommission list per host, so a host with no
+        // worker is accepted too. Say so: it may be a mistyped hostname.
+        if !unregistered.is_empty() {
+            println!(
+                "Hosts {} decommission list with no registered worker:",
+                operation_type
+            );
+            for host in &unregistered {
+                println!("  {}", host);
+            }
+            println!("Total: {} host(s)", unregistered.len());
+        }
+
         // Print failed operations
         if !failed.is_empty() {
             println!("Failed to {} workers:", operation_type);
@@ -231,6 +213,43 @@ impl NodeCommand {
             }
             println!("Total: {} worker(s)", failed.len());
         }
+    }
+
+    /// Splits the master's `id,address,status` entries into real workers and
+    /// hosts that have none, which it reports as `-,host,status`, and collects
+    /// the requested nodes that are missing from the response.
+    fn classify_decommission_results(
+        result: &[String],
+        requested_nodes: &[String],
+    ) -> DecommissionOutcome {
+        let mut outcome = DecommissionOutcome::default();
+        let mut answered = HashSet::new();
+
+        for entry in result {
+            let mut parts = entry.split(',');
+            let (Some(id), Some(address)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            answered.insert(address.split(':').next().unwrap_or(address));
+            if id == "-" {
+                outcome.unregistered.push(address.to_string());
+            } else {
+                outcome.successful.push(address.to_string());
+            }
+        }
+
+        // Keyed by hostname, so a host requested twice is reported once.
+        let requested: BTreeMap<&str, &String> = requested_nodes
+            .iter()
+            .map(|node| (node.split(':').next().unwrap_or(node), node))
+            .collect();
+        outcome.failed = requested
+            .into_iter()
+            .filter(|(host, _)| !answered.contains(host))
+            .map(|(_, node)| node.clone())
+            .collect();
+
+        outcome
     }
 
     // Handle adding workers to decommission list
@@ -380,6 +399,16 @@ impl NodeCommand {
 
 /// Release-version distribution across live workers, as counted by
 /// [`NodeCommand::count_worker_versions`].
+#[derive(Debug, Default)]
+struct DecommissionOutcome {
+    /// Addresses of the workers the operation applied to.
+    successful: Vec<String>,
+    /// Hosts the master accepted that have no worker.
+    unregistered: Vec<String>,
+    /// Requested nodes the master did not report back.
+    failed: Vec<String>,
+}
+
 struct VersionCounts {
     /// Map of display version -> worker count. BTreeMap keeps output stable.
     versions: BTreeMap<String, u32>,
@@ -391,6 +420,32 @@ struct VersionCounts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|v| v.to_string()).collect()
+    }
+
+    #[test]
+    fn decommission_results_separate_hosts_without_workers() {
+        let outcome = NodeCommand::classify_decommission_results(
+            &strings(&["1,host-a:8997,Decommission", "-,typo,Decommission"]),
+            &strings(&["host-a:8997", "typo"]),
+        );
+        assert_eq!(outcome.successful, strings(&["host-a:8997"]));
+        assert_eq!(outcome.unregistered, strings(&["typo"]));
+        assert!(outcome.failed.is_empty());
+    }
+
+    #[test]
+    fn decommission_results_report_unanswered_nodes_as_failed() {
+        let outcome = NodeCommand::classify_decommission_results(
+            &strings(&["1,host-a:8997,Live"]),
+            &strings(&["host-a:8997", "host-b:8997"]),
+        );
+        assert_eq!(outcome.successful, strings(&["host-a:8997"]));
+        assert!(outcome.unregistered.is_empty());
+        assert_eq!(outcome.failed, strings(&["host-b:8997"]));
+    }
 
     fn worker_with_component_info(version: &str) -> serde_json::Value {
         serde_json::json!({

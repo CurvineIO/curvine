@@ -30,8 +30,8 @@ const CHILD_PAGE: usize = 256;
 
 // Upper bound on the summed path bytes of one purge batch. A batch is a single
 // journal record and Raft proposal, so it must stay well below the 16 MiB RPC
-// frame (`MAX_DATE_SIZE`) even when every path is near `max_path_len` (8000 by
-// default): 4096 such paths would be ~32 MiB. 4 MiB leaves room for encoding
+// frame (`MAX_DATE_SIZE`) even when every path is near `max_path_len` (4095 by
+// default): 4096 such paths would be ~16 MiB. 4 MiB leaves room for encoding
 // overhead and for other entries the sender aggregates into the same proposal.
 pub const PURGE_BATCH_MAX_BYTES: usize = 4 * 1024 * 1024;
 

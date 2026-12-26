@@ -32,9 +32,18 @@
 #   --skip-pom     do not update the Java pom
 #   --skip-lock    do not refresh Cargo.lock
 #   --dry-run      print the plan without modifying files
+#   --allow-downgrade
+#                  accept a version whose numeric triple (major.minor.patch)
+#                  is lower than the current one
 #
-# Exit codes: 0 = updated or already current, 1 = invalid version or
-# verification failure, 2 = usage error or missing input file.
+# Release versions are append-only. A lower version would rewrite the
+# manifests, pass validation and open a "bump" PR, and the mistake would only
+# surface when the tag is pushed, so it is refused unless --allow-downgrade
+# says the rollback is intentional. Only the numeric triple is compared, so
+# 0.6.0 -> 0.6.0-alpha is not a downgrade.
+#
+# Exit codes: 0 = updated or already current, 1 = invalid version, refused
+# downgrade or verification failure, 2 = usage error or missing input file.
 
 set -euo pipefail
 
@@ -46,6 +55,7 @@ POM_PATH="$FS_HOME/curvine-libsdk/java/pom.xml"
 SKIP_POM=0
 SKIP_LOCK=0
 DRY_RUN=0
+ALLOW_DOWNGRADE=0
 VERSION=""
 
 usage() {
@@ -80,6 +90,10 @@ while [ $# -gt 0 ]; do
       ;;
     --dry-run)
       DRY_RUN=1
+      shift
+      ;;
+    --allow-downgrade)
+      ALLOW_DOWNGRADE=1
       shift
       ;;
     -h|--help)
@@ -131,6 +145,73 @@ CURRENT_VERSION="$(get_workspace_version "$CARGO_TOML")"
 if [ -z "$CURRENT_VERSION" ]; then
   echo "error: could not read [workspace.package].version from $CARGO_TOML" >&2
   exit 1
+fi
+
+# Numeric triple (major.minor.patch) of a release version, ignoring any
+# prerelease suffix: the downgrade guard orders releases by the triple alone.
+release_version_triple() {
+  local version="${1:?version required}"
+  local core major rest minor patch
+
+  case "$version" in
+    '' | *[!0-9A-Za-z.-]*) return 1 ;;
+  esac
+
+  core="${version%%-*}"
+  case "$core" in
+    *.*.*.*) return 1 ;;
+    *.*.*) ;;
+    *) return 1 ;;
+  esac
+
+  major="${core%%.*}"
+  rest="${core#*.}"
+  minor="${rest%%.*}"
+  patch="${rest#*.}"
+  is_semver_numeric "$major" || return 1
+  is_semver_numeric "$minor" || return 1
+  is_semver_numeric "$patch" || return 1
+
+  printf '%s %s %s\n' "$major" "$minor" "$patch"
+}
+
+# Compare two release versions by numeric triple: prints -1 when $1 is lower
+# than $2, 0 when the triples are equal and 1 when $1 is higher. Returns 1
+# without printing when either version is not X.Y.Z[-pre].
+compare_release_triples() {
+  local left right
+
+  left="$(release_version_triple "${1:?version required}")" || return 1
+  right="$(release_version_triple "${2:?version required}")" || return 1
+  if [ "$left" = "$right" ]; then
+    printf '0\n'
+    return 0
+  fi
+
+  # Field-wise numeric compare; dotted triples do not sort as strings, so
+  # 0.10.0 must still rank above 0.9.0.
+  printf '%s\n%s\n' "$left" "$right" | awk '
+    NR == 1 { split($0, a); next }
+    {
+      split($0, b)
+      for (i = 1; i <= 3; i++) {
+        if (a[i] + 0 < b[i] + 0) { print -1; exit }
+        if (a[i] + 0 > b[i] + 0) { print 1; exit }
+      }
+      print 0
+    }'
+}
+
+if [ "$ALLOW_DOWNGRADE" -eq 0 ]; then
+  if ! VERSION_ORDER="$(compare_release_triples "$VERSION" "$CURRENT_VERSION")"; then
+    echo "error: cannot compare release version $CURRENT_VERSION with $VERSION (expected X.Y.Z[-pre])" >&2
+    exit 1
+  fi
+  if [ "$VERSION_ORDER" -lt 0 ]; then
+    echo "error: refusing to move the release version backwards: $CURRENT_VERSION -> $VERSION" >&2
+    echo "pass --allow-downgrade to confirm an intentional rollback" >&2
+    exit 1
+  fi
 fi
 
 CURRENT_POM_VERSION=""

@@ -64,6 +64,13 @@ interface PageQuery {
   page_token?: string | null
 }
 
+/** Task page filters; `state` is a task state (no partial_success). */
+interface TaskQuery extends PageQuery {
+  path?: string
+  state?: string
+  worker?: string
+}
+
 interface InternalOptions extends RequestOptions {
   query?: object
   method?: 'GET' | 'POST'
@@ -221,12 +228,12 @@ export const api = {
     request<TransferSubmitResponse>('/transfer/jobs', { ...options, method: 'POST', body }),
   transferJobs: (query: TransferJobsQuery = {}, options?: RequestOptions) =>
     request<TransferJobsResponse>('/transfer/jobs', { ...options, query }),
-  transferJob: (jobId: string, query: PageQuery = {}, options?: RequestOptions) =>
+  transferJob: (jobId: string, query: TaskQuery = {}, options?: RequestOptions) =>
     request<TransferJobDetailResponse>(`/transfer/jobs/${encodeURIComponent(jobId)}`, {
       ...options,
       query,
     }),
-  transferTasks: (jobId: string, query: PageQuery = {}, options?: RequestOptions) =>
+  transferTasks: (jobId: string, query: TaskQuery = {}, options?: RequestOptions) =>
     request<TransferTasksResponse>(`/transfer/jobs/${encodeURIComponent(jobId)}/tasks`, {
       ...options,
       query,

@@ -181,6 +181,47 @@ fn report_with_and_without_result_roundtrip() {
 }
 
 #[test]
+fn terminal_report_without_result_moves_the_retained_attempt_forward() {
+    // A failed final report is recovered from the retained context, so a
+    // plugin's terminal None report must move that context past the stale
+    // pre-attempt state (#2929).
+    let rt = Arc::new(Runtime::single());
+    let port = NetUtils::hold_available_port();
+    let recorder = ReportRecorder::default();
+    let server = RpcServer::with_rt(
+        rt.clone(),
+        ServerConf::with_hostname("127.0.0.1", port),
+        recorder.clone(),
+    );
+    let mut listener = server.new_state_listener();
+    let server_task = rt.spawn(async move { server.run().await });
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), listener.wait_startup())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut conf = ClusterConf::default();
+        conf.transfer.endpoints = vec![format!("127.0.0.1:{port}")];
+        let manager = TaskManager::with_rt(rt.clone(), &conf, "session").unwrap();
+        let task = manager.tasks.insert(sample_task());
+        let reporter = manager.progress_reporter(task.clone()).unwrap();
+        let query =
+            |attempt, session| manager.query_transfer_task("job", "task", 1, attempt, session);
+
+        let failed = WorkerTaskProgress {
+            state: WorkerTaskState::Failed,
+            ..task.progress()
+        };
+        reporter.report(failed, None).await.unwrap();
+        let (progress, result) = query(2, "session").unwrap();
+        assert_eq!(progress.state, WorkerTaskState::Failed);
+        assert_eq!(result, None);
+    });
+    server_task.abort();
+    let _ = rt.block_on(server_task);
+}
+
+#[test]
 fn progress_only_completion_preserves_attempt_result() {
     for via_progress in [false, true] {
         let context = super::TaskContext::new(sample_task());
@@ -197,6 +238,43 @@ fn progress_only_completion_preserves_attempt_result() {
         assert_eq!(progress.state, WorkerTaskState::Completed);
         assert_eq!(actual, Some(result));
     }
+}
+
+#[test]
+fn progress_without_result_publishes_the_terminal_snapshot() {
+    let context = super::TaskContext::new(sample_task());
+    let failed = WorkerTaskProgress {
+        state: WorkerTaskState::Failed,
+        ..context.progress()
+    };
+    context.publish_progress(&failed).unwrap();
+
+    let (progress, result) = context.progress_with_result();
+    assert_eq!(progress.state, WorkerTaskState::Failed);
+    assert_eq!(result, None);
+}
+
+#[test]
+fn stale_progress_without_result_is_rejected() {
+    let context = super::TaskContext::new(sample_task());
+    let stale = context.progress();
+    // set_loaded_size bumps the retained update_time past the snapshot's.
+    context.set_loaded_size(10);
+    assert!(stale.update_time < context.progress().update_time);
+    context.publish_progress(&stale).unwrap_err();
+}
+
+#[test]
+fn progress_without_result_cannot_override_a_different_terminal_state() {
+    let context = super::TaskContext::new(sample_task());
+    context.update_state(WorkerTaskState::Completed, "completed");
+
+    let failed = WorkerTaskProgress {
+        state: WorkerTaskState::Failed,
+        ..context.progress()
+    };
+    context.publish_progress(&failed).unwrap_err();
+    assert_eq!(context.progress().state, WorkerTaskState::Completed);
 }
 
 #[test]

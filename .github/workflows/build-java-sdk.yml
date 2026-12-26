@@ -104,6 +104,23 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref }}
 
+      - name: Resolve release version
+        id: version
+        run: |
+          set -euo pipefail
+          # Release version baked into the native library. build.rs prefers
+          # BUILD_VERSION over the committed [workspace.package].version, so a
+          # tag whose committed version lags behind still ships a native SDK
+          # reporting the tag version. Empty on manual dispatch without a tag.
+          if [ -n "${{ inputs.tag }}" ]; then
+            VERSION="${{ inputs.tag }}"
+            VERSION="${VERSION#v}"
+          else
+            VERSION=""
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Native SDK release version: ${VERSION:-<workspace version>}"
+
       - name: Rust Cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -125,6 +142,7 @@ jobs:
             -w /workspace \
             -e CARGO_TERM_COLOR="${CARGO_TERM_COLOR}" \
             -e CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS}" \
+            -e BUILD_VERSION="${{ steps.version.outputs.version }}" \
             "${{ matrix.image }}" \
             bash -lc '
               set -euo pipefail
@@ -138,6 +156,7 @@ jobs:
               cargo --version
 
               echo "Building native library for ${{ matrix.os }} ${{ matrix.arch }}_64"
+              echo "Native SDK release version: ${BUILD_VERSION:-<workspace version>}"
               cargo build --release -p curvine-libsdk --jobs "${CARGO_BUILD_JOBS}"
 
               mkdir -p native-output

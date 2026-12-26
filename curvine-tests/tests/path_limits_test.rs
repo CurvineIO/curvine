@@ -13,10 +13,21 @@
 // limitations under the License.
 
 use curvine_error::{FsError, FsResult};
-use curvine_fs_api::Path;
+use curvine_fs_api::{Path, Writer};
 use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
 use curvine_tests::Testing;
 use std::sync::Arc;
+
+fn assert_name_too_long<T>(result: FsResult<T>, action: &str) {
+    let err = match result {
+        Ok(_) => panic!("{action} should be rejected with NameTooLong"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err, FsError::NameTooLong(_)),
+        "{action}: got {err:?}"
+    );
+}
 
 #[test]
 fn master_path_limits_round_trip_over_rpc() -> FsResult<()> {
@@ -34,16 +45,29 @@ fn master_path_limits_round_trip_over_rpc() -> FsResult<()> {
     rt.block_on(async move {
         let long_component = Path::from_str(format!("/{}", "é".repeat(128)))?;
         assert!(fs.mkdir(&long_component, true).await?);
-        for path in [
-            format!("/{}/{}", "a".repeat(150), "b".repeat(149)),
-            "/a/b/c".to_string(),
-        ] {
-            let path = Path::from_str(path)?;
-            let err = fs.mkdir(&path, true).await.unwrap_err();
-            assert!(matches!(err, FsError::NameTooLong(_)), "got {err:?}");
+
+        let overlong = Path::from_str(format!("/{}/{}", "a".repeat(150), "b".repeat(149)))?;
+        let overdeep = Path::from_str("/a/b/c")?;
+        for path in [&overlong, &overdeep] {
+            assert_name_too_long(fs.mkdir(path, true).await, "mkdir");
+            assert_name_too_long(fs.get_status(path).await, "stat");
+            assert_name_too_long(fs.create(path, false).await, "create");
         }
+
         let valid = Path::from_str("/a/b")?;
         assert!(fs.mkdir(&valid, true).await?);
+        fs.get_status(&valid).await?;
+
+        let file = Path::from_str("/a/f")?;
+        let mut writer = fs.create(&file, false).await?;
+        writer.write(b"path limits").await?;
+        writer.complete().await?;
+
+        assert_name_too_long(fs.link(&file, &overdeep).await, "link");
+        assert_name_too_long(fs.symlink("/a/f", &overdeep, false).await, "symlink");
+        assert_name_too_long(fs.rename(&file, &overlong).await, "rename");
+
+        assert_eq!(fs.read_string(&file).await?, "path limits");
         Ok(())
     })
 }

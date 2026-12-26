@@ -72,6 +72,8 @@ pub struct FsDir {
 pub(crate) struct CacheInvalidationResult {
     pub delete_result: DeleteResult,
     pub invalidated_block_ids: HashSet<i64>,
+    /// Number of UFS-backed files whose cache copy was invalidated to UFS-only.
+    pub invalidated_files: usize,
 }
 
 impl CacheInvalidationResult {
@@ -86,6 +88,7 @@ impl CacheInvalidationResult {
         }
         self.invalidated_block_ids
             .extend(other.invalidated_block_ids);
+        self.invalidated_files += other.invalidated_files;
     }
 }
 
@@ -1679,6 +1682,7 @@ impl FsDir {
                 .invalidated_block_ids
                 .extend(file.blocks.iter().map(|block| block.id));
             if file.invalidate_cache() {
+                result.invalidated_files += 1;
                 result.delete_result.blocks.extend(locations);
                 changed_inodes.push(inode);
             }

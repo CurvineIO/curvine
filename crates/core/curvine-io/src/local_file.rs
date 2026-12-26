@@ -22,6 +22,7 @@ use std::fs;
 use std::fs::{Metadata, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::time::SystemTime;
 
 #[cfg(target_os = "linux")]
 use std::os::unix::io::{AsRawFd, RawFd};
@@ -384,6 +385,11 @@ impl LocalFile {
 
     pub fn metadata(&self) -> IOResult<Metadata> {
         Ok(self.inner.metadata()?)
+    }
+
+    pub fn set_modified(&self, time: SystemTime) -> IOResult<()> {
+        self.inner.set_modified(time)?;
+        Ok(())
     }
 }
 

@@ -16,7 +16,7 @@
 
 use crate::common::UfsFactory;
 use crate::master::fs::MasterFilesystem;
-use crate::master::journal::ufs_loader::export_transfer_client;
+use crate::master::journal::master_transfer_client;
 use crate::master::journal::*;
 use crate::master::meta::inode::InodeView::File;
 use crate::master::meta::inode::{InodePath, InodeView, EMPTY_PARENT_ID};
@@ -149,7 +149,7 @@ impl JournalLoader {
         // RPC endpoint when transfer runs embedded.
         let fsm_state = Arc::new(Mutex::new(FsmState::default()));
         let ufs_factory = Arc::new(UfsFactory::with_rt(&cluster_conf.client, rt.clone()));
-        let transfer = export_transfer_client(cluster_conf, rt.clone())?;
+        let transfer = master_transfer_client(cluster_conf, rt.clone())?;
         let ufs_loader = UfsLoader::new(
             mnt_mgr.clone(),
             ufs_factory,
@@ -1115,6 +1115,9 @@ impl JournalLoader {
         };
         let file = inode.as_file_mut()?;
         let _ = mem::replace(&mut file.blocks, entry.blocks);
+        // The entry does not carry the block allocator. Without this a
+        // promoted follower reissues a block id the file already holds.
+        file.advance_next_seq_from_blocks();
         fs_dir
             .store
             .apply_new_block(inode.as_ref(), &entry.commit_block)?;
