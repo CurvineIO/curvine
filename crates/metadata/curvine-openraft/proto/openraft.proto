@@ -158,6 +158,8 @@ message SnapshotDownloadRequestProto {
     string dir = 1;
     SnapshotFileInfoProto snapshot_file = 2;
     uint64 offset = 3;
+    // Receiver's decompression limit; zero means unadvertised.
+    uint32 chunk_size = 4;
 }
 
 message SnapshotDownloadResponseProto {

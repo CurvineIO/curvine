@@ -208,6 +208,12 @@ impl LocalFile {
         Ok(())
     }
 
+    /// Push data and metadata (including mtime) to stable storage.
+    pub fn sync_all(&mut self) -> IOResult<()> {
+        try_err!(self.inner.sync_all());
+        Ok(())
+    }
+
     pub fn read_all(&mut self, buf: &mut [u8]) -> IOResult<()> {
         try_err!(self.inner.read_exact(buf));
         self.pos += buf.len() as i64;
