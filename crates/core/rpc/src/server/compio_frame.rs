@@ -94,6 +94,15 @@ impl CompioReadProgress {
         self.expired.get()
     }
 
+    /// When the current idle wait or partial frame runs out of time.
+    pub(super) fn deadline(&self, timeout: Duration, close_idle: bool) -> Option<Instant> {
+        match self.state.get() {
+            ReceiveState::Waiting(since) if close_idle => since.checked_add(timeout),
+            ReceiveState::Reading(since) => since.checked_add(timeout),
+            ReceiveState::Waiting(_) | ReceiveState::Handling => None,
+        }
+    }
+
     /// The deadline that has passed, if any. A request being handled has none.
     pub(super) fn timeout_kind(
         &self,
@@ -681,6 +690,21 @@ mod tests {
 
         progress.received(Duration::ZERO, false);
         assert!(progress.is_expired());
+    }
+
+    #[test]
+    fn deadline_follows_the_receive_state() {
+        let progress = CompioReadProgress::new();
+        assert_eq!(progress.deadline(TIMEOUT, false), None);
+        let idle = progress.deadline(TIMEOUT, true).unwrap();
+
+        progress.received(TIMEOUT, true);
+        let partial = progress.deadline(TIMEOUT, false).unwrap();
+        assert!(partial >= idle, "a deadline moved earlier");
+
+        progress.handling();
+        assert_eq!(progress.deadline(TIMEOUT, true), None);
+        assert_eq!(progress.deadline(Duration::MAX, true), None);
     }
 
     #[test]

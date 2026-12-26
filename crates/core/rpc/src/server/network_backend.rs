@@ -18,10 +18,8 @@ use std::fmt;
 
 /// RPC network transport selected by server configuration.
 ///
-/// Tokio is the default and the only transport this build can serve. Compio is
-/// a Linux io_uring transport: the name is reserved here so configuration can
-/// carry it, and [`NetworkBackend::validate`] rejects it until the server is
-/// able to run it.
+/// Tokio is the default. Compio is an opt-in Linux io_uring transport, built with
+/// the `compio-net` feature; [`NetworkBackend::validate`] rejects it elsewhere.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NetworkBackend {
@@ -42,7 +40,7 @@ impl NetworkBackend {
     pub const fn compiled(self) -> bool {
         match self {
             Self::Tokio => true,
-            Self::Compio => false,
+            Self::Compio => cfg!(all(feature = "compio-net", target_os = "linux")),
         }
     }
 
@@ -99,8 +97,7 @@ mod tests {
     fn unavailable_compio_fails_before_io() {
         assert_eq!(
             NetworkBackend::Compio.validate().is_ok(),
-            NetworkBackend::Compio.compiled()
+            cfg!(all(feature = "compio-net", target_os = "linux"))
         );
-        assert!(!NetworkBackend::Compio.compiled());
     }
 }
