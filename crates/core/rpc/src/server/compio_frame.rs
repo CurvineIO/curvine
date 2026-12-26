@@ -337,6 +337,7 @@ fn unexpected_eof(expected: usize, received: usize, operation: &'static str) -> 
 mod tests {
     use super::{CompioReadProgress, CompioRpcFrame, ReceiveTimeoutKind};
     use crate::message::{Builder, Message, HEAD_SIZE, PROTOCOL_USIZE};
+    use crate::server::compio_test_util::ring_runtime;
     use bytes::BytesMut;
     use compio::buf::{BufResult, IoBuf, IoBufMut, IoVectoredBuf};
     use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -344,7 +345,6 @@ mod tests {
     use curvine_io::{DataSlice, IOResult};
     use futures::executor::block_on;
     use std::collections::VecDeque;
-    use std::io::ErrorKind;
     use std::time::Duration;
 
     const TIMEOUT: Duration = Duration::from_secs(2);
@@ -690,27 +690,6 @@ mod tests {
         assert!(!progress.is_expired());
         watchdog.expire();
         assert!(progress.is_expired());
-    }
-
-    /// `None` where the kernel or a seccomp profile does not allow io_uring,
-    /// as in many containers. Jobs that must exercise io_uring set
-    /// `CURVINE_REQUIRE_IO_URING=1`, which turns that case into a failure.
-    fn ring_runtime() -> Option<compio::runtime::Runtime> {
-        let required = std::env::var("CURVINE_REQUIRE_IO_URING").as_deref() == Ok("1");
-        match compio::runtime::Runtime::new() {
-            Ok(runtime) => Some(runtime),
-            Err(error)
-                if !required
-                    && matches!(
-                        error.kind(),
-                        ErrorKind::PermissionDenied | ErrorKind::Unsupported
-                    ) =>
-            {
-                eprintln!("skipped: io_uring is unavailable: {error}");
-                None
-            }
-            Err(error) => panic!("create Compio runtime: {error}"),
-        }
     }
 
     /// Exercises the codec on a real ring.
