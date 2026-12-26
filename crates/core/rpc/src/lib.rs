@@ -24,7 +24,7 @@ pub mod test;
 mod rpc_utils;
 pub use self::rpc_utils::RpcUtils;
 
-pub use server::ServerConf;
+pub use server::{NetworkBackend, ServerConf};
 
 mod io_utils;
 pub use self::io_utils::IOUtils;
