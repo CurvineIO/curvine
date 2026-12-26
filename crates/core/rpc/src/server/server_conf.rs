@@ -12,8 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::message::{MAX_FRAME_SIZE, PROTOCOL_USIZE};
-use crate::server::NetworkBackend;
+use crate::server::{CompioConf, NetworkBackend};
 use curvine_io::IOResult;
 use curvine_net::net::{InetAddr, NetUtils};
 use curvine_runtime::runtime::Runtime;
@@ -54,20 +53,8 @@ pub struct ServerConf {
 
     /// Network transport that serves this server's connections.
     pub network_backend: NetworkBackend,
-    /// CPUs that own one Compio shard each. When empty, `compio_shards` CPUs
-    /// are taken from the process affinity mask.
-    pub compio_cpus: Vec<usize>,
-    /// Number of Compio shards when `compio_cpus` is empty.
-    pub compio_shards: usize,
-    /// Capacity of each shard's command queue.
-    pub compio_command_capacity: usize,
-    /// Submission queue entries of each shard's ring.
-    pub compio_ring_capacity: u32,
-    /// Tasks a shard runs between two ring polls.
-    pub compio_event_interval: usize,
-    pub compio_max_connections_per_shard: usize,
-    /// Largest RPC frame a shard accepts, in bytes.
-    pub compio_max_frame_size: usize,
+    /// Settings of the Compio transport.
+    pub compio: CompioConf,
 }
 
 impl ServerConf {
@@ -96,13 +83,7 @@ impl ServerConf {
             enable_send_file: true,
 
             network_backend: NetworkBackend::Tokio,
-            compio_cpus: Vec::new(),
-            compio_shards: 1,
-            compio_command_capacity: 1024,
-            compio_ring_capacity: 4096,
-            compio_event_interval: 128,
-            compio_max_connections_per_shard: 1024,
-            compio_max_frame_size: MAX_FRAME_SIZE as usize,
+            compio: CompioConf::default(),
         }
     }
 
@@ -115,44 +96,12 @@ impl ServerConf {
         }
     }
 
-    /// Number of Compio shards this configuration asks for.
-    pub fn compio_shard_count(&self) -> usize {
-        if self.compio_cpus.is_empty() {
-            self.compio_shards
-        } else {
-            self.compio_cpus.len()
-        }
-    }
-
     fn validate_compio(&self) -> IOResult<()> {
         // Compio bounds every receive with this timeout; zero would disable the bound.
         if self.timeout_ms == 0 {
             return err_box!("timeout_ms must be greater than zero for the compio backend");
         }
-        if self.compio_shard_count() == 0 {
-            return err_box!("compio_shards must be greater than zero when compio_cpus is empty");
-        }
-        for (name, value) in [
-            ("compio_command_capacity", self.compio_command_capacity),
-            ("compio_ring_capacity", self.compio_ring_capacity as usize),
-            ("compio_event_interval", self.compio_event_interval),
-            (
-                "compio_max_connections_per_shard",
-                self.compio_max_connections_per_shard,
-            ),
-        ] {
-            if value == 0 {
-                return err_box!("{} must be greater than zero", name);
-            }
-        }
-        if !(PROTOCOL_USIZE..=MAX_FRAME_SIZE as usize).contains(&self.compio_max_frame_size) {
-            return err_box!(
-                "compio_max_frame_size must be between {} and {}",
-                PROTOCOL_USIZE,
-                MAX_FRAME_SIZE
-            );
-        }
-        Ok(())
+        self.compio.validate()
     }
 
     pub fn with_port(port: u16) -> Self {
@@ -193,21 +142,17 @@ impl Default for ServerConf {
 #[cfg(test)]
 mod tests {
     use super::ServerConf;
-    use crate::message::{MAX_FRAME_SIZE, PROTOCOL_USIZE};
-    use crate::server::NetworkBackend;
+    use crate::server::{CompioConf, NetworkBackend};
 
     fn conf() -> ServerConf {
         ServerConf::with_hostname("localhost", 0)
-    }
-
-    fn compio_error(conf: &ServerConf) -> String {
-        conf.validate_compio().unwrap_err().to_string()
     }
 
     #[test]
     fn default_backend_is_tokio_and_valid() {
         let conf = conf();
         assert_eq!(conf.network_backend, NetworkBackend::Tokio);
+        assert_eq!(conf.compio, CompioConf::default());
         conf.validate().unwrap();
         conf.validate_compio().unwrap();
     }
@@ -215,8 +160,8 @@ mod tests {
     #[test]
     fn tokio_ignores_compio_settings() {
         let mut conf = conf();
-        conf.compio_shards = 0;
-        conf.compio_ring_capacity = 0;
+        conf.compio.shards = 0;
+        conf.compio.ring_capacity = 0;
         conf.validate().unwrap();
     }
 
@@ -228,52 +173,18 @@ mod tests {
     }
 
     #[test]
-    fn explicit_cpus_determine_the_shard_count() {
-        let mut conf = conf();
-        conf.compio_shards = 0;
-        assert_eq!(conf.compio_shard_count(), 0);
-        assert!(compio_error(&conf).contains("compio_shards"));
-
-        conf.compio_cpus = vec![2, 4];
-        assert_eq!(conf.compio_shard_count(), 2);
-        conf.validate_compio().unwrap();
-    }
-
-    #[test]
     fn compio_requires_a_receive_timeout() {
         let mut conf = conf();
         conf.timeout_ms = 0;
-        assert!(compio_error(&conf).contains("timeout_ms"));
+        let error = conf.validate_compio().unwrap_err().to_string();
+        assert!(error.contains("timeout_ms"), "{error}");
     }
 
     #[test]
-    fn compio_limits_must_be_positive() {
-        type SetZero = fn(&mut ServerConf);
-        let cases: [(&str, SetZero); 4] = [
-            ("compio_command_capacity", |c| c.compio_command_capacity = 0),
-            ("compio_ring_capacity", |c| c.compio_ring_capacity = 0),
-            ("compio_event_interval", |c| c.compio_event_interval = 0),
-            ("compio_max_connections_per_shard", |c| {
-                c.compio_max_connections_per_shard = 0
-            }),
-        ];
-        for (name, zero) in cases {
-            let mut conf = conf();
-            zero(&mut conf);
-            assert!(compio_error(&conf).contains(name), "{name}");
-        }
-    }
-
-    #[test]
-    fn compio_frame_size_stays_within_protocol_bounds() {
+    fn compio_validation_includes_its_settings() {
         let mut conf = conf();
-        for valid in [PROTOCOL_USIZE, MAX_FRAME_SIZE as usize] {
-            conf.compio_max_frame_size = valid;
-            conf.validate_compio().unwrap();
-        }
-        for invalid in [PROTOCOL_USIZE - 1, MAX_FRAME_SIZE as usize + 1] {
-            conf.compio_max_frame_size = invalid;
-            assert!(compio_error(&conf).contains("compio_max_frame_size"));
-        }
+        conf.compio.ring_capacity = 0;
+        let error = conf.validate_compio().unwrap_err().to_string();
+        assert!(error.contains("compio.ring_capacity"), "{error}");
     }
 }

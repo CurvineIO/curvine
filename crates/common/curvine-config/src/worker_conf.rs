@@ -18,7 +18,7 @@ use crate::state::StorageType;
 use crate::{ClusterConf, CompatibilityConf};
 use curvine_core_error::{err_box, CommonResult};
 use curvine_io::SpdkConf;
-use curvine_rpc::NetworkBackend;
+use curvine_rpc::{CompioConf, NetworkBackend};
 use curvine_runtime::common::{ByteUnit, DurationUnit, FileUtils, LogConf, Utils};
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Default, Deserialize, PartialEq)]
@@ -196,19 +196,8 @@ pub struct WorkerConf {
 
     /// Network transport of the Worker data plane: `tokio` (default) or `compio`.
     pub network_backend: NetworkBackend,
-    /// CPUs that own one Compio shard each. A non-empty list determines the shard count.
-    pub compio_cpus: Vec<usize>,
-    /// Number of Compio shards when `compio_cpus` is empty.
-    pub compio_shards: usize,
-    /// Capacity of each shard's command queue.
-    pub compio_command_capacity: usize,
-    /// Submission queue entries of each shard's ring.
-    pub compio_ring_capacity: u32,
-    /// Tasks a shard runs between two ring polls.
-    pub compio_event_interval: usize,
-    pub compio_max_connections_per_shard: usize,
-    /// Largest RPC frame a shard accepts, in bytes.
-    pub compio_max_frame_size: usize,
+    /// Compio transport settings, the `[worker.compio]` section.
+    pub compio: CompioConf,
 
     /// Write block data checksums (#1921). Off by default.
     ///
@@ -453,13 +442,7 @@ impl Default for WorkerConf {
             enable_splice: false,
             enable_send_file: true,
             network_backend: NetworkBackend::Tokio,
-            compio_cpus: Vec::new(),
-            compio_shards: 1,
-            compio_command_capacity: 1024,
-            compio_ring_capacity: 4096,
-            compio_event_interval: 128,
-            compio_max_connections_per_shard: 1024,
-            compio_max_frame_size: curvine_rpc::message::MAX_FRAME_SIZE as usize,
+            compio: CompioConf::default(),
             block_checksum: false,
             block_checksum_verify: false,
             block_checksum_allow_missing: true,

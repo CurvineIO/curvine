@@ -310,13 +310,7 @@ impl ClusterConf {
         conf.enable_send_file = self.worker.enable_send_file;
 
         conf.network_backend = self.worker.network_backend;
-        conf.compio_cpus = self.worker.compio_cpus.clone();
-        conf.compio_shards = self.worker.compio_shards;
-        conf.compio_command_capacity = self.worker.compio_command_capacity;
-        conf.compio_ring_capacity = self.worker.compio_ring_capacity;
-        conf.compio_event_interval = self.worker.compio_event_interval;
-        conf.compio_max_connections_per_shard = self.worker.compio_max_connections_per_shard;
-        conf.compio_max_frame_size = self.worker.compio_max_frame_size;
+        conf.compio = self.worker.compio.clone();
         conf
     }
 
@@ -536,36 +530,49 @@ impl Default for S3GatewayConf {
 #[cfg(test)]
 mod tests {
     use super::ClusterConf;
-    use crate::validation::ConfValidate;
+    use crate::validation::{audit_unknown_keys, ConfValidate};
     use crate::{RaftPeer, TransferMode};
-    use curvine_rpc::NetworkBackend;
+    use curvine_rpc::{CompioConf, NetworkBackend};
     use curvine_runtime::common::Utils;
 
     #[test]
     fn worker_network_settings_round_trip_and_reach_worker_server() {
         let mut conf = ClusterConf::default();
         conf.worker.network_backend = NetworkBackend::Compio;
-        conf.worker.compio_cpus = vec![2, 4];
-        conf.worker.compio_shards = 9;
-        conf.worker.compio_command_capacity = 128;
-        conf.worker.compio_ring_capacity = 512;
-        conf.worker.compio_event_interval = 16;
-        conf.worker.compio_max_connections_per_shard = 64;
-        conf.worker.compio_max_frame_size = 8 * 1024 * 1024;
+        conf.worker.compio = CompioConf {
+            cpus: vec![2, 4],
+            shards: 9,
+            command_capacity: 128,
+            ring_capacity: 512,
+            event_interval: 16,
+            max_connections_per_shard: 64,
+            max_frame_size: 8 * 1024 * 1024,
+        };
 
         let encoded = toml::to_string(&conf).unwrap();
         assert!(encoded.contains("network_backend = \"compio\""));
+        assert!(encoded.contains("[worker.compio]"));
         let decoded: ClusterConf = toml::from_str(&encoded).unwrap();
         let server = decoded.worker_server_conf();
         assert_eq!(server.network_backend, NetworkBackend::Compio);
-        assert_eq!(server.compio_cpus, vec![2, 4]);
-        assert_eq!(server.compio_shards, 9);
-        assert_eq!(server.compio_shard_count(), 2);
-        assert_eq!(server.compio_command_capacity, 128);
-        assert_eq!(server.compio_ring_capacity, 512);
-        assert_eq!(server.compio_event_interval, 16);
-        assert_eq!(server.compio_max_connections_per_shard, 64);
-        assert_eq!(server.compio_max_frame_size, 8 * 1024 * 1024);
+        assert_eq!(server.compio, conf.worker.compio);
+    }
+
+    #[test]
+    fn partial_compio_section_keeps_other_defaults_and_typos_are_reported() {
+        let raw = "[worker.compio]\nshards = 4\nshard = 4\n";
+        let conf: ClusterConf = toml::from_str(raw).unwrap();
+        assert_eq!(
+            conf.worker.compio,
+            CompioConf {
+                shards: 4,
+                ..CompioConf::default()
+            }
+        );
+        assert_eq!(
+            audit_unknown_keys(raw).unwrap(),
+            vec!["worker.compio.shard".to_string()]
+        );
     }
 
     #[test]
