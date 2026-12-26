@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::{deserialize_master_rocksdb, ClusterConf, CompatibilityConf, DBConf};
+use crate::{deserialize_master_rocksdb, ClusterConf, CompatibilityConf, DBConf, DirSpaceConf};
 use curvine_core_error::{err_box, CommonResult};
 use curvine_runtime::common::{ByteUnit, DurationUnit, LogConf, Utils};
 use curvine_runtime::runtime::GroupExecutor;
@@ -255,6 +255,10 @@ pub struct MasterConf {
     )]
     pub rocksdb: DBConf,
 
+    /// Directory-usage snapshots. File keys live under `[master.dir_space]`.
+    #[serde(default = "DirSpaceConf::default")]
+    pub dir_space: DirSpaceConf,
+
     /// Opt-in for dedicated read-cache clusters only. Ambiguous proof falls back
     /// to normal accounting; stale sessions recover through registration and full reports.
     pub read_cache_reservation_enabled: bool,
@@ -301,6 +305,8 @@ impl MasterConf {
 
         // Initialize lock expiration time
         self.lock_expire_time_unit = DurationUnit::from_str(&self.lock_expire_time)?;
+
+        self.dir_space.init()?;
 
         self.client_session_timeout_unit = DurationUnit::from_str(&self.client_session_timeout)?;
         if self.client_session_timeout_unit.as_millis() == 0 {
@@ -614,6 +620,8 @@ impl Default for MasterConf {
             compatibility: Default::default(),
 
             rocksdb,
+
+            dir_space: DirSpaceConf::default(),
 
             read_cache_reservation_enabled: false,
         };

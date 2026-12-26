@@ -21,7 +21,7 @@ mod fs_kind;
 pub use self::fs_kind::FsKind;
 
 mod rpc_code;
-pub use self::rpc_code::RpcCode;
+pub use self::rpc_code::{RpcCode, MASTER_CAPABILITY_GET_CONTENT_SUMMARY_SNAPSHOT};
 
 mod reader;
 pub use self::reader::{Reader, UfsReadSource};
