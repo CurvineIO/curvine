@@ -269,7 +269,11 @@ impl BlockStore {
     /// True when ordinary writers of `block_id` have overlapped since the
     /// block's lease entry was created, even if the others already exited.
     /// Same locking contract as [`Self::has_other_ordinary_writers`].
-    fn ordinary_writers_overlapped(&self, block_id: i64) -> bool {
+    ///
+    /// Callers that cache per-session state about the staging file (a durable
+    /// extent, a checksum hint) must consult this: another writer may have
+    /// changed bytes the session did not write itself.
+    pub(crate) fn ordinary_writers_overlapped(&self, block_id: i64) -> bool {
         self.block_uses(block_id)
             .lock()
             .get(&block_id)

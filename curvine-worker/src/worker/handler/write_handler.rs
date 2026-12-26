@@ -135,6 +135,15 @@ pub struct WriteHandler {
     /// or finalize was refused on a terminal block): refuse a later Complete.
     /// Per handler object: `WorkerHandler::handle` keeps the handler after an error reply so the retry lands here.
     pub(crate) aborted: bool,
+    /// Durable extent recorded in the watermark sidecar by the last successful
+    /// flush (`None` until the first persist).
+    pub(crate) persisted_watermark: Option<i64>,
+    /// Bytes were written through this handler since the last successful
+    /// watermark persist. A repeated hflush with nothing new must not pay
+    /// another sync plus sidecar rewrite; a same-length rewrite changes
+    /// content without moving the extent, so the dirty flag, not the extent,
+    /// decides whether the flush has anything to make durable.
+    pub(crate) watermark_dirty: bool,
 }
 
 impl WriteHandler {
@@ -152,6 +161,8 @@ impl WriteHandler {
             client_addr,
             pending_abort: None,
             aborted: false,
+            persisted_watermark: None,
+            watermark_dirty: false,
         })
     }
 
@@ -219,6 +230,11 @@ impl WriteHandler {
         self.is_commit = false;
         self.pending_abort = None;
         self.aborted = false;
+        // A session opened on another block has persisted nothing for this one;
+        // carrying its watermark over would let this block's first flush take
+        // the idle shortcut.
+        self.persisted_watermark = None;
+        self.watermark_dirty = false;
 
         let open_block = ExtendedBlock {
             len: context.block_size,
@@ -414,6 +430,11 @@ impl WriteHandler {
         let data_len = msg.data_len() as i64;
         if data_len > 0 {
             let spend = TimeSpent::new();
+            // Marked before the attempt, not after success: a write can land a
+            // prefix of its payload and still report an error such as ENOSPC,
+            // and the retained handler must then treat the extent as dirty
+            // instead of letting the next idle flush skip the sync.
+            self.watermark_dirty = true;
             if let Err(e) = file.write_region(&msg.data) {
                 Self::record_write_error(self.metrics, context.dir_id, &e);
                 Self::quarantine_if_uncertain(&self.store, &context.block, file);
@@ -441,7 +462,19 @@ impl WriteHandler {
             }
         }
 
-        if need_flush {
+        // A flush that carries no bytes written since the last successful
+        // persist has nothing to make durable: skip the device flush, the sync
+        // and the sidecar rewrite, so an idle client's repeated hflush stays
+        // cheap. Overlapping ordinary writers break that assumption: another
+        // session may have rewritten or extended the same staging file since
+        // this session's last persist, so a block that ever had two ordinary
+        // writers keeps the conservative path (the store keeps that fact for
+        // the block's lifetime; finalize drops a checksum hint for the same
+        // reason).
+        let unchanged = self.persisted_watermark.is_some()
+            && !self.watermark_dirty
+            && !self.store.ordinary_writers_overlapped(context.block.id);
+        if need_flush && !unchanged {
             if let Err(e) = file.flush() {
                 Self::record_write_error(self.metrics, context.dir_id, &e);
                 Self::quarantine_if_uncertain(&self.store, &context.block, file);
@@ -459,22 +492,28 @@ impl WriteHandler {
             // were already flushed. A stale watermark must not survive either,
             // because recovery would truncate acknowledged bytes, so a failed
             // persist fails the flush.
-            // Layout block paths are absolute; a relative one means a test
-            // device, which has no staging file to protect.
+            let durable_len = match file.durable_len() {
+                Ok(len) => len,
+                Err(e) => {
+                    Self::record_write_error(self.metrics, context.dir_id, &e);
+                    return Err(e.into());
+                }
+            };
+            // Layout block paths are absolute; a relative one is a test device
+            // or a bdev name (`Nvme0n1`), which has no staging file and so no
+            // sidecar to publish.
             let path = std::path::Path::new(file.path());
             if path.is_absolute() {
-                let durable_len = match file.durable_len() {
-                    Ok(len) => len,
-                    Err(e) => {
-                        Self::record_write_error(self.metrics, context.dir_id, &e);
-                        return Err(e.into());
-                    }
-                };
                 if let Err(e) = write_watermark::write(path, durable_len as u64) {
                     Self::record_write_error(self.metrics, context.dir_id, &e);
                     return Err(e.into());
                 }
             }
+            // Recorded after a successful publish, for every layout: a device
+            // without a sidecar still synced its bytes here, so an idle flush
+            // can skip the flush command it would otherwise resubmit.
+            self.persisted_watermark = Some(durable_len);
+            self.watermark_dirty = false;
         }
 
         Ok(msg.success())
@@ -694,7 +733,7 @@ mod tests {
     use super::{map_storage_open_error, WriteHandler};
     use crate::worker::block::BlockStore;
     use crate::worker::handler::WriteContext;
-    use crate::worker::storage::{BlockWriteContext, Dataset};
+    use crate::worker::storage::{write_watermark, BlockWriteContext, Dataset};
     use crate::worker::Worker;
     use curvine_config::{ClusterConf, WorkerConf};
     use curvine_error::{ErrorKind, FsError, FsResult};
@@ -747,6 +786,9 @@ mod tests {
 
     struct RecordingBlockIO {
         operations: Arc<Mutex<Vec<&'static str>>>,
+        /// Device path seen by the handler; absolute paths let a test
+        /// exercise the watermark sidecar.
+        path: String,
     }
 
     impl BlockIO for RecordingBlockIO {
@@ -782,6 +824,11 @@ mod tests {
             Ok(())
         }
 
+        fn sync_data(&mut self) -> curvine_io::IOResult<()> {
+            self.operations.lock().unwrap().push("sync");
+            Ok(())
+        }
+
         fn seek(&mut self, pos: i64) -> curvine_io::IOResult<i64> {
             Ok(pos)
         }
@@ -795,7 +842,7 @@ mod tests {
         }
 
         fn path(&self) -> &str {
-            "recording"
+            &self.path
         }
 
         fn resize(
@@ -1116,6 +1163,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            persisted_watermark: None,
+            watermark_dirty: false,
         };
         Ok((store, handler))
     }
@@ -1150,6 +1199,7 @@ mod tests {
         let file = BlockWriteContext::new(
             RecordingBlockIO {
                 operations: operations.clone(),
+                path: "recording".to_string(),
             },
             0,
             block_size,
@@ -1180,6 +1230,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            persisted_watermark: None,
+            watermark_dirty: false,
         };
 
         let header = DataHeaderProto {
@@ -1203,10 +1255,548 @@ mod tests {
 
         assert_eq!(
             operations.lock().unwrap().as_slice(),
-            ["write", "flush"],
+            ["write", "flush", "sync"],
             "a data-bearing flush frame must write the payload before flushing"
         );
 
+        Ok(())
+    }
+
+    // A flush with no bytes written since the last successful watermark
+    // persist must stay cheap: no device flush, no sync, no sidecar rewrite.
+    // A same-length rewrite changes content without moving the durable
+    // extent, so the dirty flag, not the extent, decides.
+    #[test]
+    fn repeated_idle_flush_skips_sync_and_watermark_rewrite() -> FsResult<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let block_size = 1024_i64;
+        let operations = Arc::new(Mutex::new(Vec::new()));
+
+        let dir =
+            std::env::temp_dir().join(format!("write-handler-idle-flush-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("idle-flush-block");
+        let sidecar = write_watermark::path_of(&path);
+
+        let file = BlockWriteContext::new(
+            RecordingBlockIO {
+                operations: operations.clone(),
+                path: path.to_string_lossy().to_string(),
+            },
+            0,
+            block_size,
+            0,
+        )?;
+
+        let context = WriteContext {
+            block: ExtendedBlock::new(1, 0, StorageType::Disk, FileType::File),
+            req_id: 1,
+            chunk_size: 1024,
+            short_circuit: false,
+            off: 0,
+            block_size,
+            dir_id: 0,
+            dir_metrics: None,
+        };
+
+        let store = create_test_store("idle-flush")?;
+
+        let mut handler = WriteHandler {
+            store,
+            context: Some(context),
+            file: Some(file),
+            lease: None,
+            is_commit: false,
+            io_slow_us: 0,
+            metrics: Worker::get_metrics()?,
+            client_addr: "test".to_string(),
+            pending_abort: None,
+            aborted: false,
+            persisted_watermark: None,
+            watermark_dirty: false,
+        };
+
+        let flush_msg = |seq: i32| {
+            Builder::new()
+                .code(curvine_fs_api::RpcCode::WriteBlock)
+                .request(RequestStatus::Running)
+                .req_id(1)
+                .seq_id(seq)
+                .proto_header(DataHeaderProto {
+                    offset: 0,
+                    flush: true,
+                    is_last: false,
+                })
+                .build()
+        };
+
+        // First flush: the initial watermark is persisted.
+        let _: Message = handler.write(&flush_msg(1))?;
+        assert_eq!(
+            operations.lock().unwrap().as_slice(),
+            ["flush", "sync"],
+            "the first flush must sync and persist the watermark"
+        );
+        assert_eq!(write_watermark::read(&path), Some(0));
+
+        // Hold the published sidecar open so its inode cannot be recycled: an
+        // atomic-rename replacement unlinks this inode and puts a different one
+        // at the path, so both the identity and the link count below expose a
+        // rewrite that a content re-read would hide.
+        let published = std::fs::File::open(&sidecar)?;
+        let published_ino = published.metadata()?.ino();
+
+        // An idle hflush repeats nothing: no flush, no sync, no rewrite.
+        let _: Message = handler.write(&flush_msg(2))?;
+        assert_eq!(
+            operations.lock().unwrap().as_slice(),
+            ["flush", "sync"],
+            "an idle hflush must not touch the device or the sidecar"
+        );
+        assert_eq!(write_watermark::read(&path), Some(0));
+        assert_eq!(
+            std::fs::metadata(&sidecar)?.ino(),
+            published_ino,
+            "an idle hflush must not replace the watermark sidecar"
+        );
+        assert_eq!(
+            published.metadata()?.nlink(),
+            1,
+            "an idle hflush must not unlink the published sidecar"
+        );
+
+        // New bytes make the next flush sync and rewrite the watermark.
+        let msg = Builder::new()
+            .code(curvine_fs_api::RpcCode::WriteBlock)
+            .request(RequestStatus::Running)
+            .req_id(1)
+            .seq_id(3)
+            .data(DataSlice::from_str("ab"))
+            .build();
+        let _: Message = handler.write(&msg)?;
+        let _: Message = handler.write(&flush_msg(4))?;
+        assert_eq!(
+            operations.lock().unwrap().as_slice(),
+            ["flush", "sync", "write", "flush", "sync"],
+            "a flush after new writes must sync and persist again"
+        );
+        assert_eq!(write_watermark::read(&path), Some(2));
+        assert_ne!(
+            std::fs::metadata(&sidecar)?.ino(),
+            published_ino,
+            "new durable bytes must republish the watermark sidecar"
+        );
+        assert_eq!(
+            published.metadata()?.nlink(),
+            0,
+            "the republish must unlink the previously published sidecar"
+        );
+
+        let _ = write_watermark::remove(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A block path under a per-test temp dir; an absolute path lets a flush
+    /// reach the watermark sidecar.
+    fn block_path(tag: &str) -> FsResult<(std::path::PathBuf, std::path::PathBuf)> {
+        let dir = std::env::temp_dir().join(format!(
+            "write-handler-sidecar-{tag}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("block");
+        Ok((dir, path))
+    }
+
+    /// Handler over `io` for a single opened block, ready for `write()` frames.
+    fn sidecar_handler<IO: BlockIO + 'static>(
+        tag: &str,
+        io: IO,
+        block_size: i64,
+    ) -> FsResult<WriteHandler> {
+        Ok(WriteHandler {
+            store: create_test_store(tag)?,
+            context: Some(WriteContext {
+                block: ExtendedBlock::new(1, 0, StorageType::Disk, FileType::File),
+                req_id: 1,
+                chunk_size: 1024,
+                short_circuit: false,
+                off: 0,
+                block_size,
+                dir_id: 0,
+                dir_metrics: None,
+            }),
+            file: Some(BlockWriteContext::new(io, 0, block_size, 0)?),
+            lease: None,
+            is_commit: false,
+            io_slow_us: 0,
+            metrics: Worker::get_metrics()?,
+            client_addr: "test".to_string(),
+            pending_abort: None,
+            aborted: false,
+            persisted_watermark: None,
+            watermark_dirty: false,
+        })
+    }
+
+    fn running_flush(req_id: i64, seq_id: i32) -> Message {
+        Builder::new()
+            .code(curvine_fs_api::RpcCode::WriteBlock)
+            .request(RequestStatus::Running)
+            .req_id(req_id)
+            .seq_id(seq_id)
+            .proto_header(DataHeaderProto {
+                offset: 0,
+                flush: true,
+                is_last: false,
+            })
+            .build()
+    }
+
+    fn running_seek(req_id: i64, seq_id: i32, offset: i64) -> Message {
+        Builder::new()
+            .code(curvine_fs_api::RpcCode::WriteBlock)
+            .request(RequestStatus::Running)
+            .req_id(req_id)
+            .seq_id(seq_id)
+            .proto_header(DataHeaderProto {
+                offset,
+                flush: false,
+                is_last: false,
+            })
+            .build()
+    }
+
+    fn running_data(req_id: i64, seq_id: i32, data: &'static str) -> Message {
+        Builder::new()
+            .code(curvine_fs_api::RpcCode::WriteBlock)
+            .request(RequestStatus::Running)
+            .req_id(req_id)
+            .seq_id(seq_id)
+            .data(DataSlice::from_str(data))
+            .build()
+    }
+
+    /// Records calls like `RecordingBlockIO`, but every write fails after its
+    /// payload may have landed in part, as ENOSPC does.
+    struct FailingWriteBlockIO {
+        operations: Arc<Mutex<Vec<&'static str>>>,
+        path: String,
+    }
+
+    impl BlockIO for FailingWriteBlockIO {
+        fn read_region(
+            &mut self,
+            _enable_send_file: bool,
+            _len: i32,
+        ) -> curvine_io::IOResult<DataSlice> {
+            Err(curvine_io::IOError::new(std::io::Error::other(
+                "read not supported",
+            )))
+        }
+
+        fn write_region(&mut self, _region: &DataSlice) -> curvine_io::IOResult<()> {
+            self.operations.lock().unwrap().push("write");
+            Err(curvine_io::IOError::new(std::io::Error::other("disk full")))
+        }
+
+        fn write_all(&mut self, _buf: &[u8]) -> curvine_io::IOResult<()> {
+            Err(curvine_io::IOError::new(std::io::Error::other(
+                "write_all not supported",
+            )))
+        }
+
+        fn read_all(&mut self, _buf: &mut [u8]) -> curvine_io::IOResult<()> {
+            Err(curvine_io::IOError::new(std::io::Error::other(
+                "read_all not supported",
+            )))
+        }
+
+        fn flush(&mut self) -> curvine_io::IOResult<()> {
+            self.operations.lock().unwrap().push("flush");
+            Ok(())
+        }
+
+        fn sync_data(&mut self) -> curvine_io::IOResult<()> {
+            self.operations.lock().unwrap().push("sync");
+            Ok(())
+        }
+
+        fn seek(&mut self, pos: i64) -> curvine_io::IOResult<i64> {
+            Ok(pos)
+        }
+
+        fn pos(&self) -> i64 {
+            0
+        }
+
+        fn len(&self) -> i64 {
+            0
+        }
+
+        fn path(&self) -> &str {
+            &self.path
+        }
+
+        fn resize(
+            &mut self,
+            _truncate: bool,
+            _off: i64,
+            _len: i64,
+            _mode: i32,
+        ) -> curvine_io::IOResult<()> {
+            Err(curvine_io::IOError::new(std::io::Error::other(
+                "resize not supported",
+            )))
+        }
+    }
+
+    // Overwriting flushed bytes keeps the durable extent where it was while
+    // making the bytes inside it new, so the idle shortcut must not apply.
+    #[test]
+    fn overwrite_after_flush_still_syncs() -> FsResult<()> {
+        let block_size = 1024_i64;
+        let operations = Arc::new(Mutex::new(Vec::new()));
+        let (dir, path) = block_path("overwrite")?;
+        let mut handler = sidecar_handler(
+            "overwrite",
+            RecordingBlockIO {
+                operations: operations.clone(),
+                path: path.to_string_lossy().to_string(),
+            },
+            block_size,
+        )?;
+
+        let _: Message = handler.write(&running_data(1, 1, "0123456789"))?;
+        let _: Message = handler.write(&running_flush(1, 2))?;
+        assert_eq!(
+            operations.lock().unwrap().as_slice(),
+            ["write", "flush", "sync"]
+        );
+        assert_eq!(write_watermark::read(&path), Some(10));
+
+        let _: Message = handler.write(&running_seek(1, 3, 0))?;
+        let _: Message = handler.write(&running_data(1, 4, "abcdefghij"))?;
+        let _: Message = handler.write(&running_flush(1, 5))?;
+        assert_eq!(
+            operations.lock().unwrap().as_slice(),
+            ["write", "flush", "sync", "write", "flush", "sync"],
+            "an overwrite that keeps the durable extent must still sync"
+        );
+        assert_eq!(write_watermark::read(&path), Some(10));
+
+        let _: Message = handler.write(&running_flush(1, 6))?;
+        assert_eq!(
+            operations.lock().unwrap().as_slice(),
+            ["write", "flush", "sync", "write", "flush", "sync"],
+            "the flush after that sync is idle again"
+        );
+
+        let _ = write_watermark::remove(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    // A publish replaces the sidecar by an atomic rename, so a sidecar that was
+    // removed stays absent only when the idle flush really skipped the write.
+    #[test]
+    fn empty_hflush_does_not_republish_a_removed_sidecar() -> FsResult<()> {
+        let block_size = 1024_i64;
+        let operations = Arc::new(Mutex::new(Vec::new()));
+        let (dir, path) = block_path("removed-sidecar")?;
+        let mut handler = sidecar_handler(
+            "removed-sidecar",
+            RecordingBlockIO {
+                operations: operations.clone(),
+                path: path.to_string_lossy().to_string(),
+            },
+            block_size,
+        )?;
+
+        let _: Message = handler.write(&running_data(1, 1, "hello"))?;
+        let _: Message = handler.write(&running_flush(1, 2))?;
+        assert_eq!(write_watermark::read(&path), Some(5));
+
+        write_watermark::remove(&path)?;
+        let _: Message = handler.write(&running_flush(1, 3))?;
+        assert_eq!(
+            write_watermark::read(&path),
+            None,
+            "an idle hflush must not republish the watermark sidecar"
+        );
+
+        let _: Message = handler.write(&running_data(1, 4, "world"))?;
+        let _: Message = handler.write(&running_flush(1, 5))?;
+        assert_eq!(
+            write_watermark::read(&path),
+            Some(10),
+            "new durable bytes must republish the watermark sidecar"
+        );
+
+        let _ = write_watermark::remove(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    // A write can land a prefix of its payload and still report an error such
+    // as ENOSPC. The retained handler must then treat the extent as dirty, or
+    // the next idle flush reports success without syncing those bytes.
+    #[test]
+    fn failed_write_keeps_the_next_flush_from_taking_the_idle_shortcut() -> FsResult<()> {
+        let block_size = 1024_i64;
+        let operations = Arc::new(Mutex::new(Vec::new()));
+        let (dir, path) = block_path("failed-write")?;
+        let mut handler = sidecar_handler(
+            "failed-write",
+            FailingWriteBlockIO {
+                operations: operations.clone(),
+                path: path.to_string_lossy().to_string(),
+            },
+            block_size,
+        )?;
+
+        // Persist the empty extent first, so the idle shortcut is available.
+        let _: Message = handler.write(&running_flush(1, 1))?;
+        assert_eq!(operations.lock().unwrap().as_slice(), ["flush", "sync"]);
+
+        let err = handler.write(&running_data(1, 2, "abcd")).unwrap_err();
+        assert!(
+            err.to_string().contains("disk full"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            handler.watermark_dirty,
+            "a failed write must leave the watermark dirty"
+        );
+
+        let _: Message = handler.write(&running_flush(1, 3))?;
+        assert_eq!(
+            operations.lock().unwrap().as_slice(),
+            ["flush", "sync", "write", "flush", "sync"],
+            "a flush after a failed write must sync instead of taking the idle shortcut"
+        );
+
+        let _ = write_watermark::remove(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    // Two ordinary writers may share one staging file. After A persists, B can
+    // rewrite or extend that file without touching A's session state, so A's
+    // next empty hflush must not report success for bytes B changed.
+    #[test]
+    fn overlapping_writer_disables_the_idle_shortcut() -> FsResult<()> {
+        let block_size = 512_i64;
+        let store = create_test_store("overlap-idle-flush")?;
+        let block = ExtendedBlock::new(1, 0, StorageType::Mem, FileType::File);
+
+        // Same order as the store's own overlap tests: A holds its lease
+        // before the block is opened.
+        let lease_a = store
+            .ordinary_write_lease(block.id)?
+            .ok_or_else(|| FsError::common("ordinary write lease for A"))?;
+        let meta = store.open_block(&ExtendedBlock {
+            len: block_size,
+            ..block.clone()
+        })?;
+
+        let mut handler = WriteHandler {
+            store: store.clone(),
+            context: Some(WriteContext {
+                block: block.clone(),
+                req_id: 1,
+                chunk_size: 1024,
+                short_circuit: false,
+                off: 0,
+                block_size,
+                dir_id: meta.dir_id(),
+                dir_metrics: None,
+            }),
+            file: Some(store.open_writer(&meta, 0)?),
+            lease: Some(lease_a),
+            is_commit: false,
+            io_slow_us: 0,
+            metrics: Worker::get_metrics()?,
+            client_addr: "writer-a".to_string(),
+            pending_abort: None,
+            aborted: false,
+            persisted_watermark: None,
+            watermark_dirty: false,
+        };
+
+        let _: Message = handler.write(&running_data(1, 1, "hello"))?;
+        let _: Message = handler.write(&running_flush(1, 2))?;
+        let path = std::path::PathBuf::from(
+            handler
+                .file
+                .as_ref()
+                .expect("the writer stays open")
+                .path()
+                .to_string(),
+        );
+        assert_eq!(write_watermark::read(&path), Some(5));
+
+        // B appends 5 bytes and disconnects, all before A flushes again.
+        let lease_b = store
+            .ordinary_write_lease(block.id)?
+            .ok_or_else(|| FsError::common("ordinary write lease for B"))?;
+        let mut writer_b = store.open_writer(&meta, 5)?;
+        writer_b.write_region(&DataSlice::from_str("world"))?;
+        writer_b.flush()?;
+        drop(writer_b);
+        drop(lease_b);
+
+        // A wrote nothing of its own, but the staging file it covers grew.
+        let _: Message = handler.write(&running_flush(1, 3))?;
+        assert_eq!(
+            write_watermark::read(&path),
+            Some(10),
+            "a block that had overlapping writers must not take the idle shortcut"
+        );
+
+        let _ = write_watermark::remove(&path);
+        Ok(())
+    }
+
+    // A bdev layout reports a device name (`Nvme0n1`), not an absolute staging
+    // path, so it has no sidecar. Its flush is still repeatable device work: the
+    // session records what it synced either way and skips an idle hflush.
+    #[test]
+    fn non_staging_device_takes_the_idle_shortcut() -> FsResult<()> {
+        let block_size = 1024_i64;
+        let operations = Arc::new(Mutex::new(Vec::new()));
+        let mut handler = sidecar_handler(
+            "bdev-idle",
+            RecordingBlockIO {
+                operations: operations.clone(),
+                path: "Nvme0n1".to_string(),
+            },
+            block_size,
+        )?;
+
+        let _: Message = handler.write(&running_flush(1, 1))?;
+        assert_eq!(
+            operations.lock().unwrap().as_slice(),
+            ["flush", "sync"],
+            "the first flush of a session must reach the device"
+        );
+
+        let _: Message = handler.write(&running_flush(1, 2))?;
+        assert_eq!(
+            operations.lock().unwrap().as_slice(),
+            ["flush", "sync"],
+            "an idle hflush of a device without a staging file must not be resubmitted"
+        );
+
+        let _: Message = handler.write(&running_data(1, 3, "abc"))?;
+        let _: Message = handler.write(&running_flush(1, 4))?;
+        assert_eq!(
+            operations.lock().unwrap().as_slice(),
+            ["flush", "sync", "write", "flush", "sync"],
+            "new bytes must reach the device again"
+        );
         Ok(())
     }
 
@@ -1242,6 +1832,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            persisted_watermark: None,
+            watermark_dirty: false,
         };
 
         let header = DataHeaderProto {
@@ -1483,6 +2075,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            persisted_watermark: None,
+            watermark_dirty: false,
         };
 
         let msg = Builder::new()
@@ -1564,6 +2158,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            persisted_watermark: None,
+            watermark_dirty: false,
         };
 
         let msg = Builder::new()
@@ -1801,6 +2397,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            persisted_watermark: None,
+            watermark_dirty: false,
         };
 
         let msg = Builder::new()
@@ -1903,6 +2501,7 @@ mod tests {
         let file = BlockWriteContext::new(
             RecordingBlockIO {
                 operations: Arc::new(Mutex::new(Vec::new())),
+                path: "recording".to_string(),
             },
             0,
             block_size,
@@ -1934,6 +2533,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            persisted_watermark: None,
+            watermark_dirty: false,
         };
 
         let msg = Builder::new()
@@ -2021,6 +2622,7 @@ mod tests {
             file: Some(BlockWriteContext::new(
                 RecordingBlockIO {
                     operations: Arc::new(Mutex::new(Vec::new())),
+                    path: "recording".to_string(),
                 },
                 0,
                 block_size,
@@ -2035,6 +2637,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            persisted_watermark: None,
+            watermark_dirty: false,
         };
         let msg = complete_msg(&block, block_size, 1);
 
@@ -2075,6 +2679,7 @@ mod tests {
         let file = BlockWriteContext::new(
             RecordingBlockIO {
                 operations: Arc::new(Mutex::new(Vec::new())),
+                path: "recording".to_string(),
             },
             0,
             block_size,
@@ -2106,6 +2711,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            persisted_watermark: None,
+            watermark_dirty: false,
         };
 
         let msg = Builder::new()
@@ -2240,6 +2847,7 @@ mod tests {
             file: Some(BlockWriteContext::new(
                 RecordingBlockIO {
                     operations: Arc::new(Mutex::new(Vec::new())),
+                    path: "recording".to_string(),
                 },
                 0,
                 block_size,
@@ -2252,6 +2860,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            persisted_watermark: None,
+            watermark_dirty: false,
         };
         let first_msg = Builder::new()
             .code(curvine_fs_api::RpcCode::WriteBlock)
@@ -2309,6 +2919,7 @@ mod tests {
             file: Some(BlockWriteContext::new(
                 RecordingBlockIO {
                     operations: Arc::new(Mutex::new(Vec::new())),
+                    path: "recording".to_string(),
                 },
                 0,
                 block_size,
@@ -2321,6 +2932,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            persisted_watermark: None,
+            watermark_dirty: false,
         };
         let msg = Builder::new()
             .code(curvine_fs_api::RpcCode::WriteBlock)
@@ -2438,6 +3051,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            persisted_watermark: None,
+            watermark_dirty: false,
         };
 
         let msg = Builder::new()
@@ -2543,6 +3158,7 @@ mod tests {
         let file = BlockWriteContext::new(
             RecordingBlockIO {
                 operations: Arc::new(Mutex::new(Vec::new())),
+                path: "recording".to_string(),
             },
             0,
             block_size,
@@ -2572,6 +3188,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            persisted_watermark: None,
+            watermark_dirty: false,
         };
 
         let msg = Builder::new()
@@ -2710,6 +3328,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            persisted_watermark: None,
+            watermark_dirty: false,
         };
 
         // RPC 1: uncertain flush, and the quarantine-abort itself fails.
@@ -2799,6 +3419,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            persisted_watermark: None,
+            watermark_dirty: false,
         };
 
         // RPC 1: flush fails, abort fails too.
@@ -2885,6 +3507,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            persisted_watermark: None,
+            watermark_dirty: false,
         };
 
         store.set_force_transient_abort_failure_for_test(true);
@@ -2950,6 +3574,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            persisted_watermark: None,
+            watermark_dirty: false,
         };
         Ok((store, block, handler))
     }
@@ -3037,6 +3663,7 @@ mod tests {
             file: Some(BlockWriteContext::new(
                 RecordingBlockIO {
                     operations: Arc::new(Mutex::new(Vec::new())),
+                    path: "recording".to_string(),
                 },
                 0,
                 block_size,
@@ -3051,6 +3678,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            persisted_watermark: None,
+            watermark_dirty: false,
         };
 
         handler
@@ -3114,6 +3743,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            persisted_watermark: None,
+            watermark_dirty: false,
         };
 
         let first = handler
@@ -3192,6 +3823,8 @@ mod tests {
             client_addr: "writer-a".to_string(),
             pending_abort: None,
             aborted: false,
+            persisted_watermark: None,
+            watermark_dirty: false,
         };
         store.set_force_transient_abort_failure_for_test(true);
         handler_a
@@ -3346,6 +3979,8 @@ mod tests {
             client_addr: "writer-a".to_string(),
             pending_abort: None,
             aborted: false,
+            persisted_watermark: None,
+            watermark_dirty: false,
         };
         store.set_force_transient_abort_failure_for_test(true);
         handler_a
@@ -3416,6 +4051,8 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
+            persisted_watermark: None,
+            watermark_dirty: false,
         };
 
         // Cancel naming block 55 with the opened writer's req_id.
