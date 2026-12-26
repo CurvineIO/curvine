@@ -179,6 +179,26 @@ previous footprint set `transfer_io_threads = 0` (still supported).
 local block I/O of that runtime. A write that finds the pool full waits; it
 does not fail.
 
+## COSN mounts: embedded libhdfs JVM
+
+COSN mounts run through libhdfs, which creates a JVM inside the Curvine process
+that opens a COSN mount — worker, transfer, a fuse client built with
+`--ufs cosn`, or a CLI probe — on the first COSN access. With no explicit heap
+flags that JVM's max heap is **1/4 of physical RAM** (30 GiB on a 126 GB host),
+and the committed heap stays resident after a load until a Full GC. Count it
+when sizing a worker or placing it next to YARN: reserve
+`Curvine process memory + 1/4 physical RAM` per Curvine process that holds a
+COSN JVM (a worker and a fuse client on the same node hold two), or one of them
+becomes the OOM victim.
+
+To size it explicitly, export `LIBHDFS_OPTS` (for example
+`LIBHDFS_OPTS="-Xmx4g -XX:MaxMetaspaceSize=512m"`) in `conf/curvine-env.sh`
+and restart the Curvine processes that carry the JVM (worker, transfer, fuse
+client). Below ~4 GiB, concurrent 8 MiB COSN preads fail with
+`java.lang.OutOfMemoryError: Java heap space`; the full tuning notes and
+verification commands are in
+[curvine-ufs-cosn/README.md](../crates/adapters/curvine-ufs-cosn/README.md#embedded-libhdfs-jvm).
+
 ## Block replication (`[master]`)
 
 `block_replication_enabled` defaults to `true`. When a replica is lost — its
