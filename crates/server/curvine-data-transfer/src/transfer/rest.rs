@@ -952,7 +952,13 @@ fn parse_state(value: &str) -> ApiResult<i32> {
 
 fn validate_page_token(token: Option<&str>) -> ApiResult<()> {
     if let Some(token) = token {
-        if token.trim().parse::<usize>().is_err() {
+        let valid = token
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .and_then(|offset| usize::try_from(offset).ok())
+            .is_some();
+        if !valid {
             return Err(ApiError::bad_request(format!(
                 "invalid page_token '{token}': expected a non-negative integer offset"
             )));
@@ -1412,6 +1418,40 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+        for token in [
+            (i64::MAX as usize + 1).to_string(),
+            usize::MAX.to_string(),
+            "-1".to_string(),
+        ] {
+            let err = collect_jobs(
+                &service,
+                &ListJobsQuery {
+                    page_token: Some(token.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.status, StatusCode::BAD_REQUEST, "{token}");
+        }
+    }
+
+    #[test]
+    fn padded_page_token_is_accepted_instead_of_500() {
+        let (_store, service) = test_service();
+        submit_load(&service, "pad-1");
+        submit_load(&service, "pad-2");
+
+        let resp = collect_jobs(
+            &service,
+            &ListJobsQuery {
+                limit: Some(1),
+                page_token: Some(" 1 ".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("whitespace-padded integer page_token must succeed");
+        assert_eq!(resp.jobs.len(), 1);
     }
 
     #[test]
