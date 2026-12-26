@@ -8929,6 +8929,128 @@ mod tests {
             .collect()
     }
 
+    /// The alias map after a restore names only extra links. Single-link files
+    /// cost nothing; a file with two extra names has exactly those two.
+    #[test]
+    fn a_restore_records_aliases_only_for_extra_links() {
+        let fs = test_fs("restore-aliases-only-extra-links");
+        let data = fs.mkdir("/data", true).unwrap();
+        for i in 0..5 {
+            fs.create(format!("/data/f{i}.log"), true).unwrap();
+        }
+        let linked = fs.create("/data/a.log", true).unwrap();
+        fs.link("/data/a.log", "/data/b.log").unwrap();
+        fs.link("/data/a.log", "/data/c.log").unwrap();
+        let expected = vec![
+            (linked.id, data.id, "b.log".to_string()),
+            (linked.id, data.id, "c.log".to_string()),
+        ];
+        assert_eq!(fs.fs_dir.read().all_link_aliases(), expected);
+
+        fs.restore_from_rocksdb().unwrap();
+        assert_eq!(fs.fs_dir.read().all_link_aliases(), expected);
+    }
+
+    /// A snapshot restore, the production recovery path, derives the same
+    /// alias map that link, unlink, rename and exchange maintained live, and
+    /// the resolver still names every file through it.
+    #[test]
+    fn a_snapshot_restore_derives_the_live_alias_map() {
+        let fs = test_fs("snapshot-restore-alias-map");
+        let scope = fs.mkdir("/data", true).unwrap();
+        fs.mkdir("/data/sub", true).unwrap();
+        let files: Vec<(i64, &str)> = [
+            // Single-link files, and a file renamed in place: no aliases.
+            "/data/plain.log",
+            "/data/renamed.log",
+            // Extra links, one in another directory.
+            "/data/two.log",
+            "/data/sub/cross.log",
+            // The canonical name removed, the extra link survives.
+            "/data/gone.log",
+            // An extra link renamed, then the new name removed.
+            "/data/moved.log",
+            // An extra link moved back onto the removed canonical name.
+            "/data/back.log",
+            // An extra link exchanged with another file.
+            "/data/swap.log",
+            "/data/other.log",
+        ]
+        .into_iter()
+        .map(|path| (fs.create(path, true).unwrap().id, path))
+        .collect();
+        fs.rename(
+            "/data/renamed.log",
+            "/data/renamed2.log",
+            RenameFlags::empty(),
+        )
+        .unwrap();
+        fs.link("/data/two.log", "/data/two-b.log").unwrap();
+        fs.link("/data/two.log", "/data/two-c.log").unwrap();
+        fs.link("/data/sub/cross.log", "/data/cross-b.log").unwrap();
+        fs.link("/data/gone.log", "/data/gone-b.log").unwrap();
+        fs.delete("/data/gone.log", false).unwrap();
+        fs.link("/data/moved.log", "/data/moved-b.log").unwrap();
+        fs.rename(
+            "/data/moved-b.log",
+            "/data/moved-c.log",
+            RenameFlags::empty(),
+        )
+        .unwrap();
+        fs.delete("/data/moved-c.log", false).unwrap();
+        fs.link("/data/back.log", "/data/back-b.log").unwrap();
+        fs.delete("/data/back.log", false).unwrap();
+        fs.rename("/data/back-b.log", "/data/back.log", RenameFlags::empty())
+            .unwrap();
+        fs.link("/data/swap.log", "/data/swap-b.log").unwrap();
+        fs.rename("/data/swap-b.log", "/data/other.log", RenameFlags::EXCHANGE)
+            .unwrap();
+
+        let live = fs.fs_dir.read().all_link_aliases();
+        let names: Vec<&str> = live.iter().map(|(_, _, name)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "two-b.log",
+                "two-c.log",
+                "cross-b.log",
+                "gone-b.log",
+                "moved.log",
+                "swap.log"
+            ]
+        );
+
+        let checkpoint = fs.fs_dir.write().create_checkpoint(1).unwrap();
+        fs.fs_dir.write().restore(&checkpoint, 0).unwrap();
+        assert_eq!(fs.fs_dir.read().all_link_aliases(), live);
+
+        for (id, path) in files {
+            let chain = fs
+                .resolve_export_inode(id, Some(scope.id), Some("/data"))
+                .unwrap_or_else(|e| panic!("{path} must still resolve: {e}"));
+            assert!(chain.len() >= 2, "{path}");
+        }
+    }
+
+    /// Moving an extra link back onto the canonical name that was removed makes
+    /// it canonical again, so nothing is left to record as an alias.
+    #[test]
+    fn a_link_moved_onto_its_former_canonical_name_is_not_an_alias() {
+        let fs = test_fs("export-link-back-onto-canonical");
+        let scope = fs.mkdir("/data", true).unwrap();
+        let file = fs.create("/data/a.log", true).unwrap();
+        fs.link("/data/a.log", "/data/b.log").unwrap();
+        fs.delete("/data/a.log", false).unwrap();
+
+        fs.rename("/data/b.log", "/data/a.log", RenameFlags::empty())
+            .unwrap();
+        assert!(link_alias_names(&fs, file.id).is_empty());
+        let chain = fs
+            .resolve_export_inode(file.id, Some(scope.id), Some("/data"))
+            .unwrap();
+        assert_eq!(export_chain_paths(&chain), vec!["/data", "/data/a.log"]);
+    }
+
     /// Unlinking an extra link drops its alias. The resolver proves every alias
     /// against the live edge, so a leftover record never misleads it, but the
     /// map would otherwise grow with every link and unlink until a restart.
