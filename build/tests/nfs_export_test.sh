@@ -190,7 +190,13 @@ wait_allocatable() { # wait_allocatable <dir> <seconds>
 wait_readable() { # wait_readable <file> <expected-content> <seconds>
     local i
     for i in $(seq 1 $(($3 * 2))); do
-        [ "$(cat "$1" 2>/dev/null)" = "$2" ] && return 0
+        if [ "$(cat "$1" 2>/dev/null)" = "$2" ]; then
+            # The seed writer commits on release, asynchronously. Report any
+            # wait, so a slow commit shows up in the log instead of passing
+            # unnoticed.
+            [ "$i" -gt 1 ] && echo "[nfs-export] $1 became readable after $(( (i - 1) * 500 ))ms"
+            return 0
+        fi
         sleep 0.5
     done
     echo "[nfs-export] $1 never read back its seeded bytes" >&2
