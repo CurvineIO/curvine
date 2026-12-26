@@ -1284,17 +1284,22 @@ impl FsClient {
         // metadata retry budget (`client.rpc_retry_max_duration_ms`, carried to
         // the RPC layer as `io_retry_max_duration_ms`): the leader
         // confirmation, the send, and the second round after a leader change
-        // all share it. A zero budget leaves the previous single attempt bound
-        // by the RPC timeout.
-        let deadline = Instant::now()
-            + Duration::from_millis(self.connector.conf().io_retry_max_duration_ms)
-                .max(self.connector.rpc_timeout());
+        // all share it. A zero budget means retries are disabled, so the
+        // request keeps the previous single attempt bound by the RPC timeout.
+        let retry_budget = Duration::from_millis(self.connector.conf().io_retry_max_duration_ms);
+        let split_attempts = !retry_budget.is_zero();
+        let budget = if split_attempts {
+            retry_budget
+        } else {
+            self.connector.rpc_timeout()
+        };
+        let deadline = Instant::now() + budget;
         // An attempt that already left the client makes the outcome ambiguous:
         // it may have been applied before leadership moved, so the caller must
         // not fall back to the legacy flush on top of it.
         let mut last_error: Option<FsError> = None;
         for attempt in 0..RELEASE_LEADER_ATTEMPTS {
-            let attempt_deadline = self.release_attempt_deadline(deadline, attempt);
+            let attempt_deadline = self.release_attempt_deadline(deadline, attempt, split_attempts);
             let leader = match self.release_capable_leader(attempt_deadline).await {
                 Some(leader) => leader,
                 None => return Self::release_outcome(last_error),
@@ -1309,6 +1314,11 @@ impl FsClient {
                 Ok(msg) => {
                     let rep: FileResizeResponse = msg.parse_header()?;
                     Self::check_release_report(rep.release_applied, release_block_id)?;
+                    Self::check_kept_after_ambiguous(
+                        rep.release_applied,
+                        release_block_id,
+                        last_error.is_some(),
+                    )?;
                     return Ok(Some(ProtoUtils::file_blocks_from_pb(rep.file_blocks)));
                 }
                 // A leader refusal or transport failure is not retried on an
@@ -1341,6 +1351,31 @@ impl FsClient {
         }
     }
 
+    /// Reject a "kept" release that answers an attempt whose own answer was
+    /// lost.
+    ///
+    /// On a first attempt "kept" is expected: another writer owns the block, or
+    /// it already holds data. After an ambiguous attempt it is not, because that
+    /// attempt may have reached a master that ignores `release_block_id` and
+    /// extended the untouched block in place. The block is then non-empty
+    /// without any worker data behind it, and reporting success would accept a
+    /// hole nobody wrote.
+    fn check_kept_after_ambiguous(
+        applied: Option<bool>,
+        release_block_id: i64,
+        ambiguous: bool,
+    ) -> FsResult<()> {
+        if ambiguous && applied == Some(false) {
+            return Err(FsError::common(format!(
+                "the master kept block {release_block_id} after an attempt whose answer was \
+                 lost; the block may have been extended in place without data on any worker, \
+                 so the file must be checked"
+            )));
+        }
+
+        Ok(())
+    }
+
     /// Reject a release-carrying resize whose response does not report what
     /// happened to the released block.
     ///
@@ -1365,11 +1400,18 @@ impl FsClient {
     /// While another round could still try a different peer, an attempt gets
     /// half of what is left: a peer that stops answering would otherwise
     /// consume the whole budget and leave the second round no time to discover
-    /// a healthy replacement.
-    fn release_attempt_deadline(&self, deadline: Instant, attempt: usize) -> Instant {
+    /// a healthy replacement. With retries disabled (`split_attempts == false`)
+    /// there is no second round, so the attempt gets the whole RPC timeout a
+    /// plain connector call would get.
+    fn release_attempt_deadline(
+        &self,
+        deadline: Instant,
+        attempt: usize,
+        split_attempts: bool,
+    ) -> Instant {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let attempts_left = RELEASE_LEADER_ATTEMPTS - attempt;
-        if attempts_left > 1 && self.context.connector.peer_snapshot().len() > 1 {
+        if split_attempts && attempts_left > 1 && self.context.connector.peer_snapshot().len() > 1 {
             Instant::now() + remaining / 2
         } else {
             deadline
@@ -2220,6 +2262,20 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_release_only_counts_after_an_ambiguous_attempt() {
+        // First attempt: "kept" is a deliberate answer (another writer owns the
+        // block), and "applied" is the normal success.
+        assert!(FsClient::check_kept_after_ambiguous(Some(false), 11, false).is_ok());
+        assert!(FsClient::check_kept_after_ambiguous(Some(true), 11, false).is_ok());
+
+        // After an attempt whose answer was lost, "kept" may mean the block was
+        // extended in place by a master that ignored the release.
+        assert!(FsClient::check_kept_after_ambiguous(Some(false), 11, true).is_err());
+        assert!(FsClient::check_kept_after_ambiguous(Some(true), 11, true).is_ok());
+        assert!(FsClient::check_kept_after_ambiguous(None, 11, true).is_ok());
+    }
+
+    #[test]
     fn a_release_attempt_reserves_time_for_another_peer() {
         // The context already holds one master.
         let context = mutation_test_context(false);
@@ -2228,20 +2284,27 @@ mod tests {
 
         // One master cannot be replaced, so the attempt may use the whole
         // budget.
-        assert_eq!(client.release_attempt_deadline(deadline, 0), deadline);
+        assert_eq!(client.release_attempt_deadline(deadline, 0, true), deadline);
 
         context
             .connector
             .add_node(peer(2, &InetAddr::new("127.0.0.1", 7082)))
             .unwrap();
-        let split = client.release_attempt_deadline(deadline, 0);
+        let split = client.release_attempt_deadline(deadline, 0, true);
         assert!(
             split < deadline,
             "half of the budget is left for the round that may find another leader"
         );
 
         // The last round gets everything that is left.
-        assert_eq!(client.release_attempt_deadline(deadline, 1), deadline);
+        assert_eq!(client.release_attempt_deadline(deadline, 1, true), deadline);
+
+        // Retries disabled: one attempt, bounded by the RPC timeout, so the
+        // first attempt is not shortened either.
+        assert_eq!(
+            client.release_attempt_deadline(deadline, 0, false),
+            deadline
+        );
     }
 
     #[test]

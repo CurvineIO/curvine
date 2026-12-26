@@ -24,7 +24,8 @@
 use curvine_client::file::{CurvineFileSystem, FsContext, MasterContract, MasterHandshake};
 use curvine_core_error::CommonResult;
 use curvine_fs_api::{Path, Reader, Writer};
-use curvine_model::CAP_RESIZE_RELEASE_BLOCK;
+use curvine_model::FileAllocOpts;
+use curvine_model::{CAP_RESIZE_RELEASE_BLOCK, MAX_FILE_BLOCKS};
 use curvine_runtime::runtime::RpcRuntime;
 use curvine_server::master::fs::MasterFilesystem;
 use curvine_tests::Testing;
@@ -138,6 +139,63 @@ fn sparse_extend_releases_the_first_block_on_the_resize() -> CommonResult<()> {
             "without the capability the resize releases through its flush"
         );
 
+        Ok(())
+    })
+}
+
+/// A resize the master rejects must not leave the untouched pre-allocated block
+/// behind: the writer that took its id is dropped on the error, so a later
+/// writer of the same file would extend that block into a hole no worker wrote.
+#[test]
+fn a_rejected_resize_releases_the_untouched_block() -> CommonResult<()> {
+    let testing = Testing::builder().default().build()?;
+    let cluster = testing.start_cluster()?;
+    let mut conf = testing.get_active_cluster_conf()?;
+    conf.client.short_circuit = false;
+    conf.client.block_size = BLOCK_SIZE;
+    conf.client.alloc_first_block_on_create = true;
+    let rt = Arc::new(conf.client_rpc_conf().create_runtime());
+    let fs = testing.get_fs(Some(rt.clone()), Some(conf))?;
+    let master = cluster.get_active_master_fs();
+
+    rt.block_on(async move {
+        fs.handshake().await?;
+
+        let path = Path::from_str("/resize_release/rejected.data")?;
+        let mut writer = fs.create(&path, true).await?;
+        let pre_allocated = master_block_ids(&master, path.path())?;
+        assert_eq!(pre_allocated.len(), 1, "create pre-allocates block 0");
+
+        // Inside MAX_FILE_SIZE but one block over the live block cap, so the
+        // request passes validation and the master refuses it at the inode
+        // layer with the pre-allocation still in place.
+        let too_many_blocks = (MAX_FILE_BLOCKS + 1) * BLOCK_SIZE;
+        writer
+            .resize(FileAllocOpts::with_truncate(too_many_blocks))
+            .await
+            .expect_err("the master cannot store that many blocks");
+
+        assert!(
+            master_block_ids(&master, path.path())?.is_empty(),
+            "a failed resize must release the block it took for the request"
+        );
+
+        // The file is now writable again without a hole: a later sparse extend
+        // allocates fresh blocks instead of extending an untouched one.
+        drop(writer);
+        let mut writer = fs.open_for_write(&path, false).await?;
+        writer.seek(BLOCK_SIZE * 2).await?;
+        writer.write(b"z").await?;
+        writer.complete().await?;
+
+        let released = pre_allocated[0];
+        assert!(
+            !master_block_ids(&master, path.path())?.contains(&released),
+            "the untouched block must not reappear in the file"
+        );
+        let mut expect = vec![0u8; (BLOCK_SIZE * 2) as usize];
+        expect.push(b'z');
+        assert_eq!(read_all(&fs, &path).await?, expect);
         Ok(())
     })
 }

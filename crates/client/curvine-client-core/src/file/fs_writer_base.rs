@@ -346,6 +346,20 @@ impl FsWriterBase {
         self.pending_release = None;
     }
 
+    /// Release the pending block through a flush, for the failure path.
+    ///
+    /// The writer is dropped on error and takes the release id with it, so the
+    /// untouched tail would be left for the next sparse resize to extend into a
+    /// hole. CompleteFile carries the release id in every master version, so
+    /// this is the fallback that needs no capability.
+    async fn settle_pending_release(&mut self) -> FsResult<()> {
+        if self.pending_release.is_none() && self.first_block.is_none() {
+            return Ok(());
+        }
+
+        self.flush().await
+    }
+
     // Write is completed, perform the following operations
     // 1. Submit the last block.
     pub async fn complete(&mut self) -> FsResult<()> {
@@ -782,7 +796,7 @@ impl FsWriterBase {
                 // `None` means no leader confirmed the capability for this
                 // request, so the release stays pending and the flush below
                 // performs it instead.
-                if let Some(file_blocks) = self
+                match self
                     .fs_client
                     .resize_by_id_release(
                         &self.path,
@@ -790,10 +804,28 @@ impl FsWriterBase {
                         release_opts,
                         block_id,
                     )
-                    .await?
+                    .await
                 {
-                    self.confirm_release();
-                    return Ok(file_blocks);
+                    Ok(Some(file_blocks)) => {
+                        self.confirm_release();
+                        return Ok(file_blocks);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        // The caller drops this writer on error, and with it the
+                        // pending release id, so no later writer of the file can
+                        // tell the untouched block apart from one holding data.
+                        // Settle it the way every master understands before the
+                        // error escapes; a block that is already gone makes that
+                        // release a no-op.
+                        if let Err(settle) = self.settle_pending_release().await {
+                            warn!(
+                                "could not release the untouched block before dropping the \
+                                 writer: {settle}"
+                            );
+                        }
+                        return Err(e);
+                    }
                 }
             }
         }
