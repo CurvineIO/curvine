@@ -9,6 +9,7 @@ description = "Curvine worker block storage service."
 
 [features]
 default = []
+compio-net = ["curvine-rpc/compio-net"]
 spdk = [
     "dep:curvine-storage-spdk",
     "curvine-storage-spdk/spdk",
