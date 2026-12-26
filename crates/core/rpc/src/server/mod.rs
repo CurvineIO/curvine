@@ -18,14 +18,13 @@ pub use self::compio_conf::CompioConf;
 mod network_backend;
 pub use self::network_backend::NetworkBackend;
 
-// Nothing outside its tests uses the codec until the Compio server is added.
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
-#[cfg_attr(not(test), allow(dead_code))]
 mod compio_frame;
 
-// Not used until the Compio server is added.
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
-#[cfg_attr(not(test), allow(dead_code))]
+mod compio_server;
+
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
 mod compio_shard;
 
 #[cfg(all(test, feature = "compio-net", target_os = "linux"))]

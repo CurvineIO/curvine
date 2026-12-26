@@ -150,17 +150,19 @@ pub(crate) async fn dispatch_with_guard<M: MessageHandler, G: Send + 'static>(
         }
     };
 
-    let response = if response.total_len() > MAX_FRAME_SIZE as usize {
-        let err = CommonErrorExt::from(format!(
-            "request({}) response frame is {} bytes, over the {} byte limit",
-            response.req_id(),
-            response.total_len(),
-            MAX_FRAME_SIZE
-        ));
-        response.error_ext(&err)
-    } else {
-        response
-    };
+    Ok(limit_response(response, MAX_FRAME_SIZE as usize))
+}
 
-    Ok(response)
+/// Replaces a response whose frame is over `limit` bytes with an error response.
+pub(crate) fn limit_response(response: Message, limit: usize) -> Message {
+    if response.total_len() <= limit {
+        return response;
+    }
+    let err = CommonErrorExt::from(format!(
+        "request({}) response frame is {} bytes, over the {} byte limit",
+        response.req_id(),
+        response.total_len(),
+        limit
+    ));
+    response.error_ext(&err)
 }

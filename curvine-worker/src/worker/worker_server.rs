@@ -475,7 +475,6 @@ mod network_backend_tests {
 
     #[test]
     fn worker_rejects_an_unavailable_backend_before_startup() {
-        assert!(!NetworkBackend::Compio.compiled());
         let mut conf = ClusterConf::default();
         conf.worker.network_backend = NetworkBackend::Compio;
 

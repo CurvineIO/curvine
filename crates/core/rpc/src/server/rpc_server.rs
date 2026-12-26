@@ -13,16 +13,27 @@
 // limitations under the License.
 
 use crate::handler::{HandlerService, MessageHandler, RpcFrame};
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+use crate::server::compio_server;
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+use crate::server::compio_shard::{CompioShards, ShardsStopped};
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+use crate::server::NetworkBackend;
 use crate::server::{ServerConf, ServerMonitor, ServerStateListener};
 use curvine_core_error::CommonResult;
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+use curvine_io::IOResult;
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+use curvine_net::net::ConnState;
 use curvine_net::net::{InetAddr, NetUtils};
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use curvine_runtime::sync::StateCtl;
 use log::*;
 use socket2::SockRef;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::{env, thread};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 
 pub struct RpcServer<S> {
@@ -32,6 +43,9 @@ pub struct RpcServer<S> {
     addr: InetAddr,
     monitor: ServerMonitor,
     stop: Arc<Notify>,
+    /// Set while connections are served on Compio shards.
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    shards_stopped: Mutex<Option<ShardsStopped>>,
     shutdown_hook: Mutex<Vec<Box<dyn FnOnce() + Send + Sync + 'static>>>,
 }
 
@@ -53,6 +67,8 @@ where
             addr,
             monitor: ServerMonitor::new(),
             stop: Arc::new(Notify::new()),
+            #[cfg(all(feature = "compio-net", target_os = "linux"))]
+            shards_stopped: Mutex::new(None),
             shutdown_hook: Mutex::new(vec![]),
         }
     }
@@ -67,6 +83,8 @@ where
             addr,
             monitor: ServerMonitor::new(),
             stop: Arc::new(Notify::new()),
+            #[cfg(all(feature = "compio-net", target_os = "linux"))]
+            shards_stopped: Mutex::new(None),
             shutdown_hook: Mutex::new(vec![]),
         }
     }
@@ -141,6 +159,16 @@ where
 
         self.monitor.advance_shutdown();
 
+        // Leaving `run` dropped the shards; wait for their connections to end
+        // before the hooks release what the handlers use.
+        #[cfg(all(feature = "compio-net", target_os = "linux"))]
+        {
+            let stopped = self.shards_stopped.lock().unwrap().take();
+            if let Some(stopped) = stopped {
+                stopped.wait().await;
+            }
+        }
+
         // Perform a cleanup operation.
         self.do_shutdown_hook().await;
 
@@ -150,6 +178,7 @@ where
     }
 
     pub async fn run(&self) -> CommonResult<()> {
+        self.conf.validate()?;
         let bind_addr = self.get_bind_addr();
         // Prefer a pre-bound listener from the test port reservation map.
         // This eliminates the TOCTOU race between port discovery and actual bind
@@ -162,36 +191,32 @@ where
             None => TcpListener::bind(&bind_addr).await?,
         };
         info!(
-            "Rpc server [{}] start successfully, bind address: {}, hostname: {}, thread_name: {}, io threads: {}, worker threads: {}",
+            "Rpc server [{}] start successfully, bind address: {}, hostname: {}, thread_name: {}, io threads: {}, worker threads: {}, network backend: {}",
             self.conf.name,
             bind_addr,
             self.addr.hostname,
             self.rt.thread_name(),
             self.rt.io_threads(),
-            self.rt.worker_threads()
+            self.rt.worker_threads(),
+            self.conf.network_backend
         );
+
+        #[cfg(all(feature = "compio-net", target_os = "linux"))]
+        if self.conf.network_backend == NetworkBackend::Compio {
+            match self.start_shards() {
+                Ok(shards) => return self.run_on_shards(listener, &bind_addr, shards).await,
+                // No connection has been accepted yet, so Tokio can take over.
+                Err(e) => warn!(
+                    "Rpc server [{}] cannot use the compio backend, using tokio: {}",
+                    self.conf.name, e
+                ),
+            }
+        }
+
         self.monitor.advance_running();
 
         loop {
-            let (stream, client_addr) = match listener.accept().await {
-                Ok(conn) => conn,
-                Err(e) => {
-                    error!(
-                        "accept error on {}: {}. Possible system resource exhaustion; \
-                        please check open file descriptors/handles limits, \
-                        ephemeral port range and usage, process/thread limits, and OS socket backlog limits",
-                        bind_addr,
-                        e
-                    );
-                    continue;
-                }
-            };
-
-            // Set the tcp parameter through socket2.
-            let sock_ref = SockRef::from(&stream);
-            sock_ref.set_keepalive(true)?;
-            sock_ref.set_tcp_nodelay(true)?;
-
+            let (stream, client_addr) = Self::accept(&listener, &bind_addr).await?;
             let frame = RpcFrame::with_server(stream, &self.conf);
             let bind_addr = self.bind_addr().clone();
             if self.service.is_stream() {
@@ -214,6 +239,85 @@ where
                 });
             }
         }
+    }
+
+    async fn accept(
+        listener: &TcpListener,
+        bind_addr: &str,
+    ) -> CommonResult<(TcpStream, SocketAddr)> {
+        let (stream, client_addr) = loop {
+            match listener.accept().await {
+                Ok(conn) => break conn,
+                Err(e) => {
+                    error!(
+                        "accept error on {}: {}. Possible system resource exhaustion; \
+                        please check open file descriptors/handles limits, \
+                        ephemeral port range and usage, process/thread limits, and OS socket backlog limits",
+                        bind_addr,
+                        e
+                    );
+                }
+            }
+        };
+
+        // Set the tcp parameter through socket2.
+        let sock_ref = SockRef::from(&stream);
+        sock_ref.set_keepalive(true)?;
+        sock_ref.set_tcp_nodelay(true)?;
+        Ok((stream, client_addr))
+    }
+
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    fn start_shards(&self) -> IOResult<CompioShards<compio_server::Connection<S::Item>>> {
+        if !self.service.is_stream() {
+            return err_box!("it handles one request at a time per connection, and this service dispatches concurrently");
+        }
+        let (shards, stopped) = compio_server::start(&self.conf, self.rt.clone())?;
+        *self.shards_stopped.lock().unwrap() = Some(stopped);
+        Ok(shards)
+    }
+
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    async fn run_on_shards(
+        &self,
+        listener: TcpListener,
+        bind_addr: &str,
+        shards: CompioShards<compio_server::Connection<S::Item>>,
+    ) -> CommonResult<()> {
+        self.monitor.advance_running();
+
+        loop {
+            let (stream, client) = Self::accept(&listener, bind_addr).await?;
+            let conn_state = self.service.has_conn_state().then(|| {
+                let local = stream
+                    .local_addr()
+                    .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
+                ConnState::new(client.into(), local.into())
+            });
+            let connection = compio_server::Connection {
+                handler: self.service.get_message_handler(conn_state),
+                client,
+            };
+            let stream = match stream.into_std() {
+                Ok(stream) => stream,
+                Err(e) => {
+                    error!("Connection[{} -> {}]: {}", bind_addr, client, e);
+                    continue;
+                }
+            };
+            if let Err(rejected) = shards.try_attach(stream, connection) {
+                warn!(
+                    "Connection[{} -> {}] refused: {}",
+                    bind_addr, client, rejected.error
+                );
+            }
+        }
+    }
+
+    /// Whether connections are being served on Compio shards.
+    #[cfg(all(test, feature = "compio-net", target_os = "linux"))]
+    pub(super) fn serves_on_shards(&self) -> bool {
+        self.shards_stopped.lock().unwrap().is_some()
     }
 
     pub fn rt(&self) -> &Runtime {
