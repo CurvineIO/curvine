@@ -18,6 +18,7 @@ use crate::fs::plock_wait_registry::{
     LockOwner, LockWaitInfo, PlockWaitDecision, PlockWaitGuard, PlockWaitRegistry,
 };
 use crate::fs::state::{FileHandle, NodeState};
+use crate::fs::ReaderReclaimTask;
 use crate::fuse_metrics::{
     ReaddirTimer, INVAL_REASON_CREATE, INVAL_REASON_FLUSH, INVAL_REASON_FSYNC, INVAL_REASON_LINK,
     INVAL_REASON_MKDIR, INVAL_REASON_RELEASE, INVAL_REASON_RENAME, INVAL_REASON_RESIZE,
@@ -130,6 +131,7 @@ impl CurvineFileSystem {
         FuseMetrics::ensure_init()?;
 
         let fuse_conf = conf.fuse.clone();
+        let reclaim_rt = rt.clone();
         let fs = UnifiedFileSystem::with_rt_and_client_name(conf, rt, client_name)?;
         // Attribute this client session to the mount it serves: the client
         // heartbeat carries the path, so the master reports it in
@@ -142,6 +144,11 @@ impl CurvineFileSystem {
         let state = Arc::new(NodeState::new(fs.clone())?);
 
         CleanerTask::start(fuse_conf.node_cache_ttl.as_millis() as u64, state.clone())?;
+        ReaderReclaimTask::start(
+            reclaim_rt,
+            Arc::downgrade(&state),
+            fuse_conf.reader_idle_ttl,
+        );
 
         let fuse_fs = Self {
             fs,

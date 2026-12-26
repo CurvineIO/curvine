@@ -94,4 +94,21 @@ impl Reader for LocalReader {
     async fn complete(&mut self) -> FsResult<()> {
         Ok(())
     }
+
+    /// Drop the remainder of the last chunk. An idle handle otherwise keeps the
+    /// buffered bytes (and their allocation) until the next read; `pos` already
+    /// points at the start of the remainder, so a later read refetches from it.
+    async fn reclaim_idle(&mut self) -> bool {
+        if self.chunk.is_empty() {
+            return false;
+        }
+        // `read_chunk0` reads at the file cursor, which sits past the discarded
+        // remainder. Realign it before dropping the buffer; if that fails, keep
+        // the buffer so a later read cannot silently skip bytes.
+        if self.file.seek(self.pos).is_err() {
+            return false;
+        }
+        self.chunk = DataSlice::Empty;
+        true
+    }
 }

@@ -50,8 +50,8 @@ impl Access for Store {
         let reader = Body {
             data: Bytes::from_static(b"abcdefghijkl")
                 .slice(start as usize..(start + size) as usize),
-            block: path == "prefetch" && start == 0,
-            done: (path == "prefetch" && start == 4).then(|| self.prefetched.clone()),
+            block: path == "prefetch" && start == 4,
+            done: (path == "prefetch" && start == 8).then(|| self.prefetched.clone()),
             fail: path == "fail",
             short: path == "short",
         };
@@ -99,8 +99,9 @@ fn reader(store: &Arc<Store>, path: &str, source: UfsReadSource) -> OpendalReade
         operator,
         path: Path::from_str("/test").unwrap(),
         object_path: path.into(),
-        length: if path == "prefetch" { 8 } else { 12 },
+        length: 12,
         pos: 0,
+        last_read_end: -1,
         chunk: DataSlice::Empty,
         chunk_size: 4,
         concurrent: if path == "prefetch" { 2 } else { 1 },
@@ -132,8 +133,8 @@ async fn count_completed_ranges_before_delivery() {
     for source in [Foreground, Untracked] {
         let store = Arc::new(Store::default());
         let mut r = reader(&store, "close", source);
-        assert_eq!(r.read(&mut data).await.unwrap(), 2);
-        assert_eq!(&data[..2], b"ab");
+        assert_eq!(r.read(&mut data).await.unwrap(), 4);
+        assert_eq!(&data[..4], b"abcd");
         r.complete().await.unwrap();
         assert_eq!(*store.requests.lock().unwrap(), [(0, 4)]);
         assert_bytes(4, 0);
@@ -141,16 +142,19 @@ async fn count_completed_ranges_before_delivery() {
 
     let store = Arc::new(Store::default());
     let mut r = reader(&store, "seek", Backfill);
-    assert_eq!(r.read(&mut data).await.unwrap(), 2);
+    assert_eq!(r.read(&mut data).await.unwrap(), 4);
+    assert_eq!(&data, b"abcd");
     r.seek(4).await.unwrap();
     assert_bytes(4, 4);
-    assert_eq!(r.read(&mut data).await.unwrap(), 4);
-    assert_eq!(&data, b"efgh");
-    assert_bytes(4, 8);
-    for expected in [b"ij", b"kl"] {
+    for (expected, backfill) in [
+        (&b"ef"[..], 8),
+        (&b"gh"[..], 8),
+        (&b"ij"[..], 12),
+        (&b"kl"[..], 12),
+    ] {
         assert_eq!(r.read(&mut data).await.unwrap(), 2);
         assert_eq!(&data[..2], expected);
-        assert_bytes(4, 12);
+        assert_bytes(4, backfill);
     }
     assert_eq!(r.pos(), 12);
     assert_eq!(r.read(&mut data).await.unwrap(), 0);
@@ -166,27 +170,31 @@ async fn count_completed_ranges_before_delivery() {
 
     let store = Arc::new(Store::default());
     let mut r = reader(&store, "retry", Foreground);
-    assert_eq!(r.read(&mut data).await.unwrap(), 2);
+    assert_eq!(r.read(&mut data).await.unwrap(), 4);
+    assert_eq!(&data, b"abcd");
     assert_eq!(*store.requests.lock().unwrap(), [(0, 4), (0, 4)]);
     assert_bytes(8, 12);
 
-    // The first range cannot finish. The second completes on the same
-    // single-thread runtime before this task resumes, but cannot be delivered.
+    // The second chunk of the scan cannot finish. The prefetched third chunk
+    // completes on the same single-thread runtime before this task resumes, but
+    // cannot be delivered.
     let store = Arc::new(Store::default());
     let mut r = reader(&store, "prefetch", Backfill);
+    assert_eq!(r.read(&mut data).await.unwrap(), 4);
+    assert_eq!(&data, b"abcd");
     tokio::select! {
         result = r.read(&mut data) => panic!("unexpected read result {result:?}"),
         done = tokio::time::timeout(Duration::from_secs(2), store.prefetched.notified()) => done.unwrap(),
     }
-    assert_eq!(r.pos(), 0);
-    assert_eq!(*store.requests.lock().unwrap(), [(0, 4), (4, 4)]);
-    assert_bytes(8, 16);
+    assert_eq!(r.pos(), 4);
+    assert_eq!(*store.requests.lock().unwrap(), [(0, 4), (4, 4), (8, 4)]);
+    assert_bytes(8, 20);
     // A foreground stream sharing the accessor can progress independently
     // while the first backfill request is still outstanding.
     let mut fg = reader(&store, "close", Foreground);
-    assert_eq!(fg.read(&mut data).await.unwrap(), 2);
-    assert_eq!(&data[..2], b"ab");
-    assert_bytes(12, 16);
+    assert_eq!(fg.read(&mut data).await.unwrap(), 4);
+    assert_eq!(&data, b"abcd");
+    assert_bytes(12, 20);
     r.complete().await.unwrap();
-    assert_bytes(12, 16);
+    assert_bytes(12, 20);
 }

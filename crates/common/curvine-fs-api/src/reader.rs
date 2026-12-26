@@ -206,4 +206,19 @@ pub trait Reader {
     fn seek(&mut self, pos: i64) -> impl Future<Output = FsResult<()>>;
 
     fn complete(&mut self) -> impl Future<Output = FsResult<()>>;
+
+    /// Give back cached prefetch state that an open-but-idle handle still holds,
+    /// without changing the read position.
+    ///
+    /// A UFS-backed reader keeps a per-handle prefetch window (several MiB at
+    /// the default chunk/concurrency): open handles are owned by the kernel, so
+    /// only the daemon can reclaim them, and a random-access workload that opens
+    /// one handle per file would otherwise pay that window per file until close.
+    /// Implementations drop the window here; the read position must not move.
+    ///
+    /// Returns true when something was released. Readers that hold nothing keep
+    /// this cheap and return false.
+    fn reclaim_idle(&mut self) -> impl Future<Output = bool> {
+        async move { false }
+    }
 }

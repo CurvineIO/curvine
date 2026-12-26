@@ -73,6 +73,16 @@ pub struct EvictStats {
     pub batches: Vec<usize>,
 }
 
+/// Outcome of one `NodeState::reclaim_idle_readers` sweep.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct IdleReclaimSweep {
+    /// Handles that passed the sweep's idle pre-filter and were asked to
+    /// release; a concurrent read can still make one decline.
+    pub asked: usize,
+    /// Handles that actually released memory.
+    pub released: usize,
+}
+
 pub struct NodeState {
     dir_tree: DirTreeLock,
     writers: AsyncSharedMap<u64, FuseWriter>,
@@ -1081,6 +1091,35 @@ impl NodeState {
         lock.values()
             .flat_map(|v| v.values().cloned())
             .collect::<Vec<_>>()
+    }
+
+    /// Open handles whose reader needs an idle reclaim: it served a read since
+    /// its last visit and that read is older than `ttl_ms`. The filter is two
+    /// atomic loads per handle and runs under the map read lock, so a sweep
+    /// over many mostly-active handles clones (and later queues) nothing they
+    /// do not need.
+    pub fn idle_reader_handles(&self, now_ms: u64, ttl_ms: u64) -> Vec<Arc<FileHandle>> {
+        let lock = self.handles.read();
+        lock.values()
+            .flat_map(|v| v.values())
+            .filter(|h| h.needs_reader_reclaim(now_ms, ttl_ms))
+            .cloned()
+            .collect()
+    }
+
+    /// Give back prefetch memory held by the readers of open-but-idle handles.
+    pub async fn reclaim_idle_readers(&self, now_ms: u64, ttl_ms: u64) -> IdleReclaimSweep {
+        let handles = self.idle_reader_handles(now_ms, ttl_ms);
+        let mut sweep = IdleReclaimSweep {
+            asked: handles.len(),
+            released: 0,
+        };
+        for handle in handles {
+            if handle.reclaim_reader_idle(now_ms, ttl_ms).await {
+                sweep.released += 1;
+            }
+        }
+        sweep
     }
 
     pub fn all_dir_handles(&self) -> Vec<Arc<DirHandle>> {
@@ -3443,5 +3482,71 @@ mod test {
 
             let _ = std::fs::remove_file(&local_path);
         });
+    }
+    #[test]
+    fn reclaim_idle_readers_only_touches_handles_past_the_ttl() {
+        use crate::fs::fuse_reader::mono_ms;
+        use crate::fs::FuseReader;
+        use curvine_client::unified::UnifiedReader;
+        use curvine_config::FuseConf;
+        use curvine_fs_api::local::LocalReader;
+        use curvine_fs_api::Reader;
+
+        crate::FuseMetrics::ensure_init().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "cv-node-reclaim-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("d.bin");
+        std::fs::write(&file, vec![9u8; 8 * 1024]).unwrap();
+
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let mut conf = ClusterConf::default();
+            conf.fuse.metrics_enabled = false;
+            let fuse_conf: FuseConf = conf.fuse.clone();
+            let fs = UnifiedFileSystem::with_rt(conf, rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+
+            // A 1 KiB read of a 4 KiB chunk leaves 3 KiB buffered in the reader.
+            let path = Path::from_str(file.to_string_lossy()).unwrap();
+            let mut reader = UnifiedReader::Local(LocalReader::new(&path, 4096).unwrap());
+            let _ = reader.fuse_read(0, 1000).await.unwrap();
+            let reader = Arc::new(FuseReader::new(&fuse_conf, rt.clone(), reader));
+            state
+                .insert_handle_with_writer(
+                    1,
+                    Some(reader),
+                    None,
+                    FileStatus::with_name(1, "f".to_string(), false),
+                )
+                .await;
+
+            // Before the TTL nothing is asked; past it the buffered chunk goes and
+            // the handle is visited once; a second sweep finds nothing new to ask.
+            assert_eq!(
+                state.reclaim_idle_readers(mono_ms(), 60_000).await,
+                crate::fs::state::IdleReclaimSweep::default()
+            );
+            assert_eq!(
+                state.reclaim_idle_readers(mono_ms() + 60_001, 60_000).await,
+                crate::fs::state::IdleReclaimSweep {
+                    asked: 1,
+                    released: 1
+                }
+            );
+            assert_eq!(
+                state
+                    .reclaim_idle_readers(mono_ms() + 120_000, 60_000)
+                    .await,
+                crate::fs::state::IdleReclaimSweep::default()
+            );
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
