@@ -465,15 +465,29 @@ impl WriteHandler {
         // A flush that carries no bytes written since the last successful
         // persist has nothing to make durable: skip the device flush, the sync
         // and the sidecar rewrite, so an idle client's repeated hflush stays
-        // cheap. Overlapping ordinary writers break that assumption: another
-        // session may have rewritten or extended the same staging file since
-        // this session's last persist, so a block that ever had two ordinary
-        // writers keeps the conservative path (the store keeps that fact for
-        // the block's lifetime; finalize drops a checksum hint for the same
-        // reason).
+        // cheap. Two things can still put bytes in the file behind this
+        // session's back, and both belong to the staging file rather than to a
+        // lease:
+        //
+        // - Overlapping ordinary writers. The store keeps that fact for the
+        //   block's lifetime and finalize drops a checksum hint for the same
+        //   reason, so a block that ever had two ordinary writers keeps the
+        //   conservative path.
+        // - A stale descriptor outside the store's view, such as a
+        //   short-circuit client that kept its staging fd after its lease was
+        //   released (`BlockWriteLease` drops the record with the last lease).
+        //   A block file that is longer than what this session synced proves
+        //   it, and an idle flush must then still make the file durable
+        //   instead of reporting an extent it never wrote.
+        let extent_unchanged = match file.durable_len() {
+            Ok(len) => Some(len) == self.persisted_watermark,
+            // The read below reports the failure with the flush error handling.
+            Err(_) => false,
+        };
         let unchanged = self.persisted_watermark.is_some()
             && !self.watermark_dirty
-            && !self.store.ordinary_writers_overlapped(context.block.id);
+            && !self.store.ordinary_writers_overlapped(context.block.id)
+            && extent_unchanged;
         if need_flush && !unchanged {
             if let Err(e) = file.flush() {
                 Self::record_write_error(self.metrics, context.dir_id, &e);
@@ -1684,10 +1698,13 @@ mod tests {
     }
 
     // Two ordinary writers may share one staging file. After A persists, B can
-    // rewrite or extend that file without touching A's session state, so A's
-    // next empty hflush must not report success for bytes B changed.
+    // rewrite bytes A already synced without touching A's session state, and an
+    // in-place overwrite leaves the file length alone, so only the store's
+    // overlap record can catch it.
     #[test]
     fn overlapping_writer_disables_the_idle_shortcut() -> FsResult<()> {
+        use std::os::unix::fs::MetadataExt;
+
         let block_size = 512_i64;
         let store = create_test_store("overlap-idle-flush")?;
         let block = ExtendedBlock::new(1, 0, StorageType::Mem, FileType::File);
@@ -1726,6 +1743,91 @@ mod tests {
             watermark_dirty: false,
         };
 
+        let _: Message = handler.write(&running_data(1, 1, "helloworld"))?;
+        let _: Message = handler.write(&running_flush(1, 2))?;
+        let path = std::path::PathBuf::from(
+            handler
+                .file
+                .as_ref()
+                .expect("the writer stays open")
+                .path()
+                .to_string(),
+        );
+        let sidecar = write_watermark::path_of(&path);
+        assert_eq!(write_watermark::read(&path), Some(10));
+
+        // Hold the published sidecar open so its inode cannot be recycled.
+        let published = std::fs::File::open(&sidecar)?;
+        let published_ino = published.metadata()?.ino();
+
+        // B overwrites the first 5 bytes in place and disconnects before A
+        // flushes again, so the file length is unchanged.
+        let lease_b = store
+            .ordinary_write_lease(block.id)?
+            .ok_or_else(|| FsError::common("ordinary write lease for B"))?;
+        let mut writer_b = store.open_writer(&meta, 0)?;
+        writer_b.write_region(&DataSlice::from_str("HELLO"))?;
+        writer_b.flush()?;
+        drop(writer_b);
+        drop(lease_b);
+
+        // A wrote nothing of its own, but the bytes it synced were rewritten.
+        let _: Message = handler.write(&running_flush(1, 3))?;
+        assert_eq!(
+            write_watermark::read(&path),
+            Some(10),
+            "the durable extent is unchanged by an in-place overwrite"
+        );
+        assert_ne!(
+            std::fs::metadata(&sidecar)?.ino(),
+            published_ino,
+            "a block that had overlapping writers must not take the idle shortcut"
+        );
+
+        let _ = write_watermark::remove(&path);
+        let _ = std::fs::remove_dir_all(path.parent().expect("the block file sits in a directory"));
+        Ok(())
+    }
+
+    // A short-circuit client writes the staging file through its own descriptor,
+    // and nothing stops it from keeping that descriptor after its lease is gone:
+    // the store drops the lease record with the last lease. A block file longer
+    // than the extent this session synced is the evidence, and the idle shortcut
+    // must not report an extent that leaves those bytes out.
+    #[test]
+    fn stale_descriptor_tail_disables_the_idle_shortcut() -> FsResult<()> {
+        let block_size = 512_i64;
+        let store = create_test_store("stale-fd-idle-flush")?;
+        let block = ExtendedBlock::new(1, 0, StorageType::Mem, FileType::File);
+        let meta = store.open_block(&ExtendedBlock {
+            len: block_size,
+            ..block.clone()
+        })?;
+
+        let mut handler = WriteHandler {
+            store: store.clone(),
+            context: Some(WriteContext {
+                block: block.clone(),
+                req_id: 1,
+                chunk_size: 1024,
+                short_circuit: false,
+                off: 0,
+                block_size,
+                dir_id: meta.dir_id(),
+                dir_metrics: None,
+            }),
+            file: Some(store.open_writer(&meta, 0)?),
+            lease: None,
+            is_commit: false,
+            io_slow_us: 0,
+            metrics: Worker::get_metrics()?,
+            client_addr: "writer".to_string(),
+            pending_abort: None,
+            aborted: false,
+            persisted_watermark: None,
+            watermark_dirty: false,
+        };
+
         let _: Message = handler.write(&running_data(1, 1, "hello"))?;
         let _: Message = handler.write(&running_flush(1, 2))?;
         let path = std::path::PathBuf::from(
@@ -1738,25 +1840,20 @@ mod tests {
         );
         assert_eq!(write_watermark::read(&path), Some(5));
 
-        // B appends 5 bytes and disconnects, all before A flushes again.
-        let lease_b = store
-            .ordinary_write_lease(block.id)?
-            .ok_or_else(|| FsError::common("ordinary write lease for B"))?;
-        let mut writer_b = store.open_writer(&meta, 5)?;
-        writer_b.write_region(&DataSlice::from_str("world"))?;
-        writer_b.flush()?;
-        drop(writer_b);
-        drop(lease_b);
+        // A descriptor this session never saw appends 5 bytes and stays open.
+        let mut stale = std::fs::OpenOptions::new().append(true).open(&path)?;
+        std::io::Write::write_all(&mut stale, b"world")?;
 
-        // A wrote nothing of its own, but the staging file it covers grew.
         let _: Message = handler.write(&running_flush(1, 3))?;
         assert_eq!(
             write_watermark::read(&path),
             Some(10),
-            "a block that had overlapping writers must not take the idle shortcut"
+            "an idle flush must not skip a block file that grew outside the session"
         );
 
+        drop(stale);
         let _ = write_watermark::remove(&path);
+        let _ = std::fs::remove_dir_all(path.parent().expect("the block file sits in a directory"));
         Ok(())
     }
 
