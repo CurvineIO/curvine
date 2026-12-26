@@ -10,7 +10,7 @@ description = "Curvine RPC primitives."
 [features]
 default = []
 # Linux io_uring RPC transport built on Compio.
-compio-net = ["dep:compio"]
+compio-net = ["dep:compio", "dep:libc"]
 
 [dependencies]
 curvine-io = { workspace = true }
@@ -31,7 +31,8 @@ log = { workspace = true }
 socket2 = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-compio = { version = "=0.19.1", features = ["runtime", "net", "io-uring", "bytes"], optional = true }
+compio = { version = "=0.19.1", features = ["runtime", "net", "time", "io-uring", "bytes"], optional = true }
+libc = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

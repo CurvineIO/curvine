@@ -23,6 +23,14 @@ pub use self::network_backend::NetworkBackend;
 #[cfg_attr(not(test), allow(dead_code))]
 mod compio_frame;
 
+// Not used until the Compio server is added.
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+#[cfg_attr(not(test), allow(dead_code))]
+mod compio_shard;
+
+#[cfg(all(test, feature = "compio-net", target_os = "linux"))]
+mod compio_test_util;
+
 mod server_conf;
 pub use self::server_conf::ServerConf;
 
