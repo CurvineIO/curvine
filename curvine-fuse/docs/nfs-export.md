@@ -28,6 +28,16 @@ export client breaks. In export mode `nodeid` is the backend inode id, which is
 stable, and a cold node is rehydrated from the master's proof of its live
 ancestry.
 
+Only that decode can meet a node the daemon does not hold. A request that names
+just a nodeid, such as `GETATTR`, comes from an inode the kernel holds, and the
+daemon never drops a node the kernel still references: `FORGET`, unlink and TTL
+eviction all wait for the kernel's lookup count to reach zero, and a hot reload
+either restores the whole dcache or the successor fails to start. After a
+remount, or once the kernel has evicted the inode, the handle is decoded first,
+so the `LOOKUP(nodeid, ".")` rehydrates the node before any `GETATTR` for it
+arrives. A `GETATTR` whose cached path has since moved or been replaced is
+proved by id through the same resolver.
+
 ## Configuration
 
 Set on every FUSE daemon that serves an export:
@@ -58,7 +68,7 @@ The daemon verifies it can honour the invariant:
 Pin the `fsid` to the dataset and never use `subtree_check`:
 
 ```
-/data/export  10.0.0.0/24(ro,sync,no_subtree_check,all_squash,anonuid=65534,anongid=65534,fsid=782)
+/data/export  192.0.2.0/24(ro,sync,no_subtree_check,all_squash,anonuid=65534,anongid=65534,fsid=782)
 ```
 
 - `no_subtree_check` is required. With `subtree_check`, `nfsd` must reconnect
@@ -122,7 +132,7 @@ than silent reuse.
 
 | Client | Status |
 | --- | --- |
-| Linux `nfs-utils`, `vers=4.1,proto=tcp` | Qualified, single and two independent client mounts: mount, read, cold-handle recovery, cross-client rename, replacement, hard-link alias |
+| Linux `nfs-utils`, `vers=4.1,proto=tcp` | Qualified, single and two independent client mounts: mount, read, cold-handle recovery, cross-client rename, rename onto a cached name, `GETATTR` after a move, replacement, hard-link alias |
 | Linux `vers=4.0` | Expected to work (same decode path); not run |
 | macOS | Not qualified. Must be qualified or explicitly excluded before the feature is announced |
 | Windows built-in NFS client | Out of scope: it requires NFSv3 |
@@ -146,19 +156,32 @@ The script skips itself when `nfsd` is unavailable. It asserts on cold client
 state (dropping caches) because NFS clients cache names and attributes, which
 otherwise hides a rename made by another client.
 
+The cases that wait for a moved name rely on the daemon's metadata window,
+which follows `attr_timeout` (1s in the profile above); the script also states
+`meta_cache_timeout = "1s"` so a later `attr_timeout` change cannot widen it.
+Two cases run on the export mount itself, before `nfsd` is involved: a `GETATTR`
+on an open file that the writer moved to a free name, and a rename onto a name
+the daemon has cached (the listing has to adopt the moved inode instead of
+failing with `EIO`). They reach the daemon the way an `nfsd` request does, so
+they still run where the `nfsd` cases are skipped. The `GETATTR` case through
+the NFS client shows the same promise end to end, but the client can answer it
+from its own attribute cache, so it is not the check that catches a regression.
+
 A container usually has `/proc/fs/nfsd` but no server that can resolve the FUSE
 mount path, because `nfsd` looks the export up in the mount namespace it was
 handed rather than the one holding the mount. `--allow-skip-nfsd` treats that as
-a reported skip: the export-profile mount is still asserted, the reason and the
-`exportfs -v` output are printed, and the job passes. Without the flag the same
-condition fails the run, so the full matrix stays a real gate on a real host; CI
-passes the flag because its `cluster-tests` job runs in a container.
+a reported skip: the export-profile mount and the two cases above are still
+asserted, the reason and the `exportfs -v` output are printed, and the job
+passes. Without the flag the same condition fails the run, so the full matrix
+stays a real gate on a real host; CI passes the flag because its `cluster-tests`
+job runs in a container.
 
 Reference numbers from the qualifying host (kernel 7.0, `nfs-utils` 2.6,
 `vers=4.1`, 200 handle opens on a warm cache): p50 0.11 ms with
-`no_subtree_check`, p50 0.15 ms with `subtree_check`. The full matrix costs 4
-`ResolveInode` RPCs for 5 handle opens, all of them cold-start cases; the ones
-that repeat inside the 250 ms window are answered from the cache. The per-decode
+`no_subtree_check`, p50 0.15 ms with `subtree_check`. The full matrix costs 5
+`ResolveInode` RPCs: 4 for its 5 handle opens, all of them cold-start cases (the
+ones that repeat inside the 250 ms window are answered from the cache), and 1
+for the moved file's `GETATTR`, which is proved by id. The per-decode
 cost that `subtree_check` adds shows up when the dentry is cold, which still needs
 a per-opcode FUSE counter, so the operator decision rests on the design argument
 above rather than on that measurement.
@@ -179,7 +202,7 @@ Each walk is one or two point reads per path component, so a cold pinned open is
 roughly 5-6 point reads per component of the deeper of the two paths, all on the
 leader. That is the cost of the guarantee, not an implementation accident, and it
 is paid once per cold open: the 250 ms cache in front of the resolver keeps a hot
-repeat free, and the qualification run reports 4 RPCs for 5 handle opens.
+repeat free, and the qualification run reports 4 RPCs for its 5 handle opens.
 
 The resolve and the block-location RPC repeat the liveness proof rather than
 share it. They arrive as separate requests, so the second could only reuse the

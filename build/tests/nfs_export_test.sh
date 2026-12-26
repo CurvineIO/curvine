@@ -114,6 +114,11 @@ need_tools() {
 }
 
 write_conf() { # write_conf <path> <export_mode>
+    # The moved-name cases wait out a 1s metadata window. The window already
+    # follows attr_timeout; stating it keeps those cases meaningful if
+    # attr_timeout changes.
+    local meta_window=""
+    [ "$2" = true ] && meta_window='meta_cache_timeout = "1s"'
     cat > "$1" <<EOF
 format_master = true
 format_worker = true
@@ -141,6 +146,7 @@ export_mode = $2
 attr_timeout = "1s"
 entry_timeout = "1s"
 negative_timeout = 0
+$meta_window
 fuse_opts = ["allow_other"]
 log = { level = "debug", log_dir = "$BASE_DIR/logs", file_name = "fuse.log" }
 
@@ -178,6 +184,16 @@ wait_allocatable() { # wait_allocatable <dir> <seconds>
         fi
         sleep 0.5
     done
+    return 1
+}
+
+wait_readable() { # wait_readable <file> <expected-content> <seconds>
+    local i
+    for i in $(seq 1 $(($3 * 2))); do
+        [ "$(cat "$1" 2>/dev/null)" = "$2" ] && return 0
+        sleep 0.5
+    done
+    echo "[nfs-export] $1 never read back its seeded bytes" >&2
     return 1
 }
 
@@ -361,11 +377,12 @@ except OSError as exc:
 PY
 }
 
-# Opens the exported file to pin its nodeid in the kernel, moves it to a free
-# name from the writer mount, then stats the open descriptor once the client's
-# attr timeout and the daemon's metadata cache have both lapsed. Prints the
-# pinned size on success; the kernel's GETATTR has to follow the inode because
-# the remembered path no longer exists.
+# Opens a file to pin its nodeid in the kernel, moves it to a free name from the
+# writer mount, then stats the open descriptor once the export profile's 1s attr
+# and metadata windows have both lapsed. Prints the pinned size on success; the
+# GETATTR has to follow the inode because the remembered path no longer exists.
+# Through the export mount the stat reaches the daemon; through an NFS client it
+# may be answered from the client's attribute cache instead.
 getattr_py() {
     cat <<'GATTRPY'
 import os, sys, time
@@ -390,6 +407,42 @@ GATTRPY
 }
 
 getattr_after_move() { getattr_py > "$BASE_DIR/getattr.py"; python3 "$BASE_DIR/getattr.py" "$@"; }
+
+# Rename onto a warm name (#782 review): a listing caches both names in the
+# daemon, then the writer moves the source over the target. Once the metadata
+# window lapses, the master lists the target with an inode the dcache still
+# holds under the old name, and the lookup preflight must accept it: refusing
+# it failed every listing of the directory with EIO.
+#
+# The source stays open until the listing is done. Without that, nfsd closing
+# its last open file on the source sends a GETATTR, the stat fall-through
+# proves the inode by id and re-grafts it under the new name, and the listing
+# never meets the stale dentry.
+warm_rename_case() { # warm_rename_case <dir> <file-prefix> <case-name>
+    local dir=$1 prefix=$2 name=$3 pin listing
+    ls -l "$dir" >/dev/null 2>&1
+    if ! exec {pin}<"$dir/$prefix-src.bin"; then
+        record "$name" 1
+        return
+    fi
+    cat "$dir/$prefix-dst.bin" >/dev/null 2>&1
+    if mv "$WRITER_PATH/data/$prefix-src.bin" "$WRITER_PATH/data/$prefix-dst.bin" 2>/dev/null; then
+        sleep 2
+        drop_client_caches
+        if listing=$(ls "$dir" 2>"$BASE_DIR/$prefix.err") \
+            && printf '%s\n' "$listing" | grep -qx "$prefix-dst.bin" \
+            && ! printf '%s\n' "$listing" | grep -qx "$prefix-src.bin" \
+            && [ "$(cat "$dir/$prefix-dst.bin" 2>>"$BASE_DIR/$prefix.err")" = "$prefix-src-782" ]; then
+            record "$name" 0
+        else
+            sed 's/^/[nfs-export]   /' "$BASE_DIR/$prefix.err" >&2 2>/dev/null
+            record "$name" 1
+        fi
+    else
+        record "$name" 1
+    fi
+    exec {pin}<&-
+}
 
 fh_encode() { fh_py | python3 - encode "$1" "$2"; }
 fh_open() {
@@ -441,7 +494,12 @@ main() {
 
     mkdir -p "$WRITER_PATH/data/sub"
     if printf 'getattr-782\n' > "$WRITER_PATH/data/getattr.bin" \
+        && printf 'getattr-local-782\n' > "$WRITER_PATH/data/getattr-local.bin" \
         && printf 'hello-nfs-782\n' > "$WRITER_PATH/data/a.log" \
+        && printf 'warm-src-782\n' > "$WRITER_PATH/data/warm-src.bin" \
+        && printf 'warm-dst-782\n' > "$WRITER_PATH/data/warm-dst.bin" \
+        && printf 'nfs-warm-src-782\n' > "$WRITER_PATH/data/nfs-warm-src.bin" \
+        && printf 'nfs-warm-dst-782\n' > "$WRITER_PATH/data/nfs-warm-dst.bin" \
         && head -c 1048576 /dev/urandom > "$WRITER_PATH/data/mid.bin" \
         && printf 'nested\n' > "$WRITER_PATH/data/sub/c.log" \
         && ln "$WRITER_PATH/data/a.log" "$WRITER_PATH/data/alias.log"; then
@@ -461,6 +519,33 @@ main() {
     mount | grep -q "on $MOUNT_PATH type fuse.curvinefs (ro" \
         && record "export profile mounts read-only" 0 \
         || record "export profile mounts read-only" 1
+    # `sync` is not a barrier for the writer's asynchronous commit, and the next
+    # cases read the dataset right away. Every later case needs the bytes.
+    if wait_readable "$MOUNT_PATH/data/getattr-local.bin" 'getattr-local-782' 30 \
+        && wait_readable "$MOUNT_PATH/data/warm-dst.bin" 'warm-dst-782' 30; then
+        record "the export reads the seeded dataset" 0
+    else
+        record "the export reads the seeded dataset" 1
+        return 1
+    fi
+
+    # Two cases drive the daemon straight through the export mount, so they run
+    # even where nfsd cannot serve the export (CI): the daemon answers a GETATTR
+    # or a listing the same way whoever sent it. Each holds the file open while
+    # it runs and waits out the profile's 1s attr and metadata windows, so the
+    # daemon has to ask the master.
+    #
+    # GETATTR on a pinned file moved to a free name: the cached path is dead, the
+    # master answers FileNotFound, and the stat has to fall through to the
+    # resolver (`export_stat_falls_through`) instead of reporting ENOENT.
+    if [ -n "$(getattr_after_move "$MOUNT_PATH/data/getattr-local.bin" "$WRITER_PATH/data/getattr-local.bin" "$WRITER_PATH/data/getattr-local-moved.bin" 2>"$BASE_DIR/getattr-local.err")" ]; then
+        record "a pinned GETATTR follows a file moved to a free name" 0
+    else
+        sed 's/^/[nfs-export]   /' "$BASE_DIR/getattr-local.err" >&2 2>/dev/null
+        record "a pinned GETATTR follows a file moved to a free name" 1
+    fi
+    warm_rename_case "$MOUNT_PATH/data" warm \
+        "a rename onto a warm name lists and serves the moved file"
 
     command -v systemctl >/dev/null 2>&1 && systemctl start rpcbind >/dev/null 2>&1
     write_exports "$EXPORT_OPTS"
@@ -534,10 +619,11 @@ main() {
 
     # A move to a name nobody else holds: the kernel still holds the pre-move
     # nodeid, so a stat on that pinned descriptor has to answer with the file's
-    # attributes instead of failing on the name it used to have. The by-id
-    # fallback this exercises is pinned by
-    # `export_stat_falls_through_only_for_a_missing_name`; this case proves the
-    # promise end to end through a real kernel client.
+    # attributes instead of failing on the name it used to have. This is the
+    # promise through a real NFS client, not the discriminator: the client can
+    # answer the stat from its own attribute cache without reaching the daemon.
+    # The pinned GETATTR case on the export mount above is the one that fails
+    # without the fall-through.
     if [ -n "$(getattr_after_move "$NFS_PATH/getattr.bin" "$WRITER_PATH/data/getattr.bin" "$WRITER_PATH/data/getattr-moved.bin" 2>"$BASE_DIR/getattr.err")" ] \
         && [ "$(cat "$NFS_PATH/getattr-moved.bin" 2>/dev/null)" = "getattr-782" ]; then
         record "a GETATTR follows a handle moved to a free name" 0
@@ -545,6 +631,12 @@ main() {
         sed 's/^/[nfs-export]   /' "$BASE_DIR/getattr.err" >&2 2>/dev/null
         record "a GETATTR follows a handle moved to a free name" 1
     fi
+
+    # The same rename onto a warm name, listed through nfsd. The descriptor
+    # opened through the client keeps nfsd's file on the source open until the
+    # listing is done.
+    warm_rename_case "$NFS_PATH" nfs-warm \
+        "a rename onto a warm name lists and serves the moved file through nfsd"
 
     # Replacement at the same name: the old handle must not follow it.
     if printf 'replacement-object\n' > "$WRITER_PATH/data/newfile" 2>/dev/null \
