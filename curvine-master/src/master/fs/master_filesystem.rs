@@ -228,11 +228,18 @@ struct PreAllocBlock {
     /// `(worker_id, scheduled_since_ms)` right after the reservation.
     stamps: Vec<(u32, u64)>,
     alloc_ms: u64,
+    /// Another writer has taken the block over (`AddBlock` / `AssignWorker`),
+    /// so the creator may no longer release it. The entry stays so an expired
+    /// registration can still be told apart from a live hand-off: only the
+    /// former leaves a block nothing can release, and keeping such a block
+    /// makes a resize extend a tail no worker ever wrote.
+    transferred: bool,
 }
 
 /// Above this many unreleased pre-allocations, entries older than the
-/// reservation timeout are pruned. Pruning only turns a later release into a
-/// no-op, which leaves the same empty block an unwritten AddBlock leaves.
+/// reservation timeout are pruned. Pruning drops the release right, so a later
+/// release request is applied to a block no registration covers (see
+/// `release_block` in the resize and completion paths).
 const PRE_ALLOC_PRUNE_THRESHOLD: usize = 65536;
 
 #[derive(Default)]
@@ -1546,7 +1553,7 @@ impl MasterFilesystem {
             // The opener may write any returned block, including one still
             // pre-allocated by its creator, so that creator may no longer
             // release it.
-            self.forget_pre_alloc(file.blocks.iter().map(|v| v.id));
+            self.mark_pre_alloc_transferred(file.blocks.iter().map(|v| v.id));
             self.get_block_locs(path, &fs_dir, file)?
         } else {
             vec![]
@@ -2099,6 +2106,7 @@ impl MasterFilesystem {
                 PreAllocBlock {
                     stamps,
                     alloc_ms: LocalTime::mills(),
+                    transferred: false,
                 },
             );
             Ok(Some(block))
@@ -2141,9 +2149,50 @@ impl MasterFilesystem {
         }
     }
 
+    /// Whether the creator may still release `block_id`.
+    ///
+    /// A registration that was handed to another writer reads as `false`: the
+    /// block is a live hand-off, not an expired registration.
     #[cfg(test)]
     fn has_pre_alloc(&self, block_id: i64) -> bool {
-        self.pre_alloc.lock().contains_key(&block_id)
+        self.pre_alloc
+            .lock()
+            .get(&block_id)
+            .is_some_and(|entry| !entry.transferred)
+    }
+
+    /// Whether a release for `block_id` may be applied.
+    ///
+    /// A live registration the creator still owns always may, and a live
+    /// hand-off never may. A block with no registration at all (its entry
+    /// expired, or the block was never registered) also may: nothing can
+    /// release it later, and refusing would let the resize extend an empty
+    /// tail no worker ever wrote. The inode still refuses a block that holds
+    /// data or is not the tail, so the release stays a no-op there.
+    fn release_may_apply(&self, block_id: i64) -> bool {
+        match self.pre_alloc.lock().get(&block_id) {
+            Some(entry) => !entry.transferred,
+            None => true,
+        }
+    }
+
+    /// Hands blocks over to another writer: the creator loses the release
+    /// right, and they stop counting as expired registrations.
+    fn mark_pre_alloc_transferred(&self, block_ids: impl IntoIterator<Item = i64>) {
+        let mut ids = block_ids.into_iter().peekable();
+        if ids.peek().is_none() {
+            return;
+        }
+        let mut map = self.pre_alloc.lock();
+        if map.is_empty() {
+            return;
+        }
+        for id in ids {
+            if let Some(entry) = map.get_mut(&id) {
+                entry.transferred = true;
+                entry.stamps.clear();
+            }
+        }
     }
 
     fn record_deferred_under_replicated(&self, inode_id: i64, ids: Vec<i64>) {
@@ -2235,7 +2284,7 @@ impl MasterFilesystem {
             };
             // The block now has a second writer: its creator may no longer
             // release it.
-            self.forget_pre_alloc([next.id]);
+            self.mark_pre_alloc_transferred([next.id]);
 
             return self.create_locate_block(&canonical_path, extend_block, &locs);
         }
@@ -2404,12 +2453,13 @@ impl MasterFilesystem {
             under_replicated_commit_ids(&commit_blocks, inode.as_file_ref()?.replicas);
         let settle_blocks = WorkerManager::settle_snapshot(&commit_blocks);
         let committed: Vec<i64> = commit_blocks.iter().map(|v| v.block_id).collect();
-        // Only the creator of a still-registered pre-allocation may release
-        // it. Checked under `fs_dir`, which also serialises the hand-offs in
-        // AddBlock/AssignWorker that remove the registration.
+        // Release only what no other writer holds: a live registration the
+        // creator still owns, or a block no registration covers any more (see
+        // `release_may_apply`). Checked under `fs_dir`, which also serialises
+        // the hand-offs in AddBlock/AssignWorker that mark the transfer.
         let release_block_id = options
             .release_block_id
-            .filter(|id| self.pre_alloc.lock().contains_key(id));
+            .filter(|id| self.release_may_apply(*id));
         let released = fs_dir.complete_file(
             path,
             &mut inode,
@@ -4709,9 +4759,9 @@ impl MasterFilesystem {
             // from it, and a view alias would resolve to the view (or to
             // nothing after it is unmounted).
             let canonical_path = fs_dir.get_inode_path(inode_id)?;
-            // Only the creator of a still-registered pre-allocation may release
-            // it, exactly like CompleteFile's release_block_id.
-            let release = release_block_id.filter(|id| self.pre_alloc.lock().contains_key(id));
+            // Release only what no other writer holds, exactly like
+            // CompleteFile's release_block_id (see `release_may_apply`).
+            let release = release_block_id.filter(|id| self.release_may_apply(*id));
             let (del_res, released) =
                 fs_dir.resize_inode(&canonical_path, &mut inode, opts, release)?;
             let release_applied = release_block_id.map(|_| released.is_some());
@@ -4793,7 +4843,7 @@ impl MasterFilesystem {
             Ok((block, assigned)) => {
                 // Another writer is now writing this block: a pending release
                 // from its creator must not drop it.
-                self.forget_pre_alloc([block.id]);
+                self.mark_pre_alloc_transferred([block.id]);
                 if assigned {
                     self.worker_manager.write().bind_scheduled_blocks(
                         &choose_workers,
@@ -6572,6 +6622,7 @@ mod tests {
             PreAllocBlock {
                 stamps: vec![],
                 alloc_ms: 0,
+                transferred: false,
             },
         );
 
@@ -11154,8 +11205,8 @@ mod tests {
             "the hand-off ends the creator's ownership"
         );
 
-        let blocks = fs
-            .resize_by_id_release(
+        let (blocks, applied) = fs
+            .resize_by_id_release_outcome(
                 "/a.log",
                 Some(status.id),
                 FileAllocOpts::with_truncate(status.block_size),
@@ -11163,7 +11214,9 @@ mod tests {
             )
             .unwrap();
 
-        // The resize still extends the block the other writer now holds.
+        // The resize still extends the block the other writer now holds, and
+        // says so instead of claiming a release.
+        assert_eq!(applied, Some(false), "a hand-off is kept, not released");
         assert_eq!(blocks.status.len, status.block_size);
         assert_eq!(blocks.block_locs[0].block.id, first.block.id);
         let fs_dir = fs.fs_dir.read();
@@ -11172,6 +11225,39 @@ mod tests {
             inode.as_file_ref().unwrap().block_ids(),
             vec![first.block.id]
         );
+    }
+
+    // A registration that expired out of the registry leaves a block nothing
+    // can release. Keeping it would make the resize extend a tail no worker
+    // ever wrote, so the release still applies and the file gets a fresh block.
+    #[test]
+    fn resize_releases_a_block_whose_pre_allocation_expired() {
+        let fs = first_block_fs("first-block-prealloc-expired");
+        let status = fs.create("/a.log", true).unwrap();
+        let block = fs
+            .alloc_first_block("/a.log", status.id, ClientAddress::default())
+            .unwrap();
+        // What the registry prune does once a registration is old enough.
+        fs.forget_pre_alloc([block.block.id]);
+        assert!(!fs.has_pre_alloc(block.block.id));
+
+        let (blocks, applied) = fs
+            .resize_by_id_release_outcome(
+                "/a.log",
+                Some(status.id),
+                FileAllocOpts::with_truncate(status.block_size),
+                Some(block.block.id),
+            )
+            .unwrap();
+
+        assert_eq!(applied, Some(true), "the release was applied, not kept");
+        assert_eq!(blocks.status.len, status.block_size);
+        assert_eq!(blocks.block_locs.len(), 1);
+        assert_ne!(
+            blocks.block_locs[0].block.id, block.block.id,
+            "the untouched tail must be replaced, not extended"
+        );
+        assert!(blocks.block_locs[0].block.alloc_opts.is_some());
     }
 
     // A rejected resize must leave the releasable block in place, so a retry can
