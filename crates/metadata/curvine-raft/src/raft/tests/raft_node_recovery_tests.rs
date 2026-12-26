@@ -30,6 +30,49 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
+fn distinct_peer_addrs_with(
+    hostname: &str,
+    local_id: u64,
+    local_port: u16,
+    peer_ids: &[u64],
+    mut next_port: impl FnMut() -> u16,
+) -> Vec<RaftPeer> {
+    let mut used = std::collections::HashSet::with_capacity(peer_ids.len());
+    used.insert(local_port);
+    peer_ids
+        .iter()
+        .copied()
+        .map(|peer_id| {
+            let port = if peer_id == local_id {
+                local_port
+            } else {
+                loop {
+                    let candidate = next_port();
+                    if used.insert(candidate) {
+                        break candidate;
+                    }
+                }
+            };
+            RaftPeer::new(peer_id, hostname, port)
+        })
+        .collect()
+}
+
+fn distinct_peer_addrs(
+    hostname: &str,
+    local_id: u64,
+    local_port: u16,
+    peer_ids: &[u64],
+) -> Vec<RaftPeer> {
+    distinct_peer_addrs_with(
+        hostname,
+        local_id,
+        local_port,
+        peer_ids,
+        NetUtils::get_available_port,
+    )
+}
+
 fn test_node(rt: Arc<Runtime>, id: u64) -> RaftNode<MemLogStorage, HashAppStorage<String, String>> {
     test_node_with_voters(rt, id, vec![1, 2, 3])
 }
@@ -56,17 +99,7 @@ fn test_node_with_app<B: AppStorage>(
         peer_ids.push(id);
     }
     peer_ids.sort_unstable();
-    conf.journal_addrs = peer_ids
-        .into_iter()
-        .map(|peer_id| {
-            let port = if peer_id == id {
-                conf.rpc_port
-            } else {
-                NetUtils::get_available_port()
-            };
-            RaftPeer::new(peer_id, &conf.hostname, port)
-        })
-        .collect();
+    conf.journal_addrs = distinct_peer_addrs(&conf.hostname, id, conf.rpc_port, &peer_ids);
     let group = RaftGroup::from_conf(&conf);
     let node_id = group.get_node_id(&conf.local_addr()).unwrap();
     assert_eq!(node_id, id);
@@ -381,17 +414,7 @@ fn test_rocks_node_with_app<B: AppStorage>(
         peer_ids.push(id);
     }
     peer_ids.sort_unstable();
-    conf.journal_addrs = peer_ids
-        .into_iter()
-        .map(|peer_id| {
-            let port = if peer_id == id {
-                conf.rpc_port
-            } else {
-                NetUtils::get_available_port()
-            };
-            RaftPeer::new(peer_id, &conf.hostname, port)
-        })
-        .collect();
+    conf.journal_addrs = distinct_peer_addrs(&conf.hostname, id, conf.rpc_port, &peer_ids);
     let group = RaftGroup::from_conf(conf);
     let node_id = group.get_node_id(&conf.local_addr()).unwrap();
     assert_eq!(node_id, id);
@@ -821,17 +844,7 @@ fn a_restarting_candidate_without_a_snapshot_rebuilds_the_store_and_anchors_the_
         .to_str()
         .unwrap()
         .to_string();
-    conf.journal_addrs = vec![1, 2, 3]
-        .into_iter()
-        .map(|peer_id| {
-            let port = if peer_id == 1 {
-                conf.rpc_port
-            } else {
-                NetUtils::get_available_port()
-            };
-            RaftPeer::new(peer_id, &conf.hostname, port)
-        })
-        .collect();
+    conf.journal_addrs = distinct_peer_addrs(&conf.hostname, 1, conf.rpc_port, &[1, 2, 3]);
     let group = RaftGroup::from_conf(&conf);
     let node_id = group.get_node_id(&conf.local_addr()).unwrap();
     assert_eq!(node_id, 1);
@@ -1521,17 +1534,7 @@ fn restart_on_registered_snapshot(
     conf.rpc_retry_max_duration_ms = 0;
     conf.conn_retry_max_duration_ms = 0;
     conf.journal_dir = Utils::test_sub_dir(format!("owed-restart-{}", Utils::rand_id()));
-    conf.journal_addrs = vec![1, 2, 3]
-        .into_iter()
-        .map(|peer_id| {
-            let port = if peer_id == 1 {
-                conf.rpc_port
-            } else {
-                NetUtils::get_available_port()
-            };
-            RaftPeer::new(peer_id, &conf.hostname, port)
-        })
-        .collect();
+    conf.journal_addrs = distinct_peer_addrs(&conf.hostname, 1, conf.rpc_port, &[1, 2, 3]);
     let group = RaftGroup::from_conf(&conf);
 
     let log_store = RocksLogStorage::from_conf(&conf, true);
@@ -3881,4 +3884,21 @@ fn uncommitted_propose_in_a_dead_term_still_gets_a_retryable_error() {
         Some(RetryState::InFlight),
         "an uncommitted proposal must stay in-flight, never committed"
     );
+}
+
+#[test]
+fn distinct_peer_addrs_skips_colliding_ports() {
+    let mut conf = JournalConf::with_test();
+    conf.rpc_port = 20001;
+    let mut candidates = [20001, 20002, 20002, 20001, 20003].into_iter();
+    conf.journal_addrs =
+        distinct_peer_addrs_with(&conf.hostname, 1, conf.rpc_port, &[1, 2, 3], || {
+            candidates.next().expect("exhausted mock ports")
+        });
+
+    let ports: Vec<u16> = conf.journal_addrs.iter().map(|p| p.port).collect();
+    assert_eq!(ports, vec![20001, 20002, 20003]);
+
+    let group = RaftGroup::from_conf(&conf);
+    assert_eq!(group.get_node_id(&conf.local_addr()).unwrap(), 1);
 }
