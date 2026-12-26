@@ -165,6 +165,10 @@ impl CompioRpcFrame {
 
     /// Read the next non-heartbeat message. `None` is a clean EOF between frames.
     ///
+    /// A message is returned even if its deadline passed while it was being
+    /// received. Callers must check [`CompioReadProgress::is_expired`] before
+    /// handling it, and discard the connection if it is set.
+    ///
     /// EOF inside a frame is an error. After an error, or if this future is
     /// dropped before it completes, the stream must be discarded.
     pub(super) async fn read<R: AsyncRead>(
@@ -331,6 +335,7 @@ mod tests {
     use curvine_io::{DataSlice, IOResult};
     use futures::executor::block_on;
     use std::collections::VecDeque;
+    use std::io::ErrorKind;
     use std::time::Duration;
 
     const TIMEOUT: Duration = Duration::from_secs(2);
@@ -640,10 +645,31 @@ mod tests {
         assert!(progress.is_expired());
     }
 
-    /// Exercises the codec on a real ring; needs io_uring.
+    /// `None` where the kernel or a seccomp profile does not allow io_uring,
+    /// as in many containers.
+    fn ring_runtime() -> Option<compio::runtime::Runtime> {
+        match compio::runtime::Runtime::new() {
+            Ok(runtime) => Some(runtime),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::PermissionDenied | ErrorKind::Unsupported
+                ) =>
+            {
+                eprintln!("skipped: io_uring is unavailable: {error}");
+                None
+            }
+            Err(error) => panic!("create Compio runtime: {error}"),
+        }
+    }
+
+    /// Exercises the codec on a real ring.
     #[test]
     fn large_frame_round_trips_over_tcp() {
-        compio::runtime::Runtime::new().unwrap().block_on(async {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        runtime.block_on(async {
             let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
                 .await
                 .unwrap();
