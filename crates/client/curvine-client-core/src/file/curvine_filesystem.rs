@@ -186,6 +186,22 @@ impl CurvineFileSystem {
         Ok(reader)
     }
 
+    /// Opens `path` for reading, pinned to the inode a file handle named.
+    ///
+    /// The master returns the blocks of `inode_id` itself, or fails with the
+    /// stale verdict when that inode is gone or no longer reachable. A rename
+    /// or an overwrite that lands between resolving the path and opening it
+    /// can therefore never hand back the bytes of a different object.
+    pub async fn open_by_id(&self, path: &Path, inode_id: i64) -> FsResult<FsReader> {
+        let file_blocks = self
+            .fs_client
+            .get_block_locations_by_id(path, inode_id)
+            .await?;
+
+        let reader = FsReader::new(path.clone(), self.fs_context.clone(), file_blocks)?;
+        Ok(reader)
+    }
+
     pub async fn open_for_write(&self, path: &Path, overwrite: bool) -> FsResult<FsWriter> {
         let create_opts = self.create_opts_builder().create_parent(true).build();
         let flags = OpenFlags::new_write_only()

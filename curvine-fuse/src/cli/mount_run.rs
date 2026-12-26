@@ -134,7 +134,7 @@ async fn ensure_fs_path_exists(fs: &CurvineFileSystem, conf: &FuseConf) -> Commo
         Ok(status) if status.is_dir => Ok(()),
         Ok(_) => Err(FsError::not_a_directory(path.full_path()).into()),
         Err(FsError::FileNotFound(_)) => {
-            if conf.readonly {
+            if conf.readonly || conf.export_mode {
                 return Err(FsError::read_only(path.full_path()).into());
             }
             fs.fs().mkdir(&path, true).await?;

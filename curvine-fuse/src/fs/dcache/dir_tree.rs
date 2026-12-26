@@ -174,11 +174,38 @@ impl DirTree {
         Ok(())
     }
 
+    /// Whether an incoming backend id is usable as a node id in export mode.
+    ///
+    /// `next_id` refuses an id the tree already caches because it exists to
+    /// *assign* a fresh one. A preflight asks a different question: an id the
+    /// tree caches is already a usable node, so there is nothing to invent. Only
+    /// an unknown id has to pass the non-reuse gate.
+    fn check_export_id_usable(&self, cv_id: i64) -> FuseResult<()> {
+        Self::validate_backend_id(cv_id)?;
+        if self.inodes.contains_key(&(cv_id as u64)) {
+            return Ok(());
+        }
+        self.next_id(cv_id).map(|_| ())
+    }
+
     pub fn next_id(&self, cv_id: i64) -> FuseResult<u64> {
         Self::validate_backend_id(cv_id)?;
         let cv_id = cv_id as u64;
         if cv_id > FUSE_ROOT_ID && cv_id != FUSE_UNKNOWN_INO && !self.inodes.contains_key(&cv_id) {
             return Ok(cv_id);
+        }
+
+        if self.conf.export_mode {
+            // A file handle carries the node id, and the kernel compares it with
+            // the inode it finds: generations are always zero here, so an id the
+            // daemon mints itself would name whatever file happens to hold it
+            // after the next eviction or restart. Fail instead of inventing an
+            // identity the handle cannot survive.
+            return err_fuse!(
+                libc::EIO,
+                "export mode requires the backend inode id as the node id, got {}",
+                cv_id
+            );
         }
 
         loop {
@@ -209,12 +236,42 @@ impl DirTree {
         bump_kref: bool,
     ) -> FuseResult<&mut Inode> {
         Self::validate_backend_id(status.id)?;
+        if self.conf.export_mode {
+            self.preview_lookup_status(parent, name, &status)?;
+        }
         // Resolve the parent directory before any mutation. `lookup` bumps `n_lookup` for the
         // child, and callers that batch lookups (READDIRPLUS) bail out on the first error: a
         // failure after that bump would leave a kernel ref for a dirent the kernel never
         // receives, i.e. one it never sends a FORGET for. Checking here also leaves the rest of
         // this function infallible, so a failed lookup does not mutate the tree at all.
         self.get_dir_mut_check(parent)?;
+
+        // Export mode: the name now belongs to another backend inode. Reusing the
+        // cached node would expose one file's bytes under another file's node id,
+        // so the stale dentry goes the way a rename-over removes it and the
+        // replacement is installed under its own id. Refusing the lookup instead
+        // would leave every client failing until the entry aged out.
+        if self.conf.export_mode {
+            if let Some(occupant) = self
+                .get_ino(parent, Some(name))
+                .filter(|ino| *ino != status.id as u64)
+            {
+                let (reclaim, was_canonical) = {
+                    let inode = self.get_inode_mut_check(occupant, None)?;
+                    let was_canonical = inode.parent == parent && inode.name == name;
+                    inode.sub_ref(1);
+                    inode.sub_link(1);
+                    (inode.should_unref(), was_canonical)
+                };
+                self.get_dir_mut_check(parent)?.remove_child(name);
+                if reclaim {
+                    self.remove_inode(occupant);
+                } else if was_canonical {
+                    // A surviving hard link keeps a path for the old node.
+                    self.repoint_to_surviving_link(occupant);
+                }
+            }
+        }
 
         let ino = match self.get_inode_mut(parent, Some(name)) {
             Some(inode) => {
@@ -332,6 +389,19 @@ impl DirTree {
 
         if let Some(ino) = existing_ino {
             let inode = self.get_inode_check(ino, None)?;
+            // Export mode: a `(parent, name)` still occupied by another backend
+            // inode means the name was replaced, not reused. `lookup` detaches
+            // that dentry and installs the new inode under its own id, so the
+            // preflight reports the incoming status instead of the stale one and
+            // checks that the replacement is a usable node id before anything
+            // mutates.
+            let replaced = self.conf.export_mode
+                && status.id != ino as i64
+                && self.get_ino(parent, Some(name)) == Some(ino);
+            if replaced {
+                self.check_export_id_usable(status.id)?;
+                return Ok(status.clone());
+            }
             if inode.is_deleted() {
                 return err_fuse!(
                     libc::ENOENT,
@@ -342,9 +412,176 @@ impl DirTree {
             if inode.is_dirty() {
                 return Ok(inode.status.clone());
             }
+        } else if self.conf.export_mode {
+            self.check_export_id_usable(status.id)?;
         }
 
         Ok(status.clone())
+    }
+
+    /// Check a master-proven export chain before it touches the tree.
+    ///
+    /// `chain[0]` is the export root, which already lives at `FUSE_ROOT_ID`; every
+    /// later element becomes a node named by its backend id. A malformed chain is
+    /// refused here so [`Self::graft_export_chain`] cannot fail halfway through.
+    fn validate_export_chain(&self, chain: &[FileStatus]) -> FuseResult<()> {
+        if !self.conf.export_mode {
+            return err_fuse!(libc::EINVAL, "export chains require the export profile");
+        }
+        if chain.len() < 2 {
+            return err_fuse!(
+                libc::EIO,
+                "export chain of {} entries names no node",
+                chain.len()
+            );
+        }
+        if chain.len() > FUSE_PATH_MAX_DEPTH {
+            return err_fuse!(libc::ENAMETOOLONG, "export chain is too deep");
+        }
+        if !chain[0].is_dir {
+            return err_fuse!(libc::EIO, "export root {} is not a directory", chain[0].id);
+        }
+
+        let mut seen = std::collections::HashSet::with_capacity(chain.len());
+        seen.insert(chain[0].id);
+        for (idx, status) in chain.iter().enumerate().skip(1) {
+            Self::validate_backend_id(status.id)?;
+            if status.id <= FUSE_ROOT_ID as i64 || status.id as u64 == FUSE_UNKNOWN_INO {
+                return err_fuse!(
+                    libc::EIO,
+                    "export chain carries the reserved backend id {}",
+                    status.id
+                );
+            }
+            if !seen.insert(status.id) {
+                return err_fuse!(libc::EIO, "export chain repeats backend id {}", status.id);
+            }
+            let name = status.name.as_str();
+            if name.is_empty()
+                || name == FUSE_CURRENT_DIR
+                || name == FUSE_PARENT_DIR
+                || name.contains(FUSE_PATH_SEPARATOR)
+            {
+                return err_fuse!(libc::EIO, "export chain carries the name {:?}", name);
+            }
+            if idx + 1 < chain.len() && !status.is_dir {
+                return err_fuse!(
+                    libc::ENOTDIR,
+                    "export chain walks through the non-directory {}",
+                    status.id
+                );
+            }
+            if let Some(cached) = self.inodes.get(&(status.id as u64)) {
+                if cached.status.is_dir != status.is_dir {
+                    return err_fuse!(libc::EIO, "backend identity changed for node {}", status.id);
+                }
+                if cached.is_deleted() {
+                    return err_fuse!(
+                        libc::ENOENT,
+                        "inode {} marked for deletion, suppress lookup revive",
+                        status.id
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Drop the dentry `(parent, name) -> ino`, the way a rename-over or an
+    /// unlink does: the node survives under its own id until the kernel forgets
+    /// it, but it no longer answers to a name.
+    fn detach_dentry(&mut self, parent: u64, name: &str, ino: u64) {
+        if let Some(dir) = self.inodes.get_mut(&parent).and_then(|n| n.dir.as_mut()) {
+            dir.remove_child(name);
+        }
+        let reclaim = match self.inodes.get_mut(&ino) {
+            Some(inode) => {
+                inode.sub_ref(1);
+                inode.sub_link(1);
+                inode.should_unref() && inode.dir.as_ref().is_none_or(|d| d.children.is_empty())
+            }
+            None => false,
+        };
+        if reclaim {
+            self.remove_inode(ino);
+        }
+    }
+
+    /// Rebuild the cached ancestry of a node the daemon no longer holds, from a
+    /// chain the master proved live (export profile, #782).
+    ///
+    /// The kernel decodes a cold file handle with `LOOKUP(nodeid, ".")`; the
+    /// nodeid is the backend inode id, so the node can be named again without
+    /// inventing any identity. `chain` runs from the export root down to the
+    /// requested node. No node takes a kernel lookup reference: the kernel has
+    /// not been told about any of them yet, and the lookup that follows takes
+    /// its own reference through the ordinary path. A dentry that disagrees with
+    /// the chain is stale by construction (the master is the authority) and is
+    /// detached rather than reused under another identity.
+    ///
+    /// The chain is validated in full before the first mutation, so a refused
+    /// chain leaves the tree untouched.
+    pub fn graft_export_chain(&mut self, chain: &[FileStatus]) -> FuseResult<()> {
+        self.validate_export_chain(chain)?;
+
+        let mut parent = FUSE_ROOT_ID;
+        for status in &chain[1..] {
+            let ino = status.id as u64;
+            let name = status.name.as_str();
+
+            if let Some(occupant) = self.get_ino(parent, Some(name)).filter(|o| *o != ino) {
+                self.detach_dentry(parent, name, occupant);
+            }
+
+            let linked = self.get_ino(parent, Some(name)) == Some(ino);
+            // The dentry this inode is currently known by, when the chain says
+            // it lives somewhere else now: a rename drops that name.
+            let moved_from = match self.inodes.get(&ino) {
+                Some(inode) if inode.parent != parent || inode.name != name => {
+                    Some((inode.parent, inode.name.clone()))
+                }
+                _ => None,
+            };
+            match self.inodes.get_mut(&ino) {
+                Some(inode) => {
+                    inode.update_status(status.clone());
+                    inode.parent = parent;
+                    inode.name = name.to_owned();
+                    if !linked {
+                        inode.add_ref(1);
+                    }
+                }
+                None => {
+                    self.inodes.insert(
+                        ino,
+                        Inode::with_status(ino, parent, name, status.clone(), 0),
+                    );
+                }
+            }
+            // A rename does not keep the moved-from name (`DirTree::rename`
+            // drops it), so the graft must drop it too. Leaving it behind keeps
+            // serving a name the master no longer resolves, and once that name
+            // is reused the stale entry fails every lookup with EIO. Only the
+            // name goes away: the link itself did not, so `nlink` is untouched.
+            if let Some((old_parent, old_name)) = moved_from {
+                if self.get_ino(old_parent, Some(&old_name)) == Some(ino) {
+                    if let Some(dir) = self
+                        .inodes
+                        .get_mut(&old_parent)
+                        .and_then(|node| node.dir.as_mut())
+                    {
+                        dir.remove_child(&old_name);
+                    }
+                    if let Some(inode) = self.inodes.get_mut(&ino) {
+                        inode.sub_ref(1);
+                    }
+                }
+            }
+            self.get_dir_mut_check(parent)?
+                .add_child(name.to_owned(), ino);
+            parent = ino;
+        }
+        Ok(())
     }
 
     pub fn unlink(
@@ -793,6 +1030,22 @@ impl DirTree {
         self.inodes.reserve(inodes_count as usize);
         for _ in 0..inodes_count {
             let inode: Inode = reader.read_struct()?;
+            // Export handles name nodes by id, so a snapshot from a non-export
+            // run is unusable: it carries ids the daemon invented, and restoring
+            // them would let one backend inode appear under two node ids, one of
+            // which the kernel may still hold. Refuse to start instead.
+            if self.conf.export_mode
+                && inode.ino != FUSE_ROOT_ID
+                && inode.master_id != Some(inode.ino as i64)
+            {
+                return err_fuse!(
+                    libc::EIO,
+                    "export mode cannot restore the dcache entry for node {} \
+                     (backend inode {:?}): the snapshot was written outside export mode",
+                    inode.ino,
+                    inode.master_id
+                );
+            }
             self.inodes.insert(inode.ino, inode);
         }
 
@@ -917,6 +1170,166 @@ impl DirTree {
 impl Default for DirTree {
     fn default() -> Self {
         Self::new(FuseConf::default())
+    }
+}
+
+#[cfg(test)]
+mod graft_tests {
+    use super::DirTree;
+    use crate::FUSE_ROOT_ID;
+    use curvine_config::FuseConf;
+    use curvine_model::FileStatus;
+
+    fn export_tree() -> DirTree {
+        DirTree::new(FuseConf {
+            export_mode: true,
+            ..Default::default()
+        })
+    }
+
+    fn dir(name: &str, id: i64) -> FileStatus {
+        FileStatus::with_name(id, name.to_string(), true)
+    }
+
+    fn file(name: &str, id: i64) -> FileStatus {
+        FileStatus::with_name(id, name.to_string(), false)
+    }
+
+    /// Export root 10 holds `a/b/leaf.bin`.
+    fn deep_chain() -> Vec<FileStatus> {
+        vec![
+            dir("export", 10),
+            dir("a", 20),
+            dir("b", 30),
+            file("leaf.bin", 40),
+        ]
+    }
+
+    #[test]
+    fn graft_names_every_node_by_its_backend_id() {
+        let mut tree = export_tree();
+        tree.graft_export_chain(&deep_chain()).unwrap();
+
+        for (parent, name, ino) in [(FUSE_ROOT_ID, "a", 20), (20, "b", 30), (30, "leaf.bin", 40)] {
+            assert_eq!(tree.get_ino(parent, Some(name)), Some(ino), "{name}");
+        }
+        assert_eq!(tree.get_path(40).unwrap().path(), "/a/b/leaf.bin");
+    }
+
+    #[test]
+    fn graft_takes_no_kernel_reference() {
+        let mut tree = export_tree();
+        tree.graft_export_chain(&deep_chain()).unwrap();
+
+        for ino in [20, 30, 40] {
+            assert_eq!(
+                tree.get_inode(ino, None).unwrap().n_lookup(),
+                0,
+                "ino {ino}"
+            );
+        }
+    }
+
+    #[test]
+    fn graft_is_idempotent() {
+        let mut tree = export_tree();
+        tree.graft_export_chain(&deep_chain()).unwrap();
+        let before = tree.inode_lens();
+        tree.graft_export_chain(&deep_chain()).unwrap();
+
+        assert_eq!(tree.inode_lens(), before);
+        for ino in [20, 30, 40] {
+            assert_eq!(tree.get_inode(ino, None).unwrap().ref_ctr, 1, "ino {ino}");
+        }
+    }
+
+    #[test]
+    fn grafted_nodes_are_released_by_ttl_eviction() {
+        let mut tree = export_tree();
+        tree.graft_export_chain(&deep_chain()).unwrap();
+        // The ordinary lookup that follows takes the kernel reference, and the
+        // kernel's FORGET drops it again.
+        tree.get_inode(40, None).unwrap().add_lookup(1);
+        tree.forget(40, 1).unwrap();
+        for ino in [20, 30, 40] {
+            tree.get_inode_mut(ino, None).unwrap().last_access = 0;
+        }
+
+        // A directory leaves only after its children, one level per sweep.
+        for _ in 0..3 {
+            let candidates = tree.evict_candidates(|_| false);
+            tree.evict(&candidates, |_| false);
+        }
+        assert_eq!(tree.inode_lens(), 1);
+    }
+
+    #[test]
+    fn graft_detaches_a_dentry_the_master_says_is_stale() {
+        let mut tree = export_tree();
+        tree.lookup(FUSE_ROOT_ID, "a", dir("a", 99), true).unwrap();
+        tree.graft_export_chain(&deep_chain()).unwrap();
+
+        assert_eq!(tree.get_ino(FUSE_ROOT_ID, Some("a")), Some(20));
+        // The replaced directory survives under its own id while the kernel
+        // still holds it, but no name reaches it any more.
+        let old = tree.get_inode(99, None).unwrap();
+        assert_eq!(old.n_lookup(), 1);
+        assert!(old.is_unlinked());
+    }
+
+    #[test]
+    fn graft_repoints_a_node_that_moved() {
+        let mut tree = export_tree();
+        tree.lookup(FUSE_ROOT_ID, "old", dir("old", 30), true)
+            .unwrap();
+        tree.graft_export_chain(&deep_chain()).unwrap();
+
+        let moved = tree.get_inode(30, None).unwrap();
+        assert_eq!((moved.parent, moved.name.as_str()), (20, "b"));
+        assert_eq!(tree.get_path(40).unwrap().path(), "/a/b/leaf.bin");
+        // The moved-from name is gone: a rename drops it rather than keeping a
+        // second dentry, so the daemon cannot keep answering `/old`.
+        assert_eq!(tree.get_ino(FUSE_ROOT_ID, Some("old")), None);
+        assert_eq!(moved.ref_ctr, 1, "one count: the dentry at the new name");
+    }
+
+    #[test]
+    fn refused_chain_leaves_the_tree_untouched() {
+        let mut tree = export_tree();
+        let before = tree.inode_lens();
+
+        let mut repeated = deep_chain();
+        repeated[3] = file("leaf.bin", 20);
+        let mut reserved = deep_chain();
+        reserved[2] = dir("b", FUSE_ROOT_ID as i64);
+        let mut dotted = deep_chain();
+        dotted[1] = dir("..", 20);
+        let mut through_file = deep_chain();
+        through_file[2] = file("b", 30);
+        let mut negative = deep_chain();
+        negative[3] = file("leaf.bin", -4);
+
+        for chain in [repeated, reserved, dotted, through_file, negative] {
+            assert!(tree.graft_export_chain(&chain).is_err());
+            assert_eq!(tree.inode_lens(), before);
+        }
+        assert!(tree.graft_export_chain(&deep_chain()[..1]).is_err());
+        assert!(tree.graft_export_chain(&[]).is_err());
+    }
+
+    #[test]
+    fn graft_refuses_a_cached_node_of_another_type() {
+        let mut tree = export_tree();
+        tree.lookup(FUSE_ROOT_ID, "other", file("other", 30), true)
+            .unwrap();
+        assert!(tree.graft_export_chain(&deep_chain()).is_err());
+        assert!(tree.get_inode(20, None).is_none());
+    }
+
+    #[test]
+    fn graft_requires_the_export_profile() {
+        let mut tree = DirTree::new(FuseConf::default());
+        assert!(tree.graft_export_chain(&deep_chain()).is_err());
     }
 }
 
@@ -1898,6 +2311,125 @@ mod preview_tests {
     use crate::FUSE_ROOT_ID;
     use curvine_config::FuseConf;
     use curvine_model::FileStatus;
+
+    #[test]
+    fn export_preflight_rejects_reserved_id_and_replaced_inode() {
+        let conf = FuseConf {
+            export_mode: true,
+            ..Default::default()
+        };
+        let mut tree = DirTree::new(conf);
+        let first = FileStatus::with_name(100, "first".to_string(), false);
+        let reserved = FileStatus::with_name(0, "reserved".to_string(), false);
+        assert!(tree
+            .preview_lookup_status(FUSE_ROOT_ID, "first", &first)
+            .is_ok());
+        assert!(tree
+            .preview_lookup_status(FUSE_ROOT_ID, "reserved", &reserved)
+            .is_err());
+        assert!(tree.get_inode(100, None).is_none());
+
+        tree.lookup(FUSE_ROOT_ID, "first", first, true).unwrap();
+        let replacement = FileStatus::with_name(101, "first".to_string(), false);
+        // A replacement at the same name is not a reuse of the cached node: the
+        // preflight passes because the lookup will install the new inode under
+        // its own id.
+        assert!(tree
+            .preview_lookup_status(FUSE_ROOT_ID, "first", &replacement)
+            .is_ok());
+        assert_eq!(tree.get_inode(100, None).unwrap().n_lookup(), 1);
+    }
+
+    /// Another client replaced the file at a cached name. The daemon must not
+    /// keep the old node for it — that would serve one file under another file's
+    /// node id — and must not fail the lookup either: the name belongs to the new
+    /// inode now, so it is installed under its own backend id.
+    #[test]
+    fn export_lookup_adopts_a_replacement_at_the_same_name() {
+        let conf = FuseConf {
+            export_mode: true,
+            ..Default::default()
+        };
+        let mut tree = DirTree::new(conf);
+        let first = FileStatus::with_name(100, "f".to_string(), false);
+        tree.lookup(FUSE_ROOT_ID, "f", first, true).unwrap();
+
+        let replacement = FileStatus::with_name(101, "f".to_string(), false);
+        let adopted = tree
+            .lookup(FUSE_ROOT_ID, "f", replacement, true)
+            .map(|inode| inode.ino)
+            .unwrap();
+        assert_eq!(adopted, 101);
+        assert_eq!(tree.get_ino(FUSE_ROOT_ID, Some("f")), Some(101));
+
+        // The old node keeps its own id for whatever still holds it, but no name
+        // reaches it any more, so a handle for it can only resolve through the
+        // master's stale verdict.
+        let old = tree.get_inode(100, None).unwrap();
+        assert!(old.is_unlinked());
+        assert_eq!(old.n_lookup(), 1, "the kernel ref is untouched");
+    }
+
+    /// A rename-over whose incoming inode is already cached is the normal case
+    /// after any `ls`: the preflight must accept a node id the tree already
+    /// holds instead of refusing it as "invented".
+    #[test]
+    fn export_lookup_adopts_a_replacement_whose_inode_is_already_cached() {
+        let conf = FuseConf {
+            export_mode: true,
+            ..Default::default()
+        };
+        let mut tree = DirTree::new(conf);
+        // One `ls` warms both names, so both backend ids are cached.
+        tree.lookup(
+            FUSE_ROOT_ID,
+            "dst",
+            FileStatus::with_name(100, "dst".to_string(), false),
+            true,
+        )
+        .unwrap();
+        tree.lookup(
+            FUSE_ROOT_ID,
+            "src",
+            FileStatus::with_name(101, "src".to_string(), false),
+            true,
+        )
+        .unwrap();
+
+        // Another client renames src over dst; the master answers dst -> 101.
+        let moved = FileStatus::with_name(101, "dst".to_string(), false);
+        tree.preview_lookup_status(FUSE_ROOT_ID, "dst", &moved)
+            .expect("a cached backend id is a usable node id");
+
+        let adopted = tree
+            .lookup(FUSE_ROOT_ID, "dst", moved, true)
+            .map(|inode| inode.ino)
+            .unwrap();
+        assert_eq!(adopted, 101);
+        assert_eq!(tree.get_ino(FUSE_ROOT_ID, Some("dst")), Some(101));
+        assert_eq!(tree.get_inode(101, None).unwrap().name, "dst");
+    }
+
+    #[test]
+    fn export_lookup_reuses_cached_inode_for_hard_link() {
+        let conf = FuseConf {
+            export_mode: true,
+            ..Default::default()
+        };
+        let mut tree = DirTree::new(conf);
+        let first = FileStatus::with_name(100, "first".to_string(), false);
+        let second = FileStatus::with_name(100, "second".to_string(), false);
+        assert_eq!(
+            tree.lookup(FUSE_ROOT_ID, "first", first, true).unwrap().ino,
+            100
+        );
+        assert_eq!(
+            tree.lookup(FUSE_ROOT_ID, "second", second, true)
+                .unwrap()
+                .ino,
+            100
+        );
+    }
 
     /// Mirrors the READDIRPLUS flow: entry 1 previews fine, entry 2 is stale.
     /// The failure must happen before entry 1 commits anything to the dcache.
