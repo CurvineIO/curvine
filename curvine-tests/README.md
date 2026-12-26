@@ -76,10 +76,16 @@ The dashboard shows all modules with **Run / Cancel** buttons.
 > of truth), curated suites (`posix-cv-smoke` / `fs-cv` / `syscalls-cv`, …),
 > and the `cvtest run` entrypoint whose JSON matches this Portal's
 > `ltp_test` schema. This repo only invokes it; bumping the LTP version
-> happens in cvtest, not here. PR CI reads the pinned cvtest `ci-fast.txt`
-> manifest, which currently contains only the 53-case `ltp:posix-cv-smoke`
-> suite. It runs in the existing build job and reuses the binaries that job
-> already compiled. Generic `smoketest`, `fs-cv-smoke`, full `syscalls-cv`,
+> happens in cvtest, not here. PR CI executes every `tool:suite` line of the
+> pinned cvtest `ci-fast.txt` manifest in order; the currently pinned revision
+> holds only the 53-case `ltp:posix-cv-smoke` suite, and bumping `CVTEST_REF`
+> is what enables a mixed lane (`ltp:posix-cv-smoke` + `pjdfstest:full`).
+> Once a cvtest revision wiring `pjdfstest` is pinned, that lane runs the
+> full 238-file tree (8778 planned assertions), skips `# TODO` assertions and
+> uses cvtest's known-failures baseline so only new regressions turn the gate
+> red. It runs in the existing build job and reuses the binaries that job
+> already compiled.
+> Generic `smoketest`, `fs-cv-smoke`, full `syscalls-cv`,
 > and pressure suites are intentionally excluded. The Portal path above stays
 > for local/interactive use with **stock** LTP suites only (`smoketest`,
 > `fs_perms_simple`, `fcntl-locktests`, `fs_bind`). Curated suites such as

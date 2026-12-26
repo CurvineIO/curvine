@@ -252,9 +252,14 @@ jobs:
   # runs against curvine-server + curvine-fuse.
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # 90 minutes for the pjdfstest:full suite budget (cvtest PR #7) plus ~30
+    # minutes for the workspace build and LTP smoke. Diagnostics also run on
+    # cancellation so a timed-out suite still prints its logs.
+    timeout-minutes: 120
     # curvine-tests extends curvine-compile:rocky9 and includes the build tools,
     # FUSE userspace packages, and pinned LTP used by the PR POSIX smoke test.
+    # pjdfstest's autotools/TAP prerequisites are installed on demand by the
+    # pinned cvtest installer, so the image does not need a rebuild for it.
     container:
       image: ghcr.io/curvineio/curvine-tests:rocky9
       options: --privileged --device /dev/fuse
@@ -326,6 +331,17 @@ jobs:
           ref: ${{ env.CVTEST_REF }}
           path: cvtest
 
+      # pjdfstest builds a small C helper with autotools and drives TAP cases
+      # through `prove`; the curvine-tests image carries neither. Guarded by
+      # the pinned cvtest's installer so bumping CVTEST_REF is what enables the
+      # tool, instead of this workflow hard-coding a tool name from ci-fast.txt.
+      - name: Install pjdfstest toolchain
+        if: ${{ github.event_name == 'pull_request' && hashFiles('cvtest/tools/pjdfstest/install-pjdfstest.sh') != '' }}
+        run: |
+          set -euo pipefail
+          dnf install -y autoconf automake perl-Test-Harness
+          ./cvtest/tools/pjdfstest/install-pjdfstest.sh /opt/pjdfstest
+
       - name: Assemble POSIX smoke distribution from existing build
         if: github.event_name == 'pull_request'
         run: |
@@ -379,26 +395,43 @@ jobs:
 
       - name: Run focused POSIX smoke
         if: github.event_name == 'pull_request'
+        shell: bash
         run: |
           set -euo pipefail
-          mkdir -p ltp-results
+          mkdir -p posix-results
 
-          suite="$(sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d' \
-            cvtest/suites/ci-fast.txt)"
-          if [ "$suite" != "ltp:posix-cv-smoke" ]; then
-            echo "Expected ci-fast.txt to contain only ltp:posix-cv-smoke, found:" >&2
-            printf '%s\n' "$suite" >&2
-            exit 1
-          fi
+          # ci-fast.txt is tool-agnostic: one `tool:suite` per line. cvtest
+          # validates the tool name, so this workflow must not hard-code it;
+          # a mixed lane (e.g. ltp + pjdfstest) runs every entry in order.
+          # Read the manifest with command substitution so a missing file
+          # aborts under set -e instead of leaving a green zero-suite step.
+          manifest=cvtest/suites/ci-fast.txt
+          test -f "$manifest" || { echo "missing $manifest" >&2; exit 1; }
+          manifest_lines="$(sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d' "$manifest")"
+          [ -n "$manifest_lines" ] || { echo "$manifest listed no suites" >&2; exit 1; }
+          mapfile -t entries <<< "$manifest_lines"
 
-          ./cvtest/cvtest run --suite "$suite" --mount "$MOUNT_PATH" \
-            --json "$GITHUB_WORKSPACE/ltp-results/ltp-posix-cv-smoke.json" \
-            --log "$GITHUB_WORKSPACE/ltp-results/ltp-posix-cv-smoke.log"
+          for raw in "${entries[@]}"; do
+            suite="$(printf '%s' "$raw" | sed -e 's/#.*//' \
+              -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+            [ -n "$suite" ] || continue
+            if ! [[ "$suite" =~ ^[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+$ ]]; then
+              echo "invalid suite entry in $manifest: $suite" >&2
+              exit 1
+            fi
+            name="${suite/:/-}"
+            echo "== $suite"
+            # /dev/null keeps a suite from consuming the manifest; entries
+            # were already read into an array above, so this is belt-and-braces.
+            ./cvtest/cvtest run --suite "$suite" --mount "$MOUNT_PATH" \
+              --json "$GITHUB_WORKSPACE/posix-results/${name}.json" \
+              --log "$GITHUB_WORKSPACE/posix-results/${name}.log" < /dev/null
+          done
 
-      - name: Print LTP diagnostics
-        if: ${{ failure() && github.event_name == 'pull_request' }}
+      - name: Print POSIX smoke diagnostics
+        if: ${{ (failure() || cancelled()) && github.event_name == 'pull_request' }}
         run: |
-          for log_file in build/dist/logs/*.out ltp-results/*.log; do
+          for log_file in build/dist/logs/*.out posix-results/*.log; do
             if [ -f "$log_file" ]; then
               echo "===== ${log_file} ====="
               tail -n 200 "$log_file"
