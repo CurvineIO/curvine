@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::layout::{validate_open_offset, BlockLayout, BlockTruncated};
-use crate::{write_watermark, BlockReadContext, BlockWriteContext, VfsDir};
+use crate::{publish_marker, write_watermark, BlockReadContext, BlockWriteContext, VfsDir};
 use crate::{
     BlockChecksum, BlockMeta, BlockState, ChecksumHeader, ChecksumVerify, CHECKSUM_FILE_SUFFIX,
     DEFAULT_CHECKSUM_CHUNK_SIZE,
@@ -29,6 +29,7 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy)]
@@ -37,17 +38,31 @@ pub struct FileLayout;
 const ACTIVE_DIR: &str = "active";
 const STAGING_DIR: &str = "staging";
 
+/// What recovery decided about a staging checksum sidecar.
+enum SidecarRecovery {
+    /// The marker proved the pairing; the sidecar is now beside the active
+    /// block.
+    Promoted,
+    /// The marker proves nothing: the sidecar does not belong to the active
+    /// generation and must be removed.
+    Unproven,
+    /// The proof held but the rename failed: sidecar and marker stay, so the
+    /// next scan can retry the promotion.
+    Retry,
+}
+
 /// Work prepared outside the dataset lock, published under it.
 ///
 /// When checksums are enabled, `staging_checksum` is a synced sidecar for the
-/// staging block. Dropping an unpublished plan removes it, so every failed
-/// finalize path (prepare error, lost reservation, rename error) leaves no
-/// orphan sidecar behind.
+/// staging block and `staging_marker` is its durable publish marker. Dropping
+/// an unpublished plan removes both, so every failed finalize path (prepare
+/// error, lost reservation, rename error) leaves no orphan sidecar behind.
 pub struct FileFinalizePlan {
     final_meta: BlockMeta,
     staging_path: PathBuf,
     active_path: PathBuf,
     staging_checksum: Option<PathBuf>,
+    staging_marker: Option<PathBuf>,
 }
 
 impl FileFinalizePlan {
@@ -84,6 +99,11 @@ impl SidecarSync {
 
 impl Drop for FileFinalizePlan {
     fn drop(&mut self) {
+        if let Some(path) = self.staging_marker.take() {
+            if let Err(e) = FileLayout::remove_if_exists(&path) {
+                log::warn!("failed to remove publish marker {}: {}", path.display(), e);
+            }
+        }
         if let Some(path) = self.staging_checksum.take() {
             if let Err(e) = FileLayout::remove_if_exists(&path) {
                 log::warn!(
@@ -111,16 +131,24 @@ impl FileLayout {
         Ok(())
     }
 
+    /// Directory holding the active file of a finalized block.
+    fn finalized_dir(dir: &VfsDir, block_id: i64) -> PathBuf {
+        let id = block_id as u64;
+        let d1 = (id >> 48) & 0x1F;
+        let d2 = (id >> 32) & 0x1F;
+        Self::active_dir(dir)
+            .join(format!("b{}", d1))
+            .join(format!("b{}", d2))
+    }
+
+    /// Active file path of a finalized block id, without touching the disk.
+    fn finalized_block_path(dir: &VfsDir, block_id: i64) -> PathBuf {
+        Self::finalized_dir(dir, block_id).join(BlockState::Finalized.get_name(block_id))
+    }
+
     fn block_dir(dir: &VfsDir, meta: &BlockMeta) -> CommonResult<PathBuf> {
         let path = match meta.state() {
-            BlockState::Finalized => {
-                let block_id = meta.id() as u64;
-                let d1 = (block_id >> 48) & 0x1F;
-                let d2 = (block_id >> 32) & 0x1F;
-                Self::active_dir(dir)
-                    .join(format!("b{}", d1))
-                    .join(format!("b{}", d2))
-            }
+            BlockState::Finalized => Self::finalized_dir(dir, meta.id()),
             BlockState::Writing
             | BlockState::Recovering
             | BlockState::Allocating
@@ -240,6 +268,62 @@ impl FileLayout {
         }
     }
 
+    /// Promote a staging sidecar whose publish marker proves it belongs to the
+    /// active block, closing the reboot window between the block rename and
+    /// the sidecar rename (#1958).
+    ///
+    /// The marker names the staging file the sidecar covers. `rename` carries
+    /// that file's inode to the active path, so the marker matches only the
+    /// published generation: a stale or orphaned sidecar of the same block id,
+    /// whose marker names another file, is never attached.
+    ///
+    /// A rename failure keeps sidecar and marker for the next scan to retry,
+    /// so a transient error does not permanently unverify the block.
+    fn recover_staging_sidecar(dir: &VfsDir, sidecar: &Path) -> CommonResult<SidecarRecovery> {
+        let Some(marker) = publish_marker::read(sidecar) else {
+            return Ok(SidecarRecovery::Unproven);
+        };
+        let block_id = sidecar
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(CHECKSUM_FILE_SUFFIX))
+            .and_then(BlockState::check_file);
+        let Some(block_id) = block_id else {
+            return Ok(SidecarRecovery::Unproven);
+        };
+        let active = Self::finalized_block_path(dir, block_id);
+        let Ok(meta) = fs::metadata(&active) else {
+            return Ok(SidecarRecovery::Unproven);
+        };
+        if meta.ino() != marker.inode || meta.len() != marker.len {
+            return Ok(SidecarRecovery::Unproven);
+        }
+        let dest = Self::checksum_path_of(&active);
+        if let Err(e) = fs::rename(sidecar, &dest) {
+            // Until the retry succeeds the block reads unverified under
+            // `AllowMissing`, and `RequireSidecar` keeps rejecting it until
+            // the block is rewritten.
+            log::warn!(
+                "failed to recover checksum sidecar of block {}: {}",
+                block_id,
+                e
+            );
+            return Ok(SidecarRecovery::Retry);
+        }
+        if let Err(e) = publish_marker::remove(sidecar) {
+            log::warn!(
+                "left publish marker of block {} after recovery: {}",
+                block_id,
+                e
+            );
+        }
+        info!(
+            "Recovered checksum sidecar of block {} interrupted at publish",
+            block_id
+        );
+        Ok(SidecarRecovery::Promoted)
+    }
+
     /// Compute the sidecar for `block_path` and write it, synced, next to it.
     /// `expected_len` guards against the file changing under the read.
     ///
@@ -328,11 +412,23 @@ impl FileLayout {
 
         let active_path = Self::block_path(dir, &final_meta)?;
         let staging_checksum = if checksum {
-            Some(Self::write_checksum(
-                &staging_path,
-                committed_len,
-                incremental,
-            )?)
+            let sidecar = Self::checksum_path_of(&staging_path);
+            // The sidecar is rewritten in place, so a marker left by an
+            // earlier attempt of this block id names another generation: it
+            // must be gone before the new sidecar exists, or a crash between
+            // the sidecar write and the marker write could pair this sidecar
+            // with that stale marker. A failing removal fails the prepare,
+            // which changes nothing on disk yet.
+            publish_marker::remove(&sidecar)?;
+            let sidecar = Self::write_checksum(&staging_path, committed_len, incremental)?;
+            // The marker must be durable before the block rename, so recovery
+            // can pair the sidecar with the published generation (#1958). Its
+            // directory sync also makes the sidecar's own entry durable.
+            if let Err(e) = publish_marker::write(&sidecar, &staging_path) {
+                let _ = Self::remove_if_exists(&sidecar);
+                return Err(e.into());
+            }
+            Some(sidecar)
         } else {
             None
         };
@@ -340,6 +436,9 @@ impl FileLayout {
             final_meta,
             staging_path,
             active_path,
+            staging_marker: staging_checksum
+                .as_ref()
+                .map(|sidecar| publish_marker::path_of(sidecar)),
             staging_checksum,
         })
     }
@@ -354,14 +453,13 @@ impl FileLayout {
     ///    rename is durable before the sidecar can become visible.
     /// 3. Rename the new sidecar. The returned [`SidecarSync`] then syncs the
     ///    directory, which the caller runs after releasing the dataset lock.
-    ///    Without that sync the rename can be lost while the block stays, and
-    ///    the block would pass as a legacy block whose data is not verified
-    ///    (#1813).
     ///
-    /// A reboot between the step 2 sync and the step 3 sync can still leave
-    /// the block without its sidecar: recovery deletes the staging sidecar,
-    /// so the block reads unverified under `AllowMissing`. This narrows that
-    /// window but does not close it.
+    /// `prepare_finalize` fsyncs the staging sidecar and then its publish
+    /// marker, and syncs the staging directory, before this function renames
+    /// anything. A reboot between the step 2 sync and the step 3 sync therefore
+    /// still finds the staging sidecar, and `scan` promotes it because the
+    /// marker proves it covers the active block (#1958): the block no longer
+    /// passes as a legacy block whose data is not verified (#1813).
     ///
     /// Outcomes on failure: if step 1 fails, publish fails before the rename
     /// and rollback keeps the committed block and its sidecar. If step 2's
@@ -387,10 +485,20 @@ impl FileLayout {
         FileUtils::rename(&plan.staging_path, &plan.active_path)?;
         let mut sync = None;
         if let Some(staging_checksum) = plan.staging_checksum.take() {
+            let staging_marker = plan.staging_marker.take();
             let published = Self::sync_parent_dir(&plan.active_path)
                 .and_then(|_| fs::rename(&staging_checksum, &active_checksum));
             match published {
                 Ok(()) => {
+                    // Only recovery reads the marker, and a leftover is inert:
+                    // the next scan removes it.
+                    if let Err(e) = publish_marker::remove(&staging_checksum) {
+                        log::warn!(
+                            "block {} published with a leftover publish marker: {}",
+                            plan.final_meta.id(),
+                            e
+                        );
+                    }
                     sync = Some(SidecarSync {
                         block_id: plan.final_meta.id(),
                         path: active_checksum,
@@ -406,6 +514,9 @@ impl FileLayout {
                     );
                     let _ = Self::remove_if_exists(&staging_checksum);
                     let _ = Self::remove_if_exists(&active_checksum);
+                    if let Some(marker) = staging_marker {
+                        let _ = Self::remove_if_exists(&marker);
+                    }
                 }
             }
         }
@@ -519,11 +630,33 @@ impl BlockLayout for FileLayout {
 
         let mut staging_files = Vec::new();
         let mut staging_watermarks = Vec::new();
+        let mut staging_markers = Vec::new();
         for file in staging_dir {
-            // Staging blocks restart as Recovering with unknown content, so
-            // any staging checksum sidecar is untrusted.
+            // A staging sidecar is untrusted unless its publish marker proves
+            // it covers the published generation of the block (#1958).
             if Self::is_checksum_file(&file) {
-                Self::remove_if_exists(Path::new(&file))?;
+                let sidecar = Path::new(&file);
+                match Self::recover_staging_sidecar(dir, sidecar)? {
+                    SidecarRecovery::Promoted => {}
+                    SidecarRecovery::Unproven => {
+                        Self::remove_if_exists(sidecar)?;
+                        if let Err(e) = publish_marker::remove(sidecar) {
+                            log::warn!(
+                                "failed to remove publish marker of {}: {}",
+                                sidecar.display(),
+                                e
+                            );
+                        }
+                    }
+                    SidecarRecovery::Retry => {}
+                }
+                continue;
+            }
+            // Markers are only removed after every sidecar was handled: the
+            // sidecar branch reads its marker to decide promotion, and the
+            // directory order of the two files is arbitrary.
+            if publish_marker::is_marker(Path::new(&file)) {
+                staging_markers.push(file);
                 continue;
             }
             // A temporary watermark is only valid while its writer is alive, so
@@ -537,6 +670,17 @@ impl BlockLayout for FileLayout {
                 continue;
             }
             staging_files.push(file);
+        }
+        // A marker is a leftover only when its sidecar is gone, through a
+        // promotion or a removal; a failed promotion keeps both for the next
+        // scan to retry.
+        for marker in staging_markers {
+            let kept = marker
+                .strip_suffix(publish_marker::MARKER_FILE_SUFFIX)
+                .is_some_and(|sidecar| Path::new(sidecar).exists());
+            if !kept {
+                Self::remove_if_exists(Path::new(&marker))?;
+            }
         }
         // Drop watermarks whose staging block is gone (crash during finalize or
         // abort).
@@ -587,6 +731,13 @@ impl BlockLayout for FileLayout {
         let checksum = Self::checksum_path_of(&path);
         if let Err(e) = Self::remove_if_exists(&checksum) {
             log::warn!("failed to remove checksum {}: {}", checksum.display(), e);
+        }
+        if let Err(e) = publish_marker::remove(&checksum) {
+            log::warn!(
+                "failed to remove publish marker {}: {}",
+                publish_marker::path_of(&checksum).display(),
+                e
+            );
         }
         if let Err(e) = write_watermark::remove(&path) {
             log::warn!(
