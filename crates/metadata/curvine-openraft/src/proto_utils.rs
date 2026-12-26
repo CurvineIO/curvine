@@ -114,9 +114,26 @@ impl ProtoUtils {
         })?;
 
         let payload: PayloadOf<Config> = match payload_kind {
-            EntryPayloadProto::Blank => EntryPayload::Blank,
-            EntryPayloadProto::Normal => EntryPayload::Normal(LabCommand::new(proto.normal)),
+            EntryPayloadProto::Blank => {
+                if !proto.normal.is_empty() || proto.membership.is_some() {
+                    return Err(LabError::invalid(
+                        "blank entry must not carry normal payload or membership",
+                    ));
+                }
+                EntryPayload::Blank
+            }
+            EntryPayloadProto::Normal => {
+                if proto.membership.is_some() {
+                    return Err(LabError::invalid("normal entry must not carry membership"));
+                }
+                EntryPayload::Normal(LabCommand::new(proto.normal))
+            }
             EntryPayloadProto::Membership => {
+                if !proto.normal.is_empty() {
+                    return Err(LabError::invalid(
+                        "membership entry must not carry normal payload",
+                    ));
+                }
                 let membership = proto
                     .membership
                     .ok_or_else(|| LabError::invalid("membership entry has no membership"))?;
@@ -152,11 +169,18 @@ impl ProtoUtils {
     }
 
     pub fn membership_from_proto(proto: MembershipProto) -> LabResult<MembershipOf<Config>> {
-        let configs: Vec<BTreeSet<u64>> = proto
-            .configs
-            .into_iter()
-            .map(|config| config.node_ids.into_iter().collect())
-            .collect();
+        let mut configs = Vec::with_capacity(proto.configs.len());
+        for config in proto.configs {
+            let mut voter_ids = BTreeSet::new();
+            for node_id in config.node_ids {
+                if !voter_ids.insert(node_id) {
+                    return Err(LabError::invalid(format!(
+                        "duplicate node id {node_id} in membership config"
+                    )));
+                }
+            }
+            configs.push(voter_ids);
+        }
 
         let mut nodes: BTreeMap<u64, LabNode> = BTreeMap::new();
         for node in proto.nodes {
@@ -372,7 +396,18 @@ impl ProtoUtils {
         proto: AppendEntriesResponseProto,
     ) -> LabResult<StreamAppendResult<Config>> {
         if proto.success {
+            if proto.error.is_some() {
+                return Err(LabError::invalid(
+                    "successful append entries response must not carry an error",
+                ));
+            }
             return Ok(Ok(proto.log_id.map(Self::log_id_from_proto).transpose()?));
+        }
+
+        if proto.log_id.is_some() {
+            return Err(LabError::invalid(
+                "append entries rejection must not carry log_id",
+            ));
         }
 
         let error = proto
@@ -498,6 +533,11 @@ impl ProtoUtils {
         proto: TransferLeaderResponseProto,
     ) -> LabResult<TransferLeaderResponse<Config>> {
         if proto.ok {
+            if proto.error.is_some() {
+                return Err(LabError::invalid(
+                    "successful transfer leader response must not carry an error",
+                ));
+            }
             return Ok(Ok(()));
         }
 
@@ -509,6 +549,11 @@ impl ProtoUtils {
         })?;
         match kind {
             transfer_leader_error_proto::Kind::VoteChanged => {
+                if error.expected_log_id.is_some() || error.actual_log_id.is_some() {
+                    return Err(LabError::invalid(
+                        "vote changed error must not carry log ids",
+                    ));
+                }
                 let expected = error
                     .expected_vote
                     .ok_or_else(|| LabError::invalid("vote changed has no expected vote"))?;
@@ -521,6 +566,11 @@ impl ProtoUtils {
                 }))
             }
             transfer_leader_error_proto::Kind::LogNotFlushed => {
+                if error.expected_vote.is_some() || error.actual_vote.is_some() {
+                    return Err(LabError::invalid(
+                        "log not flushed error must not carry votes",
+                    ));
+                }
                 Ok(Err(TransferLeaderError::LogNotFlushed {
                     expected: error
                         .expected_log_id
@@ -849,5 +899,114 @@ mod tests {
             .to_string();
         assert!(err.contains("conflict"), "{err}");
         assert!(err.contains("higher_vote"), "{err}");
+    }
+
+    #[test]
+    fn entry_from_proto_rejects_mismatched_payload_fields() {
+        let mut blank_with_normal = ProtoUtils::entry_to_proto(&Entry::new_blank(log_id(1, 1)));
+        blank_with_normal.normal = b"extra".to_vec();
+        assert!(ProtoUtils::entry_from_proto(blank_with_normal).is_err());
+
+        let mut blank_with_membership = ProtoUtils::entry_to_proto(&Entry::new_blank(log_id(1, 2)));
+        blank_with_membership.membership = Some(MembershipProto::default());
+        assert!(ProtoUtils::entry_from_proto(blank_with_membership).is_err());
+
+        let mut normal_with_membership =
+            ProtoUtils::entry_to_proto(&Entry::new_normal(log_id(1, 3), LabCommand::new(vec![1])));
+        normal_with_membership.membership = Some(MembershipProto::default());
+        assert!(ProtoUtils::entry_from_proto(normal_with_membership).is_err());
+
+        let membership = MembershipOf::<Config>::new(
+            vec![BTreeSet::from([1])],
+            BTreeMap::from([(1, LabNode::new("peer-1".to_string(), 9000))]),
+        )
+        .unwrap();
+        let mut membership_with_normal =
+            ProtoUtils::entry_to_proto(&Entry::new_membership(log_id(1, 4), membership));
+        membership_with_normal.normal = b"extra".to_vec();
+        assert!(ProtoUtils::entry_from_proto(membership_with_normal).is_err());
+    }
+
+    #[test]
+    fn membership_from_proto_rejects_duplicate_config_node_ids() {
+        let proto = MembershipProto {
+            configs: vec![MembershipConfig {
+                node_ids: vec![1, 1, 2],
+            }],
+            nodes: vec![
+                MembershipNode {
+                    node_id: 1,
+                    hostname: "peer-1".to_string(),
+                    port: 9000,
+                },
+                MembershipNode {
+                    node_id: 2,
+                    hostname: "peer-2".to_string(),
+                    port: 9001,
+                },
+            ],
+        };
+
+        let err = ProtoUtils::membership_from_proto(proto)
+            .expect_err("duplicate voter ids in a config must be rejected")
+            .to_string();
+        assert!(err.contains("duplicate node id 1"), "{err}");
+    }
+
+    #[test]
+    fn append_entries_response_rejects_contradictory_success_and_error() {
+        let mut success_with_error =
+            ProtoUtils::append_entries_response_to_proto(&Ok(Some(log_id(2, 3))));
+        success_with_error.error = Some(AppendErrorProto {
+            conflict: Some(ProtoUtils::log_id_to_proto(&log_id(2, 2))),
+            higher_vote: None,
+        });
+        assert!(ProtoUtils::append_entries_response_from_proto(success_with_error).is_err());
+
+        let mut rejection_with_log_id = ProtoUtils::append_entries_response_to_proto(&Err(
+            StreamAppendError::Conflict(log_id(2, 2)),
+        ));
+        rejection_with_log_id.log_id = Some(ProtoUtils::log_id_to_proto(&log_id(2, 3)));
+        assert!(ProtoUtils::append_entries_response_from_proto(rejection_with_log_id).is_err());
+    }
+
+    #[test]
+    fn transfer_leader_response_rejects_contradictory_fields() {
+        let mut ok_with_error = ProtoUtils::transfer_leader_response_to_proto(&Ok(()));
+        ok_with_error.error = Some(TransferLeaderErrorProto {
+            kind: transfer_leader_error_proto::Kind::LogNotFlushed as i32,
+            expected_vote: None,
+            actual_vote: None,
+            expected_log_id: None,
+            actual_log_id: None,
+        });
+        assert!(ProtoUtils::transfer_leader_response_from_proto(ok_with_error).is_err());
+
+        let mut vote_changed_with_log =
+            ProtoUtils::transfer_leader_response_to_proto(&Err(TransferLeaderError::VoteChanged {
+                expected: vote(1),
+                actual: vote(2),
+            }));
+        vote_changed_with_log
+            .error
+            .as_mut()
+            .unwrap()
+            .expected_log_id = Some(ProtoUtils::log_id_to_proto(&log_id(1, 5)));
+        assert!(ProtoUtils::transfer_leader_response_from_proto(vote_changed_with_log).is_err());
+
+        let mut log_not_flushed_with_vote = ProtoUtils::transfer_leader_response_to_proto(&Err(
+            TransferLeaderError::LogNotFlushed {
+                expected: Some(log_id(1, 5)),
+                actual: None,
+            },
+        ));
+        log_not_flushed_with_vote
+            .error
+            .as_mut()
+            .unwrap()
+            .expected_vote = Some(ProtoUtils::vote_to_proto(&vote(1)));
+        assert!(
+            ProtoUtils::transfer_leader_response_from_proto(log_not_flushed_with_vote).is_err()
+        );
     }
 }
