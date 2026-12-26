@@ -26,7 +26,7 @@ use curvine_proto::*;
 use curvine_rpc::client::ClusterConnector;
 use curvine_rpc::message::{BoxMessage, Message, MessageBuilder, FOLLOWER_READ_SEQ_ID};
 use curvine_runtime::runtime::RpcRuntime;
-use log::warn;
+use log::{debug, warn};
 use prost::Message as PMessage;
 use std::collections::{HashMap, LinkedList};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -53,6 +53,10 @@ struct CompleteFileOptions {
 // fall back to pinning the full namespace for one sticky window.
 const MAX_ENCODED_MUTATION_PATHS: usize = 1_024;
 const MAX_ENCODED_MUTATION_PATH_BYTES: usize = 4 * 1_024;
+
+/// Leader rounds for a release-carrying resize. A second round only happens
+/// after leadership moved; beyond that the caller takes the legacy path.
+const RELEASE_LEADER_ATTEMPTS: usize = 2;
 
 /// Whether the master applied exactly the requested bind view. An N-1 master
 /// ignores `bind_sub_path`, so the re-read record is the only way to catch it.
@@ -1231,7 +1235,7 @@ impl FsClient {
     }
 
     pub async fn resize(&self, path: &Path, alloc_opts: FileAllocOpts) -> FsResult<FileBlocks> {
-        self.resize0(path, None, alloc_opts, None).await
+        self.resize0(path, None, alloc_opts).await
     }
 
     pub async fn resize_by_id(
@@ -1240,7 +1244,7 @@ impl FsClient {
         inode_id: i64,
         alloc_opts: FileAllocOpts,
     ) -> FsResult<FileBlocks> {
-        self.resize0(path, Some(inode_id), alloc_opts, None).await
+        self.resize0(path, Some(inode_id), alloc_opts).await
     }
 
     /// `resize_by_id` that also drops `release_block_id`, a block that was
@@ -1248,15 +1252,98 @@ impl FsClient {
     ///
     /// Carrying the release on the resize request keeps a sparse extend from
     /// paying a separate CompleteFile that exists only to release the block.
+    /// That is only safe on a master that drops the block *instead of*
+    /// extending it: an older master ignores the field and extends the
+    /// untouched block into a hole no worker ever wrote. The request is
+    /// therefore sent to the current leader only after that leader confirmed
+    /// [`CAP_RESIZE_RELEASE_BLOCK`] for this exact send, and `Ok(None)` tells
+    /// the caller to take the legacy flush path instead.
     pub async fn resize_by_id_release(
         &self,
         path: &Path,
         inode_id: i64,
         alloc_opts: FileAllocOpts,
-        release_block_id: Option<i64>,
-    ) -> FsResult<FileBlocks> {
-        self.resize0(path, Some(inode_id), alloc_opts, release_block_id)
-            .await
+        release_block_id: i64,
+    ) -> FsResult<Option<FileBlocks>> {
+        let _mutation_guard = self.mutation_guard([path]);
+        let req = FileResizeRequest {
+            path: path.encode(),
+            opts: ProtoUtils::file_alloc_opts_to_pb(alloc_opts),
+            inode_id: Some(inode_id),
+            release_block_id: Some(release_block_id),
+        };
+
+        let deadline = Instant::now() + self.connector.rpc_timeout();
+        // An attempt that already left the client makes the outcome ambiguous:
+        // it may have been applied before leadership moved, so the caller must
+        // not fall back to the legacy flush on top of it.
+        let mut last_error: Option<FsError> = None;
+        for _ in 0..RELEASE_LEADER_ATTEMPTS {
+            let leader = match self.release_capable_leader(deadline).await {
+                Some(leader) => leader,
+                None => return Self::release_outcome(last_error),
+            };
+            let msg = MessageBuilder::new_rpc(RpcCode::ResizeFile)
+                .proto_header(req.clone())
+                .build();
+            match self
+                .send_to_peer_until(leader, msg.into_arc(), deadline)
+                .await
+            {
+                Ok(msg) => {
+                    let rep: FileResizeResponse = msg.parse_header()?;
+                    return Ok(Some(ProtoUtils::file_blocks_from_pb(rep.file_blocks)));
+                }
+                // A leader refusal or transport failure is not retried on an
+                // unconfirmed peer: the capability above belongs to `leader`.
+                Err((false, error)) => return Err(error),
+                Err((true, error)) => {
+                    if self.context.connector.leader_id() == Some(leader) {
+                        return Err(error);
+                    }
+                    // Leadership moved; the next round re-confirms the
+                    // capability for whoever leads now.
+                    debug!("resize with release to leader {leader} failed: {error}");
+                    last_error = Some(error);
+                }
+            }
+        }
+
+        Self::release_outcome(last_error)
+    }
+
+    /// No confirmed leader is left. An unsent request falls back to the legacy
+    /// path; an ambiguous attempt is reported as its own error.
+    fn release_outcome(last_error: Option<FsError>) -> FsResult<Option<FileBlocks>> {
+        match last_error {
+            Some(error) => Err(error),
+            None => Ok(None),
+        }
+    }
+
+    /// The current leader, when it confirmed [`CAP_RESIZE_RELEASE_BLOCK`] for
+    /// itself. Re-reads the contract after a leader change, because a
+    /// capability cached from the previous leader says nothing about this one;
+    /// a leader that reported no capability keeps the legacy path for the
+    /// session instead of re-asking on every resize.
+    async fn release_capable_leader(&self, deadline: Instant) -> Option<u64> {
+        let leader = self.ensure_leader_until(deadline).await.ok()?;
+        if self.context.handshake_leader() == Some(leader) {
+            return Self::release_on_resize_confirmed(&self.master_handshake()).then_some(leader);
+        }
+        // Leadership moved since the handshake: ask the new leader for its
+        // contract before assuming it drops the block on the resize.
+        self.handshake().await.ok()?;
+        (self.context.handshake_leader() == Some(leader)
+            && Self::release_on_resize_confirmed(&self.master_handshake()))
+        .then_some(leader)
+    }
+
+    fn release_on_resize_confirmed(handshake: &MasterHandshake) -> bool {
+        handshake
+            .capabilities()
+            .iter()
+            .any(|cap| cap == CAP_RESIZE_RELEASE_BLOCK)
     }
 
     async fn resize0(
@@ -1264,14 +1351,13 @@ impl FsClient {
         path: &Path,
         inode_id: Option<i64>,
         alloc_opts: FileAllocOpts,
-        release_block_id: Option<i64>,
     ) -> FsResult<FileBlocks> {
         let _mutation_guard = self.mutation_guard([path]);
         let req = FileResizeRequest {
             path: path.encode(),
             opts: ProtoUtils::file_alloc_opts_to_pb(alloc_opts),
             inode_id,
-            release_block_id,
+            release_block_id: None,
         };
 
         let rep: FileResizeResponse = self.rpc(RpcCode::ResizeFile, req).await?;
