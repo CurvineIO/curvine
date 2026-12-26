@@ -81,6 +81,7 @@ pub struct WorkerHandler {
 
 impl MessageHandler for WorkerHandler {
     type Error = FsError;
+    type CompioState = ();
 
     fn handle(&self, msg: &Message) -> FsResult<Message> {
         crate::fault_point! {

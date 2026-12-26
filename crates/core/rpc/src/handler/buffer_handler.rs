@@ -244,6 +244,7 @@ mod tests {
 
     impl MessageHandler for OversizedResponseHandler {
         type Error = CommonErrorExt;
+        type CompioState = ();
 
         fn handle(&self, msg: &Message) -> Result<Message, Self::Error> {
             Ok(msg.success_with_data(
@@ -255,6 +256,7 @@ mod tests {
 
     impl MessageHandler for RuntimeRoutingHandler {
         type Error = CommonErrorExt;
+        type CompioState = ();
 
         fn handle(&self, _msg: &Message) -> Result<Message, Self::Error> {
             let thread_name = std::thread::current()
@@ -272,6 +274,7 @@ mod tests {
 
     impl MessageHandler for BlockingHandler {
         type Error = CommonErrorExt;
+        type CompioState = ();
 
         fn handle(&self, _msg: &Message) -> Result<Message, Self::Error> {
             if let Some(started) = self.started.lock().unwrap().take() {

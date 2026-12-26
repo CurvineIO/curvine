@@ -71,6 +71,7 @@ impl RecordingHandler {
 
 impl MessageHandler for RecordingHandler {
     type Error = curvine_core_error::CommonErrorExt;
+    type CompioState = ();
 
     fn handle(&self, msg: &Message) -> Result<Message, Self::Error> {
         let code = RpcCode::from(msg.code());

@@ -86,6 +86,7 @@ mod tests {
 
     impl MessageHandler for EchoHeartbeat {
         type Error = CommonErrorExt;
+        type CompioState = ();
 
         fn handle(&self, request: &RpcMessage) -> CommonResultExt<RpcMessage> {
             // Any automatic GetFilesystemInfo handshake would fail this test.

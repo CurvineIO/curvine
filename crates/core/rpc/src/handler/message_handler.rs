@@ -13,9 +13,13 @@
 // limitations under the License.
 
 use crate::message::Message;
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+use crate::server::{CompioConnectionIo, CompioDispatch};
 use bytes::BytesMut;
 use curvine_core_error::{CommonErrorExt, ErrorExt};
 use curvine_io::DataSlice;
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+use curvine_io::{IOError, IOResult};
 use curvine_runtime::runtime::Runtime;
 use log::info;
 use std::future::Future;
@@ -24,6 +28,10 @@ use std::sync::Arc;
 /// Message Processors.
 pub trait MessageHandler: Send + Sync + 'static {
     type Error: ErrorExt + Send + Sync;
+
+    /// What a Compio shard keeps for one connection between requests. `()` for
+    /// a handler that leaves `compio_handle` at its default.
+    type CompioState: Default + 'static;
 
     // Whether to process requests synchronously, default to true
     #[allow(unused)]
@@ -60,6 +68,47 @@ pub trait MessageHandler: Send + Sync + 'static {
         }
     }
 
+    /// Serve a request on the connection's Compio shard thread.
+    ///
+    /// Every request of a Compio connection comes here first. One thread serves
+    /// all connections of a shard, so this must not block, and it has no Tokio
+    /// runtime. The future stays on that thread and need not be `Send`. It can
+    /// be dropped, together with `state`, when the server stops.
+    ///
+    /// The default gives every request back.
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    #[allow(unused)]
+    fn compio_handle(
+        &self,
+        msg: Message,
+        io: &CompioConnectionIo,
+        state: &mut Self::CompioState,
+    ) -> impl Future<Output = Result<CompioDispatch, Self::Error>> {
+        async { Ok(CompioDispatch::Forward(msg)) }
+    }
+
+    /// Called once for each `CompioDispatch::Handled` response, after it has
+    /// been written or has failed to write. An error closes the connection.
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    #[allow(unused)]
+    fn compio_complete(
+        &self,
+        result: &IOResult<()>,
+        state: &mut Self::CompioState,
+    ) -> IOResult<()> {
+        Ok(())
+    }
+
+    /// Called instead of `compio_complete` when a request the shard took gets no
+    /// response of its own: `compio_handle` failed, or its response was over the
+    /// frame limit. The client gets an error response. An error from here closes
+    /// the connection.
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    #[allow(unused)]
+    fn compio_abort_pending(&self, error: &IOError, state: &mut Self::CompioState) -> IOResult<()> {
+        Ok(())
+    }
+
     fn get_rt(&self, _msg: &Message) -> Option<&Runtime> {
         None
     }
@@ -70,6 +119,7 @@ pub struct TestMessageHandler;
 
 impl MessageHandler for TestMessageHandler {
     type Error = CommonErrorExt;
+    type CompioState = ();
 
     fn handle(&self, msg: &Message) -> Result<Message, Self::Error> {
         info!("request = {:?}", msg);

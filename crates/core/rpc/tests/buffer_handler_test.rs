@@ -44,6 +44,7 @@ struct ProbeHandler {
 
 impl MessageHandler for ProbeHandler {
     type Error = CommonErrorExt;
+    type CompioState = ();
 
     // "async-panic" requests take the async path and panic there.
     fn is_sync(&self, msg: &Message) -> bool {
