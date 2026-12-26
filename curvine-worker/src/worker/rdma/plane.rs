@@ -19,6 +19,7 @@ use super::ProgressRing;
 use curvine_config::{RdmaBackendKind, RdmaFallbackPolicy, RdmaPollMode, RdmaWorkerConf};
 use curvine_core_error::{err_box, CommonResult};
 use curvine_error::{FsError, FsResult};
+use curvine_metrics::RdmaMetrics;
 use curvine_proto::{
     QueryWriteProgressRequest, QueryWriteProgressResponse, RdmaBootstrapRequest,
     RdmaBootstrapResponse, RdmaRailEndpointProto, RdmaRemoteTokenProto,
@@ -389,6 +390,7 @@ impl RdmaWorkerPlane {
                                 kind.wire_name(),
                                 e
                             );
+                            RdmaMetrics::global().record_fallback("startup", "unavailable");
                             return Ok(None);
                         }
                         return err_box!(
@@ -403,6 +405,7 @@ impl RdmaWorkerPlane {
                 let msg = "libfabric RDMA backend is not yet supported on this build (T11)";
                 if fallback == RdmaFallbackPolicy::Tcp {
                     warn!("worker.rdma backend libfabric unavailable, falling back to TCP");
+                    RdmaMetrics::global().record_fallback("startup", "libfabric_unavailable");
                     return Ok(None);
                 }
                 return err_box!("worker.rdma is enabled with fallback=\"fail\": {}", msg);
@@ -421,6 +424,7 @@ impl RdmaWorkerPlane {
                         "worker RDMA MrPool registration failed, falling back to TCP: {}",
                         e
                     );
+                    RdmaMetrics::global().record_fallback("startup", "mr_pool_unavailable");
                     return Ok(None);
                 }
                 return err_box!("worker RDMA MrPool registration failed: {}", e);
@@ -504,6 +508,15 @@ impl RdmaWorkerPlane {
         self.tcp_rma_fault_hook.as_ref()
     }
 
+    pub fn record_metrics_snapshot(&self) {
+        let stats = self.mr_pool.stats();
+        let m = RdmaMetrics::global();
+        m.set_mr_pool_slots(stats.free_slots, stats.armed_slots, stats.quarantined_slots);
+        if let Some(cq) = self.backend.cq_stats() {
+            m.set_cq_reactor_mode_seconds(cq.poll_seconds(), cq.spin_seconds(), cq.sleep_seconds());
+        }
+    }
+
     pub fn backend_kind(&self) -> BackendKind {
         self.backend_kind
     }
@@ -551,9 +564,12 @@ impl RdmaWorkerPlane {
         &self,
         req: &RdmaBootstrapRequest,
     ) -> (RdmaBootstrapResponse, Option<Arc<RdmaConnState>>) {
+        let started = std::time::Instant::now();
         let req_backend = req.backend.trim().to_ascii_lowercase();
         let our_backend = self.backend_kind.as_str();
         if req_backend != "auto" && req_backend != our_backend {
+            RdmaMetrics::global().record_fallback("bootstrap", "backend_mismatch");
+            RdmaMetrics::global().record_op_duration("bootstrap", started.elapsed().as_secs_f64());
             return (
                 RdmaBootstrapResponse {
                     accepted: false,
@@ -570,6 +586,8 @@ impl RdmaWorkerPlane {
             );
         }
         if req.client_rails.is_empty() {
+            RdmaMetrics::global().record_fallback("bootstrap", "no_client_rails");
+            RdmaMetrics::global().record_op_duration("bootstrap", started.elapsed().as_secs_f64());
             return (
                 RdmaBootstrapResponse {
                     accepted: false,
@@ -644,6 +662,8 @@ impl RdmaWorkerPlane {
         }
 
         if pairs.is_empty() {
+            RdmaMetrics::global().record_fallback("bootstrap", "rail_rejected");
+            RdmaMetrics::global().record_op_duration("bootstrap", started.elapsed().as_secs_f64());
             return (
                 RdmaBootstrapResponse {
                     accepted: false,
@@ -658,6 +678,7 @@ impl RdmaWorkerPlane {
                 None,
             );
         }
+        RdmaMetrics::global().record_op_duration("bootstrap", started.elapsed().as_secs_f64());
 
         let conn_state = Arc::new(RdmaConnState::new(
             req.client_boot_epoch,

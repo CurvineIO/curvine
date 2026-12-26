@@ -17,6 +17,7 @@
 
 use curvine_config::{RdmaBackendKind, RdmaClientConf, RdmaFallbackPolicy, RdmaPollMode};
 use curvine_error::{FsError, FsResult};
+use curvine_metrics::RdmaMetrics;
 use curvine_model::WorkerAddress;
 use curvine_proto::RdmaRailEndpointProto;
 use curvine_rdma::{
@@ -203,6 +204,57 @@ pub struct RdmaClientEnv {
 }
 
 impl RdmaClientEnv {
+    /// Validates `[client.rdma]` availability for `fallback = "fail"` without
+    /// registering an `MrPool` or incrementing Prometheus fallback metrics.
+    pub fn preflight_client_conf(conf: &RdmaClientConf, client_hostname: &str) -> FsResult<()> {
+        if !conf.enabled {
+            return Ok(());
+        }
+        conf.validate()
+            .map_err(|e| FsError::common(e.to_string()))?;
+        let kind = conf
+            .backend_kind()
+            .map_err(|e| FsError::common(e.to_string()))?;
+        let fallback_policy = conf
+            .fallback_policy()
+            .map_err(|e| FsError::common(e.to_string()))?;
+        if fallback_policy == RdmaFallbackPolicy::Tcp {
+            return Ok(());
+        }
+        match kind {
+            RdmaBackendKind::TcpRma => Ok(()),
+            RdmaBackendKind::Libfabric => Err(FsError::unsupported(
+                "client.rdma is enabled with fallback=\"fail\", libfabric is not yet available (T11)",
+            )),
+            RdmaBackendKind::Auto | RdmaBackendKind::Verbs => {
+                let wr_depth = (conf.max_inflight as u32 * 4).max(64);
+                let vcfg = VerbsConfig {
+                    preferred_local_ip: parse_preferred_ip(client_hostname),
+                    allow_foreign_subnet: conf.allow_foreign_subnet,
+                    cq_poll_mode: map_poll_mode(
+                        conf.poll_mode_kind()
+                            .map_err(|e| FsError::common(e.to_string()))?,
+                    ),
+                    spin_grace_us: conf.spin_grace_us,
+                    max_send_wr: wr_depth,
+                    max_recv_wr: wr_depth,
+                    ..VerbsConfig::default()
+                };
+                match VerbsBackend::probe_environment(&vcfg) {
+                    Ok(_) => Ok(()),
+                    Err(e @ (RdmaError::NoDevice(_) | RdmaError::MemlockInsufficient(_))) => {
+                        Err(FsError::unsupported(format!(
+                            "client.rdma is enabled with fallback=\"fail\", probe failed: {e}"
+                        )))
+                    }
+                    Err(e) => Err(FsError::common(format!(
+                        "client.rdma probe failed: {e}"
+                    ))),
+                }
+            }
+        }
+    }
+
     /// Initializes client RDMA runtime per `[client.rdma]`.
     /// Returns `Ok(None)` when disabled or gracefully degraded to TCP (`fallback = "tcp"`).
     pub fn from_client_conf(
@@ -236,6 +288,7 @@ impl RdmaClientEnv {
                 let wr_depth = (conf.max_inflight as u32 * 4).max(64);
                 let vcfg = VerbsConfig {
                     preferred_local_ip: preferred_ip,
+                    allow_foreign_subnet: conf.allow_foreign_subnet,
                     cq_poll_mode: map_poll_mode(
                         conf.poll_mode_kind()
                             .map_err(|e| FsError::common(e.to_string()))?,
@@ -254,6 +307,7 @@ impl RdmaClientEnv {
                                 kind.wire_name(),
                                 e
                             );
+                            RdmaMetrics::global().record_fallback("startup", "unavailable");
                             return Ok(None);
                         }
                         return Err(FsError::unsupported(format!(
@@ -270,6 +324,7 @@ impl RdmaClientEnv {
             RdmaBackendKind::Libfabric => {
                 if fallback_policy == RdmaFallbackPolicy::Tcp {
                     warn!("client.rdma libfabric backend unavailable (T11), falling back to TCP");
+                    RdmaMetrics::global().record_fallback("startup", "libfabric_unavailable");
                     return Ok(None);
                 }
                 return Err(FsError::unsupported(
@@ -301,6 +356,7 @@ impl RdmaClientEnv {
                         "client.rdma MrPool registration failed, falling back to TCP: {}",
                         e
                     );
+                    RdmaMetrics::global().record_fallback("startup", "mr_pool_unavailable");
                     return Ok(None);
                 }
                 return Err(FsError::unsupported(format!(
@@ -360,12 +416,28 @@ impl RdmaClientEnv {
         }))
     }
 
+    pub fn backend(&self) -> &Arc<dyn RdmaBackend> {
+        &self.backend
+    }
+
     pub fn backend_kind(&self) -> BackendKind {
         self.backend_kind
     }
 
     pub fn mr_pool(&self) -> &Arc<MrPool> {
         &self.mr_pool
+    }
+
+    pub fn record_metrics_snapshot(&self) {
+        if RdmaMetrics::worker_owns_gauges() {
+            return;
+        }
+        let stats = self.mr_pool.stats();
+        let m = RdmaMetrics::global();
+        m.set_mr_pool_slots(stats.free_slots, stats.armed_slots, stats.quarantined_slots);
+        if let Some(cq) = self.backend.cq_stats() {
+            m.set_cq_reactor_mode_seconds(cq.poll_seconds(), cq.spin_seconds(), cq.sleep_seconds());
+        }
     }
 
     pub fn client_name(&self) -> &str {

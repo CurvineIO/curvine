@@ -2198,6 +2198,27 @@ impl RdmaBackend for VerbsBackend {
         })
     }
 
+    fn cq_stats(&self) -> Option<curvine_rdma::CqReactorStats> {
+        let mut iter = self.rails_inner.iter();
+        let mut total = iter.next()?.reactor_handle.stats();
+        for rail in iter {
+            let s = rail.reactor_handle.stats();
+            total.current_phase = s.current_phase;
+            total.poll_ns = total.poll_ns.saturating_add(s.poll_ns);
+            total.spin_ns = total.spin_ns.saturating_add(s.spin_ns);
+            total.sleep_ns = total.sleep_ns.saturating_add(s.sleep_ns);
+            total.cqe_total = total.cqe_total.saturating_add(s.cqe_total);
+            total.batches_total = total.batches_total.saturating_add(s.batches_total);
+            total.arm_total = total.arm_total.saturating_add(s.arm_total);
+            total.race_caught_recheck_total = total
+                .race_caught_recheck_total
+                .saturating_add(s.race_caught_recheck_total);
+            total.wakeups_total = total.wakeups_total.saturating_add(s.wakeups_total);
+            total.errors_total = total.errors_total.saturating_add(s.errors_total);
+        }
+        Some(total)
+    }
+
     unsafe fn register_mr(
         &self,
         rail_index: u32,

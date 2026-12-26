@@ -25,6 +25,7 @@ use curvine_error::{FsError, FsResult};
 use curvine_fs_api::Path;
 use curvine_fs_api::RpcCode;
 use curvine_io::{DataSlice, IOResult};
+use curvine_metrics::RdmaMetrics;
 use curvine_model::ProtoUtils;
 use curvine_model::{ExtendedBlock, StorageType, WorkerAddress};
 use curvine_proto::{
@@ -122,6 +123,7 @@ impl BlockClient {
         if let Some(reason) = env.is_worker_tripped(&self.worker_addr) {
             self.invalidate_rdma_conn();
             if env.allows_tcp_fallback() {
+                RdmaMetrics::global().record_fallback("bootstrap", "circuit_open");
                 return Ok(None);
             }
             return Err(FsError::unsupported(format!(
@@ -141,12 +143,14 @@ impl BlockClient {
             self.invalidate_rdma_conn();
         }
 
+        let started = std::time::Instant::now();
         let (pendings, client_rails) = match env.prepare_bootstrap_endpoints() {
             Ok(v) => v,
             Err(e) => {
                 let reason = e.to_string();
                 env.trip_worker(&self.worker_addr, &reason);
                 if env.allows_tcp_fallback() {
+                    RdmaMetrics::global().record_fallback("bootstrap", "prepare_failed");
                     return Ok(None);
                 }
                 return Err(FsError::unsupported(format!(
@@ -181,6 +185,7 @@ impl BlockClient {
                 let reason = format!("RdmaBootstrap RPC failed: {e}");
                 env.trip_worker(&self.worker_addr, &reason);
                 if env.allows_tcp_fallback() {
+                    RdmaMetrics::global().record_fallback("bootstrap", "rpc_error");
                     return Ok(None);
                 }
                 return Err(FsError::unsupported(reason));
@@ -193,7 +198,9 @@ impl BlockClient {
                 .fallback_reason
                 .unwrap_or_else(|| "worker declined RDMA bootstrap".to_string());
             env.trip_worker(&self.worker_addr, &reason);
+            RdmaMetrics::global().record_op_duration("bootstrap", started.elapsed().as_secs_f64());
             if env.allows_tcp_fallback() {
+                RdmaMetrics::global().record_fallback("bootstrap", "declined");
                 return Ok(None);
             }
             return Err(FsError::unsupported(format!(
@@ -214,6 +221,7 @@ impl BlockClient {
             match pending.activate(blob).await {
                 Ok(ep) => pairs.push((client_rail_idx, ep)),
                 Err(e) => {
+                    RdmaMetrics::global().record_qp_error(&e.to_string());
                     last_err = Some(e.to_string());
                 }
             }
@@ -222,7 +230,9 @@ impl BlockClient {
             let reason = last_err
                 .unwrap_or_else(|| "worker returned no usable RDMA rail handshakes".to_string());
             env.trip_worker(&self.worker_addr, &reason);
+            RdmaMetrics::global().record_op_duration("bootstrap", started.elapsed().as_secs_f64());
             if env.allows_tcp_fallback() {
+                RdmaMetrics::global().record_fallback("bootstrap", "activation_failed");
                 return Ok(None);
             }
             return Err(FsError::unsupported(format!(
@@ -230,6 +240,7 @@ impl BlockClient {
                 self.worker_addr
             )));
         }
+        RdmaMetrics::global().record_op_duration("bootstrap", started.elapsed().as_secs_f64());
 
         let max_chunk_size = (resp.max_chunk_size as usize)
             .min(env.max_chunk_size())

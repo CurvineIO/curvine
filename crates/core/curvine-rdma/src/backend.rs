@@ -16,6 +16,7 @@
 //! overhead on the data-plane hot path.
 
 use crate::completion::{CompletionFuture, DrainTrigger};
+use crate::cq_reactor::CqReactorStats;
 use crate::error::RdmaResult;
 use crate::types::{
     BackendKind, BackendProbeReport, ImmEvent, MemKind, RailInfo, RdmaReadReq, RdmaWriteReq,
@@ -257,6 +258,11 @@ pub trait RdmaBackend: Send + Sync {
     fn name(&self) -> &str;
     fn rails(&self) -> &[RailInfo];
     fn probe(&self) -> RdmaResult<BackendProbeReport>;
+
+    /// Optional cumulative CQ reactor statistics for Prometheus observability.
+    fn cq_stats(&self) -> Option<CqReactorStats> {
+        None
+    }
 
     /// Registers a memory region on `rail_index`.
     ///

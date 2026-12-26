@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod rdma;
+pub use rdma::{classify_qp_error, RdmaMetrics};
+
 use std::hash::BuildHasherDefault;
 use std::sync::Arc;
 use std::time::Instant;
@@ -32,6 +35,7 @@ pub type Counter = GenericCounter<AtomicI64>;
 pub type CounterVec = GenericCounterVec<AtomicI64>;
 pub type Gauge = GenericGauge<AtomicI64>;
 pub type GaugeVec = GenericGaugeVec<AtomicI64>;
+pub type FloatGaugeVec = prometheus::GaugeVec;
 pub type Histogram = prometheus::Histogram;
 pub type HistogramVec = prometheus::HistogramVec;
 
@@ -45,6 +49,7 @@ pub enum Metrics {
     CounterVec(CounterVec),
     Gauge(Gauge),
     GaugeVec(GaugeVec),
+    FloatGaugeVec(FloatGaugeVec),
     Histogram(Histogram),
     HistogramVec(HistogramVec),
 }
@@ -56,6 +61,7 @@ impl Metrics {
             Metrics::CounterVec(v) => Box::new(v.clone()),
             Metrics::Gauge(v) => Box::new(v.clone()),
             Metrics::GaugeVec(v) => Box::new(v.clone()),
+            Metrics::FloatGaugeVec(v) => Box::new(v.clone()),
             Metrics::Histogram(v) => Box::new(v.clone()),
             Metrics::HistogramVec(v) => Box::new(v.clone()),
         }
@@ -67,6 +73,7 @@ impl Metrics {
             Metrics::CounterVec(v) => &v.desc()[0].fq_name,
             Metrics::Gauge(v) => &v.desc()[0].fq_name,
             Metrics::GaugeVec(v) => &v.desc()[0].fq_name,
+            Metrics::FloatGaugeVec(v) => &v.desc()[0].fq_name,
             Metrics::Histogram(v) => &v.desc()[0].fq_name,
             Metrics::HistogramVec(v) => &v.desc()[0].fq_name,
         }
@@ -124,6 +131,16 @@ impl Metrics {
     ) -> CommonResult<GaugeVec> {
         let g = GaugeVec::new(Opts::new(name, help), label_names)?;
         Self::register(Self::GaugeVec(g.clone()))?;
+        Ok(g)
+    }
+
+    pub fn new_float_gauge_vec<T: Into<String>>(
+        name: T,
+        help: T,
+        label_names: &[&str],
+    ) -> CommonResult<FloatGaugeVec> {
+        let g = FloatGaugeVec::new(Opts::new(name, help), label_names)?;
+        Self::register(Self::FloatGaugeVec(g.clone()))?;
         Ok(g)
     }
 

@@ -34,12 +34,14 @@ mod suites;
 mod workload;
 
 pub use config::{
-    BenchConfig, BenchMode, BenchPrefillConfig, BenchProfile, BenchTarget,
+    BenchConfig, BenchMode, BenchPrefillConfig, BenchProfile, BenchTarget, BenchTransport,
     DEFAULT_BASIC_BIG_FILE_COUNT, DEFAULT_BIG_FILE_COUNT, DEFAULT_DURATION_MS,
     DEFAULT_FILES_PER_DIR,
 };
 pub use paths::{infer_mode, join_path, parse_duration, workset_path};
-pub use report::{BenchOpResult, BenchPrefillReport, BenchReport, BenchResultGroup, LatencyMode};
+pub use report::{
+    BenchOpResult, BenchPrefillReport, BenchReport, BenchResultGroup, LatencyMode, RdmaBenchSummary,
+};
 pub use workload::{
     BenchOp, WeightedOp, WorkloadKind, WorkloadSpec, MIXED_METADATA_SPEC, MIXED_THROUGHPUT_SPEC,
 };

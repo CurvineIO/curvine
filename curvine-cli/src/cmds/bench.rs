@@ -16,9 +16,10 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use curvine_bench::{
     infer_mode, parse_duration, BenchConfig, BenchMode, BenchPrefillConfig, BenchProfile,
-    BenchTarget, CurvineBenchRunner, WorkloadKind, DEFAULT_BASIC_BIG_FILE_COUNT,
+    BenchTarget, BenchTransport, CurvineBenchRunner, WorkloadKind, DEFAULT_BASIC_BIG_FILE_COUNT,
     DEFAULT_BIG_FILE_COUNT, DEFAULT_DURATION_MS, DEFAULT_FILES_PER_DIR,
 };
+use curvine_config::ClusterConf;
 use curvine_core_error::{err_box, CommonResult};
 use curvine_runtime::common::ByteUnit;
 use curvine_unified_fs::UnifiedFileSystem;
@@ -128,6 +129,14 @@ pub struct BenchCommand {
     #[clap(long, default_value = "false")]
     pub json: bool,
 
+    #[clap(
+        long,
+        value_enum,
+        default_value = "auto",
+        help = "Data transport selector: auto preserves config; tcp disables RDMA; rdma requires RDMA"
+    )]
+    pub transport: BenchTransportArg,
+
     #[command(subcommand)]
     pub command: Option<BenchSubcommand>,
 }
@@ -204,7 +213,46 @@ pub enum BenchProfileArg {
     Deep,
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
+pub enum BenchTransportArg {
+    Auto,
+    Tcp,
+    Rdma,
+}
+
+impl From<BenchTransportArg> for BenchTransport {
+    fn from(arg: BenchTransportArg) -> Self {
+        match arg {
+            BenchTransportArg::Auto => BenchTransport::Auto,
+            BenchTransportArg::Tcp => BenchTransport::Tcp,
+            BenchTransportArg::Rdma => BenchTransport::Rdma,
+        }
+    }
+}
+
 impl BenchCommand {
+    pub fn apply_transport_to_conf(&self, conf: &mut ClusterConf) -> CommonResult<()> {
+        if self.transport == BenchTransportArg::Rdma
+            && matches!(self.mode.resolve(&self.path), Ok(BenchMode::Fuse))
+        {
+            return err_box!(
+                "--transport rdma is only supported in client mode (--mode client / cv:// path), not --mode fuse"
+            );
+        }
+        match self.transport {
+            BenchTransportArg::Auto => Ok(()),
+            BenchTransportArg::Tcp => {
+                conf.client.rdma.enabled = false;
+                Ok(())
+            }
+            BenchTransportArg::Rdma => {
+                conf.client.rdma.enabled = true;
+                conf.client.rdma.fallback = "fail".to_string();
+                conf.client.init()
+            }
+        }
+    }
+
     pub async fn execute(&self, fs: UnifiedFileSystem, conf_source: String) -> CommonResult<()> {
         if let Some(command) = &self.command {
             return match command {
@@ -267,6 +315,7 @@ impl BenchCommand {
                 BenchMode::Client => BenchTarget::Curvine,
                 BenchMode::Fuse => BenchTarget::Fuse,
             },
+            transport: self.transport.into(),
             threads,
             block_size: parse_block_size(self.block_size.as_deref().unwrap_or(DEFAULT_BLOCK_SIZE))?,
             big_file_size: parse_size(

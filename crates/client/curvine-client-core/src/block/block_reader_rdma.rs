@@ -20,6 +20,7 @@ use crate::file::FsContext;
 use curvine_core_error::{err_box, ErrorExt};
 use curvine_error::{FsError, FsResult};
 use curvine_io::DataSlice;
+use curvine_metrics::RdmaMetrics;
 use curvine_model::{ExtendedBlock, WorkerAddress};
 use curvine_proto::{DataHeaderProto, RdmaRailRkeyProto, RdmaRemoteTokenProto};
 use curvine_rdma::{
@@ -52,6 +53,7 @@ struct PendingRdmaRead {
     req_len: usize,
     remote_lease: Option<MrRemoteLease>,
     ep: Arc<dyn RdmaEndpoint>,
+    started_at: std::time::Instant,
 }
 
 struct RdmaReaderInner {
@@ -308,10 +310,14 @@ impl RdmaReaderInner {
         let (slice, actual_len) = match self.await_entry(&mut entry, true).await {
             Ok(v) => v,
             Err(e) => {
+                RdmaMetrics::global().record_qp_error(&e.to_string());
                 drop(entry);
                 return Err(e);
             }
         };
+        let metrics = RdmaMetrics::global();
+        metrics.record_bytes("read", "client", actual_len as u64);
+        metrics.record_op_duration("read", entry.started_at.elapsed().as_secs_f64());
         self.pos += actual_len as i64;
         Ok(slice)
     }
@@ -369,6 +375,7 @@ impl RdmaReaderInner {
             req_len,
             remote_lease: Some(remote_lease),
             ep,
+            started_at: std::time::Instant::now(),
         });
         self.rdma_seq_id = next_rdma_seq;
         self.requested += self.chunk_size;
@@ -539,6 +546,8 @@ impl RdmaReaderInner {
     }
 
     async fn switch_to_tcp(&mut self, reason: &str) -> FsResult<Box<BlockReaderRemote>> {
+        RdmaMetrics::global().record_fallback("session", "mid_read_fallback");
+        self.env.record_metrics_snapshot();
         self.rendezvous.purge_session(self.session_token);
         if let Some(mut client) = self.client.take() {
             client.invalidate_rdma_conn();
@@ -572,6 +581,7 @@ impl RdmaReaderInner {
         client
             .read_commit(&self.block, self.req_id, next_seq_id)
             .await?;
+        self.env.record_metrics_snapshot();
         client.release();
         Ok(())
     }

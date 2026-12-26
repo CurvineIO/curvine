@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod bench;
+pub mod bench;
 mod cancel_transfer;
 mod export;
 mod fs;
@@ -21,6 +21,7 @@ mod load;
 mod meta_upgrade;
 mod mount;
 mod node;
+pub mod rdma;
 mod report;
 mod snapshot;
 pub mod transfer;
@@ -36,6 +37,7 @@ pub use load::LoadCommand;
 pub use meta_upgrade::MetaUpgradeCommand;
 pub use mount::MountCommand;
 pub use node::NodeCommand;
+pub use rdma::RdmaCommand;
 pub use report::ReportCommand;
 pub use snapshot::SnapshotCommand;
 pub use transfer::TransferCommand;

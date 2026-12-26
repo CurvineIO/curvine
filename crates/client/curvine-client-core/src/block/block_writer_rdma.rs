@@ -22,6 +22,7 @@ use bytes::Bytes;
 use curvine_core_error::err_box;
 use curvine_error::{FsError, FsResult};
 use curvine_io::DataSlice;
+use curvine_metrics::RdmaMetrics;
 use curvine_model::{ExtendedBlock, StorageType, WorkerAddress};
 use curvine_proto::{DataHeaderProto, RdmaRailRkeyProto, RdmaRemoteTokenProto};
 use curvine_rdma::{MrLease, MrRemoteOp, RdmaError};
@@ -45,6 +46,7 @@ struct PendingRdmaWrite {
     data: DataSlice,
     _mr_bytes: Bytes,
     mr_op: Option<MrRemoteOp>,
+    started_at: std::time::Instant,
 }
 
 impl PendingRdmaWrite {
@@ -342,6 +344,7 @@ impl BlockWriterRdma {
                         false,
                     )
                     .await?;
+                inner.env.record_metrics_snapshot();
                 client.release();
                 Ok(())
             }
@@ -561,6 +564,7 @@ impl RdmaWriterInner {
             data: piece,
             _mr_bytes: mr_bytes,
             mr_op: Some(op),
+            started_at: std::time::Instant::now(),
         });
         Ok(None)
     }
@@ -617,9 +621,15 @@ impl RdmaWriterInner {
             {
                 Ok(()) => {
                     let acked = self.in_flight.pop_front().expect("checked front");
+                    let ack_bytes = acked.data.len() as u64;
+                    let elapsed_secs = acked.started_at.elapsed().as_secs_f64();
                     acked.finish_acked();
+                    let metrics = RdmaMetrics::global();
+                    metrics.record_bytes("write", "client", ack_bytes);
+                    metrics.record_op_duration("write_fenced", elapsed_secs);
                 }
                 Err(err) => {
+                    RdmaMetrics::global().record_qp_error(&err.to_string());
                     // Drain `self.in_flight` replies for remaining already-sent frames
                     // so the TCP stream stays synchronized before QueryWriteProgress.
                     let failed_item = self.in_flight.pop_front().expect("checked front");
@@ -689,6 +699,8 @@ impl RdmaWriterInner {
             "RDMA write failed on worker {} for block {} ({}), attempting INV-07 TCP resume",
             self.worker_address, self.block.id, original_err
         );
+        RdmaMetrics::global().record_fallback("session", "mid_write_resume");
+        self.env.record_metrics_snapshot();
 
         let progress = match client_ref
             .query_write_progress(self.block.id, self.session_nonce, self.req_id)

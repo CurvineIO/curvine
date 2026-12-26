@@ -202,6 +202,7 @@ pub struct RdmaClientConf {
     pub poll_mode: String,
     pub spin_grace_us: u64,
     pub fallback: String,
+    pub allow_foreign_subnet: bool,
 }
 
 impl Default for RdmaClientConf {
@@ -218,6 +219,7 @@ impl Default for RdmaClientConf {
             poll_mode: "adaptive".to_string(),
             spin_grace_us: 50,
             fallback: "tcp".to_string(),
+            allow_foreign_subnet: false,
         }
     }
 }

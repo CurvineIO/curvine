@@ -53,7 +53,7 @@ impl BenchPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BenchMode, BenchTarget};
+    use crate::{BenchMode, BenchTarget, BenchTransport};
 
     fn config(profile: BenchProfile, workload: Option<WorkloadKind>) -> BenchConfig {
         BenchConfig {
@@ -61,6 +61,7 @@ mod tests {
             mode: BenchMode::Client,
             profile,
             target: BenchTarget::Curvine,
+            transport: BenchTransport::Auto,
             threads: 1,
             block_size: 1024,
             big_file_size: 1024,

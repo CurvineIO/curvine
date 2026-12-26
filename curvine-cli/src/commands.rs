@@ -71,6 +71,10 @@ pub enum Commands {
     #[command(name = "meta-upgrade")]
     MetaUpgrade(MetaUpgradeCommand),
 
+    /// RDMA diagnostics and end-to-end probe
+    #[command(name = "rdma")]
+    Rdma(RdmaCommand),
+
     /// show cli version
     #[command(name = "version")]
     Version,

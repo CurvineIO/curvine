@@ -43,12 +43,22 @@ pub enum BenchTarget {
     Fuse,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BenchTransport {
+    #[default]
+    Auto,
+    Tcp,
+    Rdma,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct BenchConfig {
     pub base_path: String,
     pub mode: BenchMode,
     pub profile: BenchProfile,
     pub target: BenchTarget,
+    pub transport: BenchTransport,
     pub threads: usize,
     pub block_size: usize,
     pub big_file_size: usize,

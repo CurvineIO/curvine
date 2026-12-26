@@ -27,10 +27,11 @@ pub(super) fn print_startup_config(conf_source: &str, config: &BenchConfig) {
         .unwrap_or_else(|| "none".to_string());
     println!("Configuration: {conf_source}");
     println!(
-        "Profile: {:?}, Target: {:?}, Mode: {:?}, Path: {}, BlockSize: {}, BigFileSize: {}, BigFileCount: {}, SmallFileSize: {}, SmallFileCount: {}, NumThreads: {}, KeepData: {}, Duration: {}, TotalSize: {}, TotalOps: {}, WorkingSetFiles: {:?}, FilesPerDir: {}",
+        "Profile: {:?}, Target: {:?}, Mode: {:?}, Transport: {:?}, Path: {}, BlockSize: {}, BigFileSize: {}, BigFileCount: {}, SmallFileSize: {}, SmallFileCount: {}, NumThreads: {}, KeepData: {}, Duration: {}, TotalSize: {}, TotalOps: {}, WorkingSetFiles: {:?}, FilesPerDir: {}",
         config.profile,
         config.target,
         config.mode,
+        config.transport,
         config.base_path,
         ByteUnit::byte_to_string(config.block_size as u64),
         ByteUnit::byte_to_string(config.big_file_size as u64),
@@ -66,6 +67,15 @@ pub(super) fn print_resource_hint(config: &BenchConfig) {
 pub(super) fn print_report(report: &BenchReport) {
     println!("Benchmark finished!");
     println!("Temp path: {}", report.temp_path);
+    if let Some(rdma) = &report.rdma_summary {
+        println!(
+            "RDMA Transport Summary: write={}, read={}, fallbacks={}, qp_errors={}",
+            ByteUnit::byte_to_string(rdma.write_bytes),
+            ByteUnit::byte_to_string(rdma.read_bytes),
+            rdma.fallback_tcp_total,
+            rdma.qp_errors_total,
+        );
+    }
     let results = report.results.iter().collect::<Vec<_>>();
     print_group_panels(target_label(report.config.target), &results, report);
 }

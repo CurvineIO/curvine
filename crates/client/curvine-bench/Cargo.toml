@@ -10,6 +10,7 @@ description = "Curvine client benchmarks."
 [dependencies]
 curvine-unified-fs = { workspace = true }
 curvine-fs-api = { workspace = true }
+curvine-metrics = { workspace = true }
 futures = { workspace = true }
 curvine-core-error = { workspace = true }
 rand = { workspace = true }

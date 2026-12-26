@@ -13,13 +13,18 @@
 // limitations under the License.
 
 use crate::worker::block::BlockStore;
+use crate::worker::rdma::RdmaWorkerPlane;
 use crate::worker::storage::Dataset;
 use curvine_core_error::CommonResult;
-use curvine_metrics::{Counter, CounterVec, Gauge, GaugeVec, HistogramVec, Metrics, Metrics as m};
+use curvine_metrics::{
+    Counter, CounterVec, Gauge, GaugeVec, HistogramVec, Metrics, Metrics as m, RdmaMetrics,
+};
 use std::fmt::{Debug, Formatter};
+use std::sync::Arc;
 
 pub struct WorkerMetrics {
     store: BlockStore,
+    rdma_plane: Option<Arc<RdmaWorkerPlane>>,
 
     pub(crate) write_bytes: CounterVec,
     pub(crate) write_time_us: CounterVec,
@@ -59,8 +64,20 @@ pub struct WorkerMetrics {
 
 impl WorkerMetrics {
     pub fn new(store: BlockStore) -> CommonResult<Self> {
+        Self::new_with_rdma(store, None)
+    }
+
+    pub fn new_with_rdma(
+        store: BlockStore,
+        rdma_plane: Option<Arc<RdmaWorkerPlane>>,
+    ) -> CommonResult<Self> {
+        if rdma_plane.is_some() {
+            RdmaMetrics::mark_worker_gauge_owner();
+            let _ = RdmaMetrics::global();
+        }
         let wm = Self {
             store,
+            rdma_plane,
 
             write_bytes: m::new_counter_vec(
                 "write_bytes",
@@ -181,6 +198,10 @@ impl WorkerMetrics {
             self.disk_free_ratio
                 .with_label_values(&[&dir_id, &d.dir_path, d.storage_type.as_str_name()])
                 .set((d.free_ratio * 10000.0) as i64);
+        }
+
+        if let Some(plane) = &self.rdma_plane {
+            plane.record_metrics_snapshot();
         }
 
         #[cfg(feature = "spdk")]

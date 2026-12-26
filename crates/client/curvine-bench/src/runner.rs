@@ -17,11 +17,14 @@ use super::backend::BenchIo;
 use super::paths::join_path;
 use super::plan::{BenchPlan, PlannedStep};
 use super::report::{
-    BenchOpResult, BenchReport, BenchResultGroup, CostUnit, TaskMetric, ValueUnit,
+    BenchOpResult, BenchReport, BenchResultGroup, CostUnit, RdmaBenchSummary, TaskMetric, ValueUnit,
 };
 use super::workload::{BenchOp, WorkloadKind, WorkloadSpec};
-use super::{BenchConfig, CurvineBenchRunner, BENCH_DIR_PREFIX, DEFAULT_DURATION_MS};
+use super::{
+    BenchConfig, BenchTransport, CurvineBenchRunner, BENCH_DIR_PREFIX, DEFAULT_DURATION_MS,
+};
 use curvine_core_error::{err_box, CommonResult};
+use curvine_metrics::RdmaMetrics;
 use curvine_unified_fs::UnifiedFileSystem;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -145,12 +148,32 @@ impl CurvineBenchRunner {
     }
 
     pub async fn run(&self) -> CommonResult<BenchReport> {
+        let rm = RdmaMetrics::global();
+        let before_write = rm.client_bytes("write");
+        let before_read = rm.client_bytes("read");
+        let before_fallback = rm.total_fallbacks();
+        let before_err = rm.total_qp_errors();
+
         let results = self.run_once().await?;
+
+        let summary = RdmaBenchSummary {
+            write_bytes: rm.client_bytes("write").saturating_sub(before_write),
+            read_bytes: rm.client_bytes("read").saturating_sub(before_read),
+            fallback_tcp_total: rm.total_fallbacks().saturating_sub(before_fallback),
+            qp_errors_total: rm.total_qp_errors().saturating_sub(before_err),
+        };
+        let include_rdma = self.config.transport != BenchTransport::Tcp
+            && (self.config.transport == BenchTransport::Rdma
+                || summary.write_bytes > 0
+                || summary.read_bytes > 0
+                || summary.fallback_tcp_total > 0
+                || summary.qp_errors_total > 0);
 
         Ok(BenchReport {
             config: self.config.clone(),
             temp_path: self.tmp_path.clone(),
             results,
+            rdma_summary: include_rdma.then_some(summary),
         })
     }
 

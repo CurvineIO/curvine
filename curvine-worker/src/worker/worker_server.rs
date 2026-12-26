@@ -89,10 +89,9 @@ impl WorkerService {
         conf.worker.validate_follower_reports()?;
         conf.worker.rdma.validate()?;
         conf.client.rdma.validate()?;
-        let _ = curvine_client_core::block::RdmaClientEnv::from_client_conf(
+        curvine_client_core::block::RdmaClientEnv::preflight_client_conf(
             &conf.client.rdma,
             &conf.client.hostname,
-            "worker-preflight",
         )?;
         Ok(())
     }
@@ -278,7 +277,9 @@ impl Worker {
         let worker_id = service.store.worker_id()?;
 
         CLUSTER_CONF.get_or_init(|| conf.clone());
-        WORKER_METRICS.get_or_try_init(|| WorkerMetrics::new(service.store.clone()))?;
+        WORKER_METRICS.get_or_try_init(|| {
+            WorkerMetrics::new_with_rdma(service.store.clone(), service.rdma_plane.clone())
+        })?;
         info!("allocator: {}", curvine_alloc::allocator_type_name());
         info!("git version: {}", curvine_sys::version::git_info().commit);
         conf.print();

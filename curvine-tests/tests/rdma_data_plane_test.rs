@@ -15,9 +15,15 @@
 //! End-to-end Curvine RDMA data-plane tests over `MiniCluster` / `CurvineFileSystem`.
 
 use bytes::BytesMut;
+use clap::Parser;
+use curvine_bench::{
+    BenchConfig, BenchMode, BenchProfile, BenchTarget, BenchTransport, CurvineBenchRunner,
+};
+use curvine_cli::cmds::rdma::{ProbeBackendArg, RdmaProbeCommand};
 use curvine_core_error::CommonResult;
 use curvine_error::FsError;
 use curvine_fs_api::{Path, Reader, Writer};
+use curvine_metrics::{Metrics, RdmaMetrics};
 use curvine_runtime::runtime::RpcRuntime;
 use curvine_tests::Testing;
 use std::sync::Arc;
@@ -311,6 +317,113 @@ fn rdma_e2e_optional_hardware_verbs_roundtrip() -> CommonResult<()> {
         assert_eq!(got, payload);
         Ok::<(), FsError>(())
     })?;
+
+    Ok(())
+}
+
+#[test]
+fn rdma_t9_metrics_bench_transport_and_cli_probe() -> CommonResult<()> {
+    let testing = Testing::builder()
+        .workers(1)
+        .mutate_conf(|conf| {
+            conf.worker.rdma.enabled = true;
+            conf.worker.rdma.backend = "tcp-rma".to_string();
+            conf.worker.rdma.chunk_size = "256KB".to_string();
+            conf.worker.rdma.mr_pool = "4MB".to_string();
+            conf.worker.rdma.hugepage = false;
+            conf.worker.rdma.fallback = "fail".to_string();
+        })
+        .build()?;
+    let cluster = testing.start_cluster()?;
+
+    let worker_conf = &cluster.worker_conf[0];
+    let target = format!(
+        "{}:{}",
+        worker_conf.worker.hostname, worker_conf.worker.rpc_port
+    );
+
+    // 1. CLI `curvine rdma probe --ping` loopback write+read verification.
+    let probe = RdmaProbeCommand {
+        ping: Some(target),
+        size: "512KB".to_string(),
+        backend: ProbeBackendArg::TcpRma,
+        allow_foreign_subnet: false,
+        json: true,
+    };
+    let probe_report = probe.run_probe(&testing.get_active_cluster_conf()?);
+    assert!(probe_report.ok, "probe failed: {:?}", probe_report.error);
+    let ping = probe_report.ping.expect("missing ping report");
+    assert!(ping.verified);
+    assert_eq!(ping.size_bytes, 512 * 1024);
+    assert!(ping.write_mib_per_sec > 0.0);
+    assert!(ping.read_mib_per_sec > 0.0);
+
+    // 2. curvine-bench --transport rdma + Prometheus RDMA metrics verification.
+    let mut conf = testing.get_active_cluster_conf()?;
+    conf.client.short_circuit = false;
+    conf.client.replicas = 1;
+    conf.client.block_size = 2 * 1024 * 1024;
+    conf.client.write_chunk_size = 128 * 1024;
+    conf.client.read_chunk_size = 128 * 1024;
+    conf.client.rdma.enabled = true;
+    conf.client.rdma.backend = "tcp-rma".to_string();
+    conf.client.rdma.chunk_size = "256KB".to_string();
+    conf.client.rdma.mr_pool = "4MB".to_string();
+    conf.client.rdma.hugepage = false;
+    conf.client.rdma.fallback = "fail".to_string();
+    conf.client.rdma.small_io_write = "64KB".to_string();
+    conf.client.rdma.small_io_read = "32KB".to_string();
+
+    let rt = Arc::new(conf.client_rpc_conf().create_runtime());
+    let unified = curvine_client::unified::UnifiedFileSystem::with_rt(conf, rt.clone())?;
+    let bench_cfg = BenchConfig {
+        base_path: "cv://default/__rdma_bench_test".to_string(),
+        mode: BenchMode::Client,
+        profile: BenchProfile::Basic,
+        target: BenchTarget::Curvine,
+        transport: BenchTransport::Rdma,
+        threads: 1,
+        block_size: 128 * 1024,
+        big_file_size: 512 * 1024,
+        big_file_count: 1,
+        small_file_size: 64 * 1024,
+        small_file_count: 0,
+        keep_data: false,
+        duration_ms: Some(5_000),
+        total_size: None,
+        total_ops: None,
+        working_set_files: None,
+        files_per_dir: 100,
+        workload: Some(curvine_bench::WorkloadKind::Throughput),
+    };
+
+    let report = rt.block_on(async move {
+        let runner = CurvineBenchRunner::new(unified, bench_cfg);
+        runner.run().await
+    })?;
+
+    let rdma_summary = report.rdma_summary.expect("expected RDMA bench summary");
+    assert!(rdma_summary.write_bytes >= 512 * 1024);
+    assert!(rdma_summary.read_bytes >= 512 * 1024);
+    assert_eq!(rdma_summary.qp_errors_total, 0);
+
+    // Ensure Worker + Client RDMA Prometheus metrics are exposed cleanly.
+    let _ = RdmaMetrics::global();
+    let prom_text = Metrics::text_output()?;
+    assert!(prom_text.contains("rdma_bytes_total"));
+    assert!(prom_text.contains("rdma_op_duration_seconds"));
+    assert!(prom_text.contains("rdma_mr_pool_slots"));
+    assert!(prom_text.contains("rdma_qp_errors_total"));
+    assert!(prom_text.contains("rdma_cq_reactor_mode_seconds"));
+
+    // Verify BenchCommand parses `--transport` flag cleanly.
+    let _ = curvine_cli::cmds::BenchCommand::try_parse_from([
+        "bench",
+        "--transport",
+        "rdma",
+        "--workload",
+        "throughput",
+    ])?;
 
     Ok(())
 }

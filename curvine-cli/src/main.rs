@@ -199,8 +199,16 @@ fn run() -> CommonResult<()> {
 
     let enable_default_discovery = matches!(args.command, Some(Commands::Bench(_)));
     let conf_load = args.get_conf_with_source(enable_default_discovery)?;
-    let conf = conf_load.conf;
+    let mut conf = conf_load.conf;
     let conf_source = conf_load.source;
+
+    if let Some(Commands::Rdma(cmd)) = &args.command {
+        return cmd.execute(&conf);
+    }
+    if let Some(Commands::Bench(cmd)) = &args.command {
+        cmd.apply_transport_to_conf(&mut conf)?;
+    }
+
     Logger::init(conf.cli.log.clone());
 
     let rt = Arc::new(conf.client_rpc_conf().create_runtime());
@@ -234,7 +242,7 @@ fn run() -> CommonResult<()> {
             Some(Commands::Node(cmd)) => cmd.execute(fs_client, conf.clone()).await,
             Some(Commands::Snapshot(cmd)) => cmd.execute(fs_client).await,
             // Handled before the client is created.
-            Some(Commands::MetaUpgrade(_)) => Ok(()),
+            Some(Commands::MetaUpgrade(_)) | Some(Commands::Rdma(_)) => Ok(()),
             Some(Commands::Version) | Some(Commands::Completion { .. }) | None => Ok(()),
         }
     })
@@ -336,6 +344,38 @@ mod tests {
         }
         assert!(CurvineArgs::try_parse_from(["curvine", "completion", "tcsh"]).is_err());
         assert!(CurvineArgs::try_parse_from(["curvine", "completion"]).is_err());
+    }
+
+    #[test]
+    fn rdma_probe_and_bench_transport_flags_parse() {
+        let probe = CurvineArgs::try_parse_from([
+            "curvine",
+            "rdma",
+            "probe",
+            "--ping",
+            "127.0.0.1:8997",
+            "--size",
+            "4MB",
+            "--backend",
+            "tcp-rma",
+            "--json",
+        ])
+        .expect("rdma probe should parse");
+        assert!(matches!(probe.command, Some(Commands::Rdma(_))));
+
+        let bench = CurvineArgs::try_parse_from(["curvine", "bench", "--transport", "rdma"])
+            .expect("bench --transport rdma should parse");
+        let Some(Commands::Bench(mut cmd)) = bench.command else {
+            panic!("expected bench command");
+        };
+        let mut conf = ClusterConf::default();
+        cmd.apply_transport_to_conf(&mut conf).unwrap();
+        assert!(conf.client.rdma.enabled);
+        assert_eq!(conf.client.rdma.fallback, "fail");
+
+        cmd.transport = crate::cmds::bench::BenchTransportArg::Tcp;
+        cmd.apply_transport_to_conf(&mut conf).unwrap();
+        assert!(!conf.client.rdma.enabled);
     }
 
     #[test]

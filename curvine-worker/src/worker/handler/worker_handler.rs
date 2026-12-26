@@ -501,6 +501,7 @@ impl WorkerHandler {
     }
 
     async fn async_handle_rdma_write(&self, msg: Message) -> FsResult<Message> {
+        let started = std::time::Instant::now();
         if !msg.data.is_empty() {
             return Ok(msg.error_ext(&FsError::invalid_argument(
                 "RDMA WriteBlock running frame must carry empty TCP data payload",
@@ -578,6 +579,7 @@ impl WorkerHandler {
         let pulled_lease = match pulled_res {
             Ok(l) => l,
             Err(e) => {
+                curvine_metrics::RdmaMetrics::global().record_qp_error(&e.to_string());
                 let fs_err = FsError::io(std::io::Error::other(format!(
                     "rdma read_from_remote failed: {e}"
                 )));
@@ -661,6 +663,9 @@ impl WorkerHandler {
                     token.seq_id as i32,
                 );
                 turn_guard.complete();
+                let metrics = curvine_metrics::RdmaMetrics::global();
+                metrics.record_bytes("write", "worker", len as u64);
+                metrics.record_op_duration("write_fenced", started.elapsed().as_secs_f64());
                 Ok(msg.success())
             }
             Ok(Err(e)) => {
@@ -705,6 +710,7 @@ impl WorkerHandler {
     }
 
     async fn async_handle_rdma_read(&self, msg: Message) -> FsResult<Message> {
+        let started = std::time::Instant::now();
         if !msg.data.is_empty() {
             return Ok(msg.error_ext(&FsError::invalid_argument(
                 "RDMA ReadBlock running frame must carry empty TCP data payload",
@@ -842,10 +848,15 @@ impl WorkerHandler {
                 .await
         };
         if let Err(e) = post_res {
+            curvine_metrics::RdmaMetrics::global().record_qp_error(&e.to_string());
             return Ok(msg.error_ext(&FsError::io(std::io::Error::other(format!(
                 "rdma post_write failed: {e}"
             )))));
         }
+
+        let metrics = curvine_metrics::RdmaMetrics::global();
+        metrics.record_bytes("read", "worker", actual_len as u64);
+        metrics.record_op_duration("read", started.elapsed().as_secs_f64());
 
         let reply_header = DataHeaderProto {
             offset,

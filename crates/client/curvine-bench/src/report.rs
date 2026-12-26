@@ -136,10 +136,20 @@ pub struct BenchOpResult {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct RdmaBenchSummary {
+    pub write_bytes: u64,
+    pub read_bytes: u64,
+    pub fallback_tcp_total: u64,
+    pub qp_errors_total: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct BenchReport {
     pub config: BenchConfig,
     pub temp_path: String,
     pub results: Vec<BenchOpResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rdma_summary: Option<RdmaBenchSummary>,
 }
 
 #[derive(Debug, Clone, Serialize)]
