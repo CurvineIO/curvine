@@ -71,6 +71,10 @@ pub struct FsContext {
     // inline: FsContext itself is only ever shared behind an `Arc`, so the
     // interior-mutable FastRwLock needs no extra heap allocation.
     master_handshake: FastRwLock<MasterHandshake>,
+    // Leader that answered the handshake recorded above. Capabilities are a
+    // property of the peer that reported them, so a later leader must confirm
+    // them again before the client relies on one (#2930 finding 5).
+    handshake_leader: FastRwLock<Option<u64>>,
     // Last-known live workers reported by the master on GetFilesystemInfo,
     // keyed by worker_id. Used by the T10 client-side worker pre-check to
     // evaluate a worker's structured version before opening a data connection.
@@ -194,6 +198,7 @@ impl FsContext {
             write_budget,
             write_limiter,
             master_handshake: FastRwLock::new(MasterHandshake::default()),
+            handshake_leader: FastRwLock::new(None),
             live_workers: FastRwLock::new(HashMap::new()),
             worker_precheck: FastRwLock::new(WorkerPrecheck::default()),
             handshake_reported: AtomicBool::new(false),
@@ -238,6 +243,19 @@ impl FsContext {
     pub fn set_master_handshake(&self, handshake: MasterHandshake) {
         self.worker_precheck.write().refresh(&handshake);
         *self.master_handshake.write() = handshake;
+        // Record who reported the contract. GetFilesystemInfo is excluded from
+        // follower routing, so the current leader answered it.
+        *self.handshake_leader.write() = self.connector.leader_id();
+    }
+
+    /// Leader that reported [`Self::master_handshake`], or `None` while the
+    /// session has not completed a handshake yet.
+    ///
+    /// A capability is only trustworthy for the leader that advertised it: a
+    /// different leader may run an older master that ignores the request
+    /// fields the capability covers, so callers re-confirm on a change.
+    pub fn handshake_leader(&self) -> Option<u64> {
+        *self.handshake_leader.read()
     }
 
     /// Cached master handshake. Defaults to a legacy peer before the first
@@ -418,6 +436,18 @@ impl FsContext {
             .with_label_values(&[operation])
             .observe(spent.used_us() as f64);
         result
+    }
+
+    /// Number of completed metadata operations recorded for `operation`
+    /// (`"Flush"`, `"Complete"`, `"AddBlock"`, ...).
+    ///
+    /// The counter is cumulative for the process, so callers compare the delta
+    /// across one operation to assert how many master requests it took.
+    pub fn metadata_operation_count(operation: &str) -> u64 {
+        Self::get_metrics()
+            .metadata_operation_duration
+            .with_label_values(&[operation])
+            .get_sample_count()
     }
 
     // Exclude a worker

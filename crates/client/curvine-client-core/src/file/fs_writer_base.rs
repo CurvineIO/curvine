@@ -21,7 +21,6 @@ use curvine_fs_api::Path;
 use curvine_io::DataSlice;
 use curvine_model::{
     CommitBlock, FileAllocOpts, FileBlocks, FileStatus, LocatedBlock, SetAttrOpts, WriteFileBlocks,
-    CAP_RESIZE_RELEASE_BLOCK,
 };
 use curvine_runtime::common::FastHashSet;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
@@ -117,30 +116,30 @@ pub struct FsWriterBase {
     /// Consumed by the first `get_writer` at offset 0 instead of AddBlock;
     /// if it is never written, the next CompleteFile releases it.
     first_block: Option<LocatedBlock>,
+    /// Release still owed to the master for a pre-allocated block this writer
+    /// never wrote. It stays pending until a master request that carried it
+    /// was answered: a rejected or lost request must be able to resend it, or a
+    /// later resize would extend the untouched block into a hole.
+    pending_release: Option<i64>,
 }
 
 fn needs_append_block(file_blocks: &WriteFileBlocks, file_len: i64, pos: i64) -> bool {
     pos > file_len || (pos == file_len && file_blocks.get_block(pos).is_none())
 }
 
-/// Whether `resize` must publish block data before the master may move block
-/// boundaries.
+/// Whether `resize` must publish through a flush before the master may move
+/// block boundaries.
 ///
 /// Block writers and commit metadata always are data. An untouched
-/// pre-allocated `first_block` is not: a master that advertises
-/// [`CAP_RESIZE_RELEASE_BLOCK`] drops it on the resize request itself, and only
-/// an older master needs the flush that exists solely to release it.
+/// pre-allocated `first_block` is not: the flush exists only to release it, so
+/// it is skipped exactly when the resize request itself carries the release to
+/// a leader that confirmed it drops the block.
 fn should_flush_before_resize(
-    cur_writer: bool,
-    cached_writers: usize,
-    has_commit_blocks: bool,
-    unwritten_first_block: bool,
+    publish_data: bool,
+    pending_release: bool,
     release_on_resize: bool,
 ) -> bool {
-    cur_writer
-        || cached_writers > 0
-        || has_commit_blocks
-        || (unwritten_first_block && !release_on_resize)
+    publish_data || (pending_release && !release_on_resize)
 }
 
 impl FsWriterBase {
@@ -174,6 +173,7 @@ impl FsWriterBase {
             cache_writers,
             durable_blocks,
             first_block: None,
+            pending_release: None,
         }
     }
 
@@ -309,28 +309,25 @@ impl FsWriterBase {
         Ok(())
     }
 
-    /// Whether the master drops a pre-allocated block on the resize request.
-    ///
-    /// A master that predates [`CAP_RESIZE_RELEASE_BLOCK`] would extend the
-    /// untouched block in place, leaving a hole no worker ever wrote.
-    fn resizes_with_release(&self) -> bool {
-        self.fs_context
-            .master_handshake()
-            .capabilities()
-            .iter()
-            .any(|cap| cap == CAP_RESIZE_RELEASE_BLOCK)
-    }
-
     /// Hands the unused pre-allocated block to the next request that releases
-    /// it: a CompleteFile, or a resize whose master advertises
+    /// it: a CompleteFile, or a resize whose leader confirmed
     /// [`CAP_RESIZE_RELEASE_BLOCK`].
     ///
-    /// Taken before the request is sent: if the response is lost the block
-    /// may already be gone on the master, so it must not be written later.
-    /// The block is then left as an empty pending block, which is the same
-    /// state as a writer that called AddBlock and never wrote.
-    fn take_release_block(&mut self) -> Option<i64> {
-        self.first_block.take().map(|v| v.block.id)
+    /// The block itself is taken here so it can never be written after a request
+    /// that may already have released it, but the id stays pending until a
+    /// master request that carried it is answered: a request the master rejected
+    /// (ENOSPC, lost response, leader change) must be able to resend it, or the
+    /// next resize would extend the untouched block into a hole.
+    fn release_block_for_request(&mut self) -> Option<i64> {
+        if self.pending_release.is_none() {
+            self.pending_release = self.first_block.take().map(|v| v.block.id);
+        }
+        self.pending_release
+    }
+
+    /// The master answered the request that carried the pending release.
+    fn confirm_release(&mut self) {
+        self.pending_release = None;
     }
 
     // Write is completed, perform the following operations
@@ -419,7 +416,7 @@ impl FsWriterBase {
         }
 
         let commit_blocks = self.file_blocks.take_commit_blocks();
-        let release_block_id = self.take_release_block();
+        let release_block_id = self.release_block_for_request();
         if !commit_blocks.is_empty() || release_block_id.is_some() {
             let committed_len = self.committed_len();
             let result = self
@@ -432,13 +429,16 @@ impl FsWriterBase {
                     release_block_id,
                 )
                 .await;
-            if let Err(e) = result {
-                // Retain the metadata in case the owner can retry cleanup. More
-                // importantly, never compensate an ambiguous master response by
-                // deleting blocks that may already have been published.
-                self.restore_commit_blocks(&commit_blocks);
-                if first_error.is_none() {
-                    first_error = Some(e);
+            match result {
+                Ok(()) => self.confirm_release(),
+                Err(e) => {
+                    // Retain the metadata in case the owner can retry cleanup. More
+                    // importantly, never compensate an ambiguous master response by
+                    // deleting blocks that may already have been published.
+                    self.restore_commit_blocks(&commit_blocks);
+                    if first_error.is_none() {
+                        first_error = Some(e);
+                    }
                 }
             }
         }
@@ -481,7 +481,7 @@ impl FsWriterBase {
             self.durable_blocks.insert(commit.block_id);
         }
 
-        let release_block_id = self.take_release_block();
+        let release_block_id = self.release_block_for_request();
         let result = self
             .fs_client
             .complete_file_release(
@@ -495,14 +495,21 @@ impl FsWriterBase {
             )
             .await;
         match result {
-            Ok(Some(blocks)) if only_flush => {
-                // Keep client block locs/alloc_opts in sync with master after
-                // publish so later sparse rewrites do not reuse stale opts.
-                self.file_blocks = WriteFileBlocks::new(blocks.clone());
-                self.len = self.len.max(self.file_blocks.len());
-                Ok(Some(blocks))
+            Ok(v) => {
+                if release_block_id.is_some() {
+                    self.confirm_release();
+                }
+                match v {
+                    Some(blocks) if only_flush => {
+                        // Keep client block locs/alloc_opts in sync with master after
+                        // publish so later sparse rewrites do not reuse stale opts.
+                        self.file_blocks = WriteFileBlocks::new(blocks.clone());
+                        self.len = self.len.max(self.file_blocks.len());
+                        Ok(Some(blocks))
+                    }
+                    other => Ok(other),
+                }
             }
-            Ok(v) => Ok(v),
             Err(e) => {
                 self.restore_commit_blocks(&commit_blocks);
                 Err(e)
@@ -663,9 +670,9 @@ impl FsWriterBase {
     /// Resize the file to the specified length.
     ///
     /// This method coordinates the resize operation between client and master:
-    /// 1. Submit pending blocks before resize to ensure data consistency; an
-    ///    untouched pre-allocated first block is released by step 2 instead
-    /// 2. Request master to resize the file metadata
+    /// 1. Submit pending blocks before resize to ensure data consistency
+    /// 2. Request master to resize the file metadata, releasing the untouched
+    ///    pre-allocated first block on the same request when that is safe
     /// 3. Handle blocks that need reassignment due to resize
     /// 4. Update local writer state with new file blocks
     ///
@@ -682,34 +689,7 @@ impl FsWriterBase {
         opts.validate()?;
         let len = opts.len;
 
-        // Step 1: Flush only when there are uncommitted block writers. A
-        // fallocate(2) extend on an open fd often follows fully committed
-        // writes; forcing complete() whenever len > 0 can surface EIO from a
-        // redundant metadata complete on an already-consistent file.
-        if should_flush_before_resize(
-            self.cur_writer.is_some(),
-            self.cache_writers.len(),
-            self.file_blocks.has_commit_blocks(),
-            self.first_block.is_some(),
-            self.resizes_with_release(),
-        ) {
-            self.flush().await?;
-        }
-
-        // Step 2: Execute the resize, releasing an untouched pre-allocated
-        // first block on the same request. The flush above already took the
-        // release when it ran, so the block is released exactly once.
-        let release_block_id = self.take_release_block();
-        let file_blocks = self
-            .fs_client
-            .resize_by_id_release(
-                &self.path,
-                self.file_blocks.status.id,
-                opts,
-                release_block_id,
-            )
-            .await?;
-        let mut file_blocks = WriteFileBlocks::new(file_blocks);
+        let mut file_blocks = WriteFileBlocks::new(self.resize_on_master(opts).await?);
         let block_size = file_blocks.status.block_size;
         if file_blocks.len() != len {
             return err_box!(
@@ -745,6 +725,59 @@ impl FsWriterBase {
         );
 
         Ok(())
+    }
+
+    /// Ask the master for the new length, releasing the pre-allocated block this
+    /// writer never wrote on the same request when the leader confirms it drops
+    /// it.
+    ///
+    /// The release rides on the resize only for a truncating growth: a physical
+    /// allocation (`truncate == false`) is capacity-checked before the release
+    /// would apply, so it keeps the flush that returns the block's reservation
+    /// first. Every other case falls back to the legacy flush, whose CompleteFile
+    /// release is understood by every master version.
+    async fn resize_on_master(&mut self, opts: FileAllocOpts) -> FsResult<FileBlocks> {
+        // A fallocate(2) extend on an open fd often follows fully committed
+        // writes; forcing complete() whenever len > 0 can surface EIO from a
+        // redundant metadata complete on an already-consistent file, so only
+        // uncommitted data forces this flush.
+        let publish_data = self.cur_writer.is_some()
+            || !self.cache_writers.is_empty()
+            || self.file_blocks.has_commit_blocks();
+        let has_release = self.first_block.is_some() || self.pending_release.is_some();
+        let release_on_resize = opts.truncate && has_release;
+        if should_flush_before_resize(publish_data, has_release, release_on_resize) {
+            self.flush().await?;
+        }
+
+        if release_on_resize {
+            if let Some(block_id) = self.release_block_for_request() {
+                let release_opts = opts.clone();
+                // `None` means no leader confirmed the capability for this
+                // request, so the release stays pending and the flush below
+                // performs it instead.
+                if let Some(file_blocks) = self
+                    .fs_client
+                    .resize_by_id_release(
+                        &self.path,
+                        self.file_blocks.status.id,
+                        release_opts,
+                        block_id,
+                    )
+                    .await?
+                {
+                    self.confirm_release();
+                    return Ok(file_blocks);
+                }
+            }
+        }
+
+        if self.first_block.is_some() || self.pending_release.is_some() {
+            self.flush().await?;
+        }
+        self.fs_client
+            .resize_by_id(&self.path, self.file_blocks.status.id, opts)
+            .await
     }
 }
 
@@ -994,7 +1027,7 @@ mod tests {
 
         // Only the pre-allocated block is pending and the master releases it on
         // the resize request, so no writer is completed.
-        let flush = should_flush_before_resize(false, 0, false, true, true);
+        let flush = should_flush_before_resize(false, true, true);
         assert!(!flush, "an untouched first block is not data to publish");
         if flush {
             futures::executor::block_on(complete_writers_in_place(&mut writers, |commit| {
@@ -1011,7 +1044,7 @@ mod tests {
         assert!(commits.is_empty());
 
         // A cached writer still forces the flush, and is completed exactly once.
-        let flush = should_flush_before_resize(false, writers.len(), false, true, true);
+        let flush = should_flush_before_resize(true, true, true);
         assert!(flush, "a cached block writer is data to publish");
         if flush {
             futures::executor::block_on(complete_writers_in_place(&mut writers, |commit| {
@@ -1023,13 +1056,10 @@ mod tests {
         assert_eq!(completes.get(), 1);
         assert_eq!(commits, vec![1]);
 
-        // A commit block waiting for the master is data to publish too.
-        assert!(should_flush_before_resize(false, 0, true, false, true));
-        assert!(should_flush_before_resize(true, 0, false, false, true));
-
-        // A master without the capability would extend the untouched block
-        // into a hole, so the release keeps its own flush.
-        assert!(should_flush_before_resize(false, 0, false, true, false));
-        assert!(!should_flush_before_resize(false, 0, false, false, false));
+        // A leader without the capability would extend the untouched block into
+        // a hole, so the release keeps its own flush.
+        assert!(should_flush_before_resize(false, true, false));
+        assert!(!should_flush_before_resize(false, false, false));
+        assert!(!should_flush_before_resize(false, false, true));
     }
 }

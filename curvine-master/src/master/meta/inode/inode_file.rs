@@ -570,6 +570,45 @@ impl InodeFile {
         }
     }
 
+    /// Reject a resize this inode cannot apply, without changing it.
+    ///
+    /// The resize path may drop a releasable block first, and that mutation is
+    /// only journaled once the resize succeeds. Validating up front keeps a
+    /// rejected request from leaving the inode mutated but unjournaled, and
+    /// keeps the release available for the client's retry.
+    pub(crate) fn check_resize(&self, opts: &FileAllocOpts) -> FsResult<()> {
+        opts.validate()?;
+        if opts.len <= self.len {
+            return Ok(());
+        }
+
+        self.check_extendable(opts.len)
+    }
+
+    /// Reject an extension whose live block count or length this inode cannot
+    /// store, before anything is allocated or mutated.
+    fn check_extendable(&self, expect_len: i64) -> FsResult<()> {
+        let block_size = self.block_size as i64;
+        if block_size <= 0 {
+            return err_ext!(FsError::invalid_argument(
+                "cannot extend a file whose block size is zero"
+            ));
+        }
+        // Every block boundary becomes a `BlockMeta` in this inode, and the whole
+        // inode is one raft entry. Refuse sizes whose live block count would
+        // overflow the replication frame before allocating anything: a
+        // `truncate(1e15)` used to build ~7.4M blocks (a ~536 MiB frame) that no
+        // follower could accept, and the leader wedged retrying it forever.
+        let start = self.last_block_start_off();
+        if expect_len > MAX_FILE_SIZE
+            || self.extended_block_count(expect_len, block_size, start) > MAX_FILE_BLOCKS
+        {
+            return err_ext!(FsError::file_too_large(expect_len));
+        }
+
+        Ok(())
+    }
+
     /// Number of live `BlockMeta` records the file would hold after extending to
     /// `expect_len`, without allocating anything.
     ///
@@ -605,23 +644,8 @@ impl InodeFile {
     fn extend(&mut self, opts: FileAllocOpts) -> FsResult<()> {
         let expect_len = opts.len;
         let block_size = self.block_size as i64;
-        if block_size <= 0 {
-            return err_ext!(FsError::invalid_argument(
-                "cannot extend a file whose block size is zero"
-            ));
-        }
-        // Every block boundary becomes a `BlockMeta` in this inode, and the whole
-        // inode is one raft entry. Refuse sizes whose live block count would
-        // overflow the replication frame before allocating anything: a
-        // `truncate(1e15)` used to build ~7.4M blocks (a ~536 MiB frame) that no
-        // follower could accept, and the leader wedged retrying it forever.
-        let start = self.last_block_start_off();
-        if expect_len > MAX_FILE_SIZE
-            || self.extended_block_count(expect_len, block_size, start) > MAX_FILE_BLOCKS
-        {
-            return err_ext!(FsError::file_too_large(expect_len));
-        }
-        let mut start = start;
+        self.check_extendable(expect_len)?;
+        let mut start = self.last_block_start_off();
 
         // Only the existing tail block can overlap the extension boundary.
         if let Some(last_block) = self.blocks.last_mut() {
