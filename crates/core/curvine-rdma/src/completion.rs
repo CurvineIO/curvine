@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
-const MAX_24BIT: u32 = 0x00ff_ffff;
+pub(crate) const MAX_24BIT: u32 = 0x00ff_ffff;
 const DEFAULT_WAITER_SLOTS: usize = 1024;
 
 /// Packs the canonical 64-bit `wr_id` bitfield (`SPEC-RDMA-AGENT-001` §2.2):

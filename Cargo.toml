@@ -176,7 +176,7 @@ curvine-web = { path = "curvine-web" }
 # The most important library start
 
 libc = "0.2.167"
-tokio = { version = "1.42.0", features = ["full"] }
+tokio = { version = "1.54.0", features = ["full"] }
 futures = "0.3.31"
 async-stream = "0.3.6"
 tokio-util = { version = "0.7.12", features = ["codec"] }

@@ -18,10 +18,12 @@
 pub mod backend;
 pub mod completion;
 pub mod contract;
+pub mod cq_reactor;
 pub mod error;
 pub mod handshake;
 pub mod mr_pool;
 pub mod tcp_rma;
+pub mod topology;
 pub mod types;
 
 pub use backend::{
@@ -29,6 +31,15 @@ pub use backend::{
     RdmaPendingEndpoint, RecvImmFuture,
 };
 pub use completion::{pack_wr_id, unpack_wr_id, CompletionFuture, DrainTrigger, WaiterTable};
+#[cfg(unix)]
+pub use cq_reactor::unix_fd::{AsyncChannelFd, ChannelDrainState};
+pub use cq_reactor::{
+    BatchSeal, BatchSealConfig, BatchSealOutcome, BatchSealStats, CqDispatcher, CqEvent,
+    CqNotifyFuture, CqReactor, CqReactorConfig, CqReactorHandle, CqReactorStats, CqSource,
+    FenceRendezvous, ImmDispatchFn, ImmRegistration, PollMode, ReactorPhase, RendezvousKey,
+    RendezvousSessionToken, RendezvousState, DEFAULT_CQ_BATCH_SIZE, DEFAULT_SPIN_GRACE_US,
+    MAX_BATCH_SEAL_SIZE, MAX_CQ_BATCH_SIZE, MAX_SESSION_PENDING_ENTRIES,
+};
 pub use error::{RdmaError, RdmaResult};
 pub use handshake::{
     TcpRmaHandshake, VerbsHandshakeBlob, DEFAULT_MIN_RNR_TIMER, IBV_MTU_4096, VERBS_BLOB_VERSION,
@@ -39,6 +50,10 @@ pub use mr_pool::{
     MrSliceOwner, DEFAULT_SLAB_BYTES, MAX_SLICE_BYTES, MR_SLAB_ALIGN,
 };
 pub use tcp_rma::{TcpRmaBackend, TcpRmaFaultHook};
+pub use topology::{
+    cpulist_contains, detect_current_numa_node, same_subnet, RailLoadGuard, RailSelectionQuery,
+    TopologyConfig, TopologyMatrix, TopologyPlan,
+};
 pub use types::{
     BackendKind, BackendProbeReport, ImmEvent, MemKind, RailInfo, RailRkey, RdmaReadReq,
     RdmaWriteReq, RegisteredMr, RemoteToken, REMOTE_TOKEN_ADDR_ALIGN,
