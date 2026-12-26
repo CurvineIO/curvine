@@ -216,9 +216,9 @@ impl DirTree {
         // this function infallible, so a failed lookup does not mutate the tree at all.
         self.get_dir_mut_check(parent)?;
 
-        let ino = match self.get_inode_mut(parent, Some(name)) {
+        // Path A: same (parent, name) dentry already cached.
+        let replaced = match self.get_inode_mut(parent, Some(name)) {
             Some(inode) => {
-                // Path A: same (parent, name) dentry already cached.
                 if inode.is_deleted() {
                     return err_fuse!(
                         libc::ENOENT,
@@ -226,54 +226,84 @@ impl DirTree {
                         inode.ino
                     );
                 }
+                if Self::identity_changed(inode, &status) {
+                    // The name now refers to another master file: rebind it below.
+                    Some(inode.ino)
+                } else {
+                    if bump_kref {
+                        inode.add_lookup(1);
+                    }
+                    inode.update_status(status);
+                    let ino = inode.ino;
+                    let dir = self.get_dir_mut_check(parent)?;
+                    dir.add_child(name.to_owned(), ino);
+                    return self.get_inode_mut_check(ino, None);
+                }
+            }
+            None => None,
+        };
 
+        // Resolve by server-id without holding a borrow across mutation.
+        let existing_ino = if status.id > FUSE_ROOT_ID as i64 {
+            self.get_inode(status.id as u64, None).map(|i| i.ino)
+        } else {
+            None
+        };
+        if let Some(inode) = existing_ino.and_then(|ino| self.get_inode(ino, None)) {
+            if inode.is_deleted() {
+                return err_fuse!(
+                    libc::ENOENT,
+                    "inode {} marked for deletion, suppress lookup revive",
+                    inode.ino
+                );
+            }
+        }
+
+        // Every check has passed; from here on the lookup cannot fail.
+        if let Some(old_ino) = replaced {
+            // The replaced inode stays in the tree unlinked; `NodeState`
+            // reclaims it once no kernel ref or open handle remains.
+            self.detach_entry(parent, name, old_ino);
+        }
+
+        let ino = match existing_ino {
+            Some(ino) => {
+                // Path B: cached inode reached through another name. A single-link
+                // entry has exactly one name, so the old dentry is stale (moved).
+                let (prev_parent, prev_name, single_link) = {
+                    let inode = self.get_inode_check(ino, None)?;
+                    let single_link = inode.is_dir || status.is_dir || status.nlink <= 1;
+                    (inode.parent, inode.name.clone(), single_link)
+                };
+                let moved = prev_parent != parent || prev_name != name;
+                if single_link && moved && self.get_ino(prev_parent, Some(&prev_name)) == Some(ino)
+                {
+                    if let Some(old_dir) = self.inodes.get_mut(&prev_parent) {
+                        old_dir.remove_child(&prev_name);
+                    }
+                    self.get_inode_mut_check(ino, None)?.sub_ref(1);
+                }
+
+                let inode = self.get_inode_mut_check(ino, None)?;
                 if bump_kref {
                     inode.add_lookup(1);
                 }
+                inode.add_ref(1);
                 inode.update_status(status);
-                inode.ino
+                inode.parent = parent;
+                inode.name = name.to_owned();
+                ino
             }
 
+            // Path C: brand-new inode.
             None => {
-                // Resolve by server-id without holding a borrow across mutation.
-                let existing_ino = if status.id > FUSE_ROOT_ID as i64 {
-                    self.get_inode(status.id as u64, None).map(|i| i.ino)
-                } else {
-                    None
-                };
-
-                match existing_ino {
-                    Some(ino) => {
-                        // Cached inode: update lookup/ref/path without reinserting.
-                        let inode = self.get_inode_mut_check(ino, None)?;
-                        if inode.is_deleted() {
-                            return err_fuse!(
-                                libc::ENOENT,
-                                "inode {} marked for deletion, suppress lookup revive",
-                                inode.ino
-                            );
-                        }
-                        if bump_kref {
-                            inode.add_lookup(1);
-                        }
-                        inode.add_ref(1);
-                        inode.update_status(status);
-                        inode.parent = parent;
-                        inode.name = name.to_owned();
-                        ino
-                    }
-
-                    // Path C: brand-new inode.
-                    None => {
-                        let ino = self.next_id(status.id)?;
-                        // Real LOOKUP / READDIRPLUS take a kernel lookup ref
-                        // (n_lookup=1); plain READDIR takes none (n_lookup=0).
-                        let n_lookup = if bump_kref { 1 } else { 0 };
-                        let inode = Inode::with_status(ino, parent, name, status, n_lookup);
-                        self.inodes.insert(ino, inode);
-                        ino
-                    }
-                }
+                let ino = self.next_id(status.id)?;
+                // Real LOOKUP / READDIRPLUS take a kernel lookup ref
+                // (n_lookup=1); plain READDIR takes none (n_lookup=0).
+                let n_lookup = if bump_kref { 1 } else { 0 };
+                let inode = Inode::with_status(ino, parent, name, status, n_lookup);
+                self.inodes.insert(ino, inode);
+                ino
             }
         };
 
@@ -282,6 +312,52 @@ impl DirTree {
         dir.add_child(name.to_owned(), ino);
 
         self.get_inode_mut_check(ino, None)
+    }
+
+    /// Whether a backend `status` for an already cached name describes a
+    /// different master file than the cached inode. A status carrying the
+    /// inode's own FUSE ino is a local re-stamped snapshot, not a new file.
+    fn identity_changed(inode: &Inode, status: &FileStatus) -> bool {
+        status.id > FUSE_ROOT_ID as i64
+            && status.id != inode.ino as i64
+            && inode.master_id.is_some_and(|id| id != status.id)
+    }
+
+    /// Remove the `(parent, name) -> ino` dentry without a negative tombstone,
+    /// leaving the inode unlinked (still addressable by ino). Returns `false`
+    /// when the name no longer maps to `ino`.
+    pub fn detach_entry(&mut self, parent: u64, name: &str, ino: u64) -> bool {
+        if self.get_ino(parent, Some(name)) != Some(ino) {
+            return false;
+        }
+        if let Some(dir) = self.inodes.get_mut(&parent) {
+            dir.remove_child(name);
+        }
+        let Some(inode) = self.inodes.get_mut(&ino) else {
+            return true;
+        };
+        let was_canonical = inode.parent == parent && inode.name == name;
+        inode.sub_ref(1);
+        inode.sub_link(1);
+        inode.invalid_cache();
+        if inode.ref_ctr > 0 && was_canonical {
+            self.repoint_to_surviving_link(ino);
+        }
+        true
+    }
+
+    /// Drop a detached inode that has no dentry and no kernel lookup ref.
+    /// The caller must have checked that no handle is open on `ino`.
+    pub fn reclaim_detached(&mut self, ino: u64) -> bool {
+        let Some(inode) = self.inodes.get(&ino) else {
+            return false;
+        };
+        let has_children = inode.dir.as_ref().is_some_and(|d| !d.children.is_empty());
+        if !inode.should_unref() || inode.mark_delete || has_children {
+            return false;
+        }
+        self.remove_inode(ino);
+        true
     }
 
     /// Point `ino`'s canonical `(parent, name)` at another surviving dentry.
@@ -321,17 +397,18 @@ impl DirTree {
         Self::validate_backend_id(status.id)?;
         self.get_dir_check(parent)?;
 
-        let existing_ino = self.get_ino(parent, Some(name)).or_else(|| {
+        let cached = self
+            .get_inode(parent, Some(name))
+            .filter(|inode| inode.is_deleted() || !Self::identity_changed(inode, status));
+        let existing = cached.or_else(|| {
             if status.id > FUSE_ROOT_ID as i64 {
                 self.get_inode(status.id as u64, None)
-                    .map(|inode| inode.ino)
             } else {
                 None
             }
         });
 
-        if let Some(ino) = existing_ino {
-            let inode = self.get_inode_check(ino, None)?;
+        if let Some(inode) = existing {
             if inode.is_deleted() {
                 return err_fuse!(
                     libc::ENOENT,
@@ -904,8 +981,11 @@ impl DirTree {
             }
             let parent = inode.parent;
             let name = inode.name.clone();
-            if let Some(dir) = self.inodes.get_mut(&parent) {
-                dir.remove_child(&name)
+            // A detached (replaced) inode no longer owns its old name.
+            if self.get_ino(parent, Some(&name)) == Some(*ino) {
+                if let Some(dir) = self.inodes.get_mut(&parent) {
+                    dir.remove_child(&name)
+                }
             }
             self.remove_inode(*ino);
             evicted += 1;
@@ -1185,8 +1265,9 @@ mod test {
         assert_eq!(t.get_inode_check(i, None).unwrap().n_lookup(), 2);
     }
 
+    /// Same master id at a new (parent, name): a move, so the old dentry goes.
     #[test]
-    fn lookup_existing_server_id_updates_inode_path_without_reinsert() {
+    fn lookup_moved_server_id_removes_old_dentry() {
         let mut t = DirTree::default();
         t.lookup(FUSE_ROOT_ID, "d", dir_st("d", 700), true).unwrap();
         let i = t
@@ -1196,12 +1277,95 @@ mod test {
 
         t.lookup(700, "b", file_st("b", 701), true).unwrap();
 
+        assert!(t.get_ino(FUSE_ROOT_ID, Some("a")).is_none());
+        assert_eq!(t.get_ino(700, Some("b")), Some(i));
         let inode = t.get_inode_check(i, None).unwrap();
         assert_eq!(inode.parent, 700);
         assert_eq!(inode.name, "b");
-        assert_eq!(inode.ref_ctr, 2);
+        assert_eq!(inode.ref_ctr, 1);
         assert_eq!(inode.n_lookup(), 2);
         assert_eq!(t.try_get_path(i, None).unwrap().full_path(), "/d/b");
+    }
+
+    /// A hard link (nlink > 1) legitimately has several names; keep them all.
+    #[test]
+    fn lookup_hardlink_server_id_keeps_both_dentries() {
+        let mut t = DirTree::default();
+        let mut st = file_st("a", 702);
+        st.nlink = 2;
+        let i = t.lookup(FUSE_ROOT_ID, "a", st.clone(), true).unwrap().ino;
+        st.name = "b".to_string();
+        t.lookup(FUSE_ROOT_ID, "b", st, true).unwrap();
+
+        assert_eq!(t.get_ino(FUSE_ROOT_ID, Some("a")), Some(i));
+        assert_eq!(t.get_ino(FUSE_ROOT_ID, Some("b")), Some(i));
+        assert_eq!(t.get_inode_check(i, None).unwrap().ref_ctr, 2);
+    }
+
+    /// Same (parent, name), new master id: the name is rebound to a new inode
+    /// and the old one is left unlinked until its kernel ref is forgotten.
+    #[test]
+    fn lookup_rebinds_name_when_master_id_changes() {
+        let mut t = DirTree::default();
+        let old = t
+            .lookup(FUSE_ROOT_ID, "f", file_st("f", 703), true)
+            .unwrap()
+            .ino;
+
+        let new = t
+            .lookup(FUSE_ROOT_ID, "f", file_st("f", 704), true)
+            .unwrap()
+            .ino;
+
+        assert_eq!(new, 704);
+        assert_ne!(new, old);
+        assert_eq!(t.get_ino(FUSE_ROOT_ID, Some("f")), Some(new));
+        assert_eq!(t.master_id(new), Some(704));
+        let old_inode = t.get_inode_check(old, None).unwrap();
+        assert!(old_inode.is_unlinked());
+        assert_eq!(old_inode.n_lookup(), 1);
+        // Still referenced by the kernel: not reclaimable yet.
+        assert!(!t.reclaim_detached(old));
+        t.forget(old, 1).unwrap();
+        assert!(t.get_inode(old, None).is_none());
+    }
+
+    /// A status re-stamped with the cached FUSE ino is the same file.
+    #[test]
+    fn lookup_restamped_status_keeps_inode() {
+        let mut t = DirTree::default();
+        let ino = t
+            .lookup(FUSE_ROOT_ID, "f", file_st("f", 705), true)
+            .unwrap()
+            .ino;
+        let mut restamped = file_st("f", 0);
+        restamped.id = ino as i64;
+        assert_eq!(
+            t.lookup(FUSE_ROOT_ID, "f", restamped, true).unwrap().ino,
+            ino
+        );
+        t.get_inode_mut(ino, None).unwrap().master_id = Some(1_000);
+        let mut restamped = file_st("f", 0);
+        restamped.id = ino as i64;
+        assert_eq!(
+            t.lookup(FUSE_ROOT_ID, "f", restamped, true).unwrap().ino,
+            ino
+        );
+    }
+
+    #[test]
+    fn detach_entry_ignores_rebound_name() {
+        let mut t = DirTree::default();
+        let ino = t
+            .lookup(FUSE_ROOT_ID, "f", file_st("f", 706), true)
+            .unwrap()
+            .ino;
+        assert!(!t.detach_entry(FUSE_ROOT_ID, "f", ino + 1));
+        assert_eq!(t.get_ino(FUSE_ROOT_ID, Some("f")), Some(ino));
+        assert!(t.detach_entry(FUSE_ROOT_ID, "f", ino));
+        assert!(t.get_ino(FUSE_ROOT_ID, Some("f")).is_none());
+        // No negative tombstone: the master may recreate the name.
+        assert!(t.check_deleted_child(FUSE_ROOT_ID, Some("f")).is_ok());
     }
 
     /// Directory lookup records child names in the directory inode's `dir.children`; children resolve under parent.

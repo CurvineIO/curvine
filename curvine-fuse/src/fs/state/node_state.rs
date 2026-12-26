@@ -282,20 +282,16 @@ impl NodeState {
         let mut dir = self.dir_write();
         let cache_hit = record && dir.get_inode(parent, Some(name)).is_some();
         let before = dir.inode_lens();
-        let status = dir
-            .lookup(parent, name, caller_status, true)?
-            .status
-            .clone();
+        let prev = dir.get_ino(parent, Some(name));
+        let inode = dir.lookup(parent, name, caller_status, true)?;
+        let (ino, status) = (inode.ino, inode.status.clone());
+        self.reclaim_replaced(&mut dir, prev, ino);
         let after = dir.inode_lens();
         drop(dir);
 
         let attr = FuseUtils::status_to_attr(&self.conf, &status)?;
 
-        for _ in 0..after.saturating_sub(before) {
-            FuseMetrics::with(|m| {
-                Self::inc_gauges_lockstep(&m.inode_num, &m.inode_count);
-            });
-        }
+        Self::sync_inode_gauges(before, after);
 
         if record {
             let result = if cache_hit {
@@ -1124,6 +1120,43 @@ impl NodeState {
         alias.dec();
     }
 
+    /// Apply a change in the dcache inode count to the inode gauges.
+    pub(crate) fn sync_inode_gauges(before: usize, after: usize) {
+        FuseMetrics::with(|m| {
+            for _ in after..before {
+                Self::dec_gauges_lockstep(&m.inode_num, &m.inode_count);
+            }
+            for _ in before..after {
+                Self::inc_gauges_lockstep(&m.inode_num, &m.inode_count);
+            }
+        });
+    }
+
+    /// After a lookup rebound a name from `prev` to `current`, drop the replaced
+    /// inode if nothing references it. Runs under the same `dir` write lock as
+    /// the lookup, so the detach and the reclaim are one atomic dcache change.
+    /// With an open handle the inode stays addressable, unlinked, until the
+    /// handle is released and the kernel forgets it.
+    pub(crate) fn reclaim_replaced(&self, dir: &mut DirTree, prev: Option<u64>, current: u64) {
+        if let Some(old) = prev.filter(|old| *old != current) {
+            if !self.has_open_handles(old) {
+                dir.reclaim_detached(old);
+            }
+        }
+    }
+
+    /// Drop a cached `(parent, name)` dentry the master reported as absent.
+    fn drop_stale_entry(&self, parent: u64, name: &str, ino: u64) {
+        let mut dir = self.dir_write();
+        let before = dir.inode_lens();
+        if dir.detach_entry(parent, name, ino) && !self.has_open_handles(ino) {
+            dir.reclaim_detached(ino);
+        }
+        let after = dir.inode_lens();
+        drop(dir);
+        Self::sync_inode_gauges(before, after);
+    }
+
     pub fn writers_len(&self) -> usize {
         self.writers.len()
     }
@@ -1240,17 +1273,26 @@ impl NodeState {
             return FuseUtils::status_to_attr(&self.conf, &status);
         }
 
-        let path = {
+        let (path, cached_ino) = {
             let dir = self.dir_read();
 
             if self.enable_meta_cache && dir.dir_scan_valid(ino, self.meta_cache_ttl) {
                 return err_fuse!(libc::ENOENT, "inode {} {} not found", ino, name);
             }
 
-            dir.get_path_name(ino, name)?
+            (dir.get_path_name(ino, name)?, dir.get_ino(ino, Some(name)))
         };
 
-        let status = self.fs.get_status(&path).await?;
+        let status = match self.fs.get_status(&path).await {
+            Ok(status) => status,
+            Err(e) => {
+                let err = FuseError::from(e);
+                if let Some(child) = cached_ino.filter(|_| err.is_enoent()) {
+                    self.drop_stale_entry(ino, name, child);
+                }
+                return Err(err);
+            }
+        };
         // Real FUSE Lookup path: record `node_cache_total{operation=lookup}` via the
         // existing `do_lookup_recorded` hit/miss machinery (is_real_lookup=true).
         let attr = self.do_lookup_recorded(ino, name, &status, true, self.conf.metrics_enabled)?;
@@ -3442,6 +3484,128 @@ mod test {
             assert!(state.find_writer(ino).await.is_none());
 
             let _ = std::fs::remove_file(&local_path);
+        });
+    }
+
+    fn single_file(name: &str, id: i64) -> FileStatus {
+        let mut status = FileStatus::with_name(id, name.to_string(), false);
+        status.nlink = 1;
+        status
+    }
+
+    /// Lookup of a name whose master id changed rebinds the name; the replaced
+    /// inode stays addressable through its open handle and is reclaimed once
+    /// the handle is released and the kernel forgets it.
+    #[test]
+    fn replaced_inode_with_open_handle_lives_until_release_and_forget() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let fs = UnifiedFileSystem::with_rt(ClusterConf::default(), rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+
+            state
+                .do_lookup(FUSE_ROOT_ID, "f", &single_file("f", 500))
+                .unwrap();
+            let handle = state
+                .insert_handle_with_writer(500, None, None, single_file("f", 500))
+                .await;
+
+            let attr = state
+                .do_lookup(FUSE_ROOT_ID, "f", &single_file("f", 501))
+                .unwrap();
+            assert_eq!(attr.ino, 501);
+            assert_eq!(state.get_ino(FUSE_ROOT_ID, Some("f")), Some(501));
+            // The old inode is unlinked but still resolvable by ino and fh.
+            assert!(state.dir_read().get_inode(500, None).unwrap().is_unlinked());
+            assert_eq!(state.find_handle(500, handle.fh()).unwrap().ino(), 500);
+
+            state
+                .release_handle(500, handle.fh())
+                .await
+                .unwrap()
+                .1
+                .unwrap();
+            assert!(state.dir_read().get_inode(500, None).is_some());
+            state.forget(500, 1).unwrap();
+            assert!(state.dir_read().get_inode(500, None).is_none());
+            assert!(state.dir_read().get_inode(501, None).is_some());
+        });
+    }
+
+    /// An unreferenced replaced inode is reclaimed in the same lookup, and an
+    /// open handle keeps it even with no kernel lookup ref.
+    #[test]
+    fn replaced_inode_reclaim_respects_open_handles() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let fs = UnifiedFileSystem::with_rt(ClusterConf::default(), rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+
+            state
+                .do_lookup(FUSE_ROOT_ID, "a", &single_file("a", 600))
+                .unwrap();
+            state.forget(600, 1).unwrap();
+            state
+                .do_lookup(FUSE_ROOT_ID, "a", &single_file("a", 601))
+                .unwrap();
+            assert!(state.dir_read().get_inode(600, None).is_none());
+
+            state
+                .do_lookup(FUSE_ROOT_ID, "b", &single_file("b", 602))
+                .unwrap();
+            state.forget(602, 1).unwrap();
+            let handle = state
+                .insert_handle_with_writer(602, None, None, single_file("b", 602))
+                .await;
+            state
+                .do_lookup(FUSE_ROOT_ID, "b", &single_file("b", 603))
+                .unwrap();
+            assert!(state.dir_read().get_inode(602, None).is_some());
+            assert_eq!(state.get_ino(FUSE_ROOT_ID, Some("b")), Some(603));
+            state
+                .release_handle(602, handle.fh())
+                .await
+                .unwrap()
+                .1
+                .unwrap();
+        });
+    }
+
+    /// Master ENOENT for a cached name drops the dentry (no tombstone) and
+    /// reclaims the inode when nothing else references it.
+    #[test]
+    fn drop_stale_entry_removes_dentry_on_master_enoent() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let fs = UnifiedFileSystem::with_rt(ClusterConf::default(), rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+
+            state
+                .do_lookup(FUSE_ROOT_ID, "gone", &single_file("gone", 700))
+                .unwrap();
+            state.drop_stale_entry(FUSE_ROOT_ID, "gone", 701);
+            assert_eq!(state.get_ino(FUSE_ROOT_ID, Some("gone")), Some(700));
+
+            state.drop_stale_entry(FUSE_ROOT_ID, "gone", 700);
+            assert!(state.get_ino(FUSE_ROOT_ID, Some("gone")).is_none());
+            assert!(state
+                .dir_read()
+                .check_deleted_child(FUSE_ROOT_ID, Some("gone"))
+                .is_ok());
+            // The kernel still holds a lookup ref: unlinked until FORGET.
+            assert!(state.dir_read().get_inode(700, None).unwrap().is_unlinked());
+            state.forget(700, 1).unwrap();
+            assert!(state.dir_read().get_inode(700, None).is_none());
+
+            state
+                .do_lookup(FUSE_ROOT_ID, "x", &single_file("x", 702))
+                .unwrap();
+            state.forget(702, 1).unwrap();
+            state.drop_stale_entry(FUSE_ROOT_ID, "x", 702);
+            assert!(state.dir_read().get_inode(702, None).is_none());
         });
     }
 }
