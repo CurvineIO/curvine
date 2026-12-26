@@ -4895,6 +4895,11 @@ mod tests {
                 let mut opened = ufs_status.clone();
                 opened.id = ufs_ino as i64;
                 fs.state.keep_cache(ufs_ino, &opened);
+                assert_eq!(
+                    fs.state.master_id(ufs_ino),
+                    None,
+                    "UFS keep_cache must not record synthetic FUSE ino as master_id"
+                );
                 let attr = fs.attr_for_status(ufs_ino, &opened).unwrap();
                 assert_eq!(attr.nlink, 1, "UFS open must not report nlink 0");
             });
