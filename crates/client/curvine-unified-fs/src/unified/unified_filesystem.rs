@@ -238,6 +238,12 @@ impl UnifiedFileSystem {
         self.cv.fs_client()
     }
 
+    /// Test-only: publish a mount without a master round trip.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn insert_mount_for_test(&self, info: MountInfo) -> curvine_core_error::CommonResult<()> {
+        self.mount_cache.insert_mount_for_test(info)
+    }
+
     // Check if the path is a mount point, if so, return the mount point information.
     pub async fn get_mount(
         &self,
@@ -1106,7 +1112,7 @@ impl UnifiedFileSystem {
         opts: CreateFileOpts,
         flags: OpenFlags,
     ) -> impl Future<Output = FsResult<UnifiedWriter>> + 'a {
-        Box::pin(self.open_with_opts0(path, opts, flags, true))
+        Box::pin(self.open_with_opts0(path, opts, flags, true, true))
     }
 
     /// `open_with_opts` without first-block pre-allocation on the Curvine
@@ -1117,7 +1123,7 @@ impl UnifiedFileSystem {
         opts: CreateFileOpts,
         flags: OpenFlags,
     ) -> impl Future<Output = FsResult<UnifiedWriter>> + 'a {
-        Box::pin(self.open_with_opts0(path, opts, flags, false))
+        Box::pin(self.open_with_opts0(path, opts, flags, false, true))
     }
 
     async fn delete_cv_cache_best_effort(&self, path: &Path) {
@@ -1142,12 +1148,18 @@ impl UnifiedFileSystem {
         }
     }
 
+    /// `defer_create` moves the UFS object work out of `open` and into the
+    /// writer: the kernel holds the parent directory's lock across `->create`,
+    /// so a round trip there serialises every create in that directory. The
+    /// `create()` API keeps it false so its "reject an existing path"
+    /// promise still fails immediately.
     async fn open_with_opts0(
         &self,
         path: &Path,
         opts: CreateFileOpts,
         flags: OpenFlags,
         alloc_first_block: bool,
+        defer_create: bool,
     ) -> FsResult<UnifiedWriter> {
         let time = TimeSpent::new();
         let mut write_path = path.path().to_owned();
@@ -1197,7 +1209,11 @@ impl UnifiedFileSystem {
                         self.delete_cv_cache_best_effort(path).await;
                         Ok(writer)
                     } else {
-                        let writer = ufs.create(&ufs_path, flags.overwrite()).await?;
+                        let writer = if defer_create {
+                            ufs.open_for_write(&ufs_path, flags).await?
+                        } else {
+                            ufs.create(&ufs_path, flags.overwrite()).await?
+                        };
 
                         if mount.info.write_cache_enabled() {
                             let mirror_opts = mount.info.merge_create_opts(opts);
@@ -1208,6 +1224,7 @@ impl UnifiedFileSystem {
                                 path.clone(),
                                 ufs_path.clone(),
                                 mirror_opts,
+                                flags,
                             )
                             .await
                             {
@@ -1630,11 +1647,16 @@ impl FileSystem<UnifiedWriter, UnifiedReader> for UnifiedFileSystem {
     }
 
     async fn create(&self, path: &Path, overwrite: bool) -> FsResult<UnifiedWriter> {
+        // `create(false)` promises to reject an existing path, which is exactly
+        // POSIX O_EXCL; without it a cache-mode open would keep the existing
+        // object instead of reporting the conflict.
         let flags = OpenFlags::new_write_only()
             .set_create(true)
+            .set_exclusive(!overwrite)
             .set_overwrite(overwrite);
         let opts = self.cv.create_opts_builder().create_parent(true).build();
-        self.open_with_opts(path, opts, flags).await
+        // Eager: `create(false)` must reject an existing path before returning.
+        self.open_with_opts0(path, opts, flags, true, false).await
     }
 
     async fn append(&self, path: &Path) -> FsResult<UnifiedWriter> {

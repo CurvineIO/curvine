@@ -64,6 +64,21 @@ impl Clone for LookupCount {
     }
 }
 
+/// Explicit times this mount keeps locally because the backend ignored a setattr.
+///
+/// An object store has no mtime/atime, so a caller that sets them (utimensat,
+/// futimens, rsync/cp -p) only sees them from this mount's dcache. Storing the
+/// override apart from `status` lets it survive a backend status refresh (for
+/// example the RELEASE invalidation of an unwritten write handle) until the
+/// metadata cache TTL expires.
+#[derive(Default, Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimeOverride {
+    pub mtime: Option<i64>,
+    pub atime: Option<i64>,
+    /// `LocalTime::mills()` after which the override no longer applies.
+    pub expires_at: u64,
+}
+
 #[derive(Default, Deserialize, Serialize, Clone, Debug)]
 pub struct Inode {
     pub ino: u64,
@@ -78,6 +93,25 @@ pub struct Inode {
     n_lookup: LookupCount,
     pub ref_ctr: u64,
     pub last_access: u64,
+
+    /// Bumped every time the cached status is replaced by a fresher one.
+    ///
+    /// A status resolved from the backend is only applied when no fresher update
+    /// landed while the query was in flight. Without it a stat that started
+    /// before a writer committed its final length would overwrite that length
+    /// with the pre-close snapshot (#2881).
+    #[serde(default)]
+    pub status_seq: u64,
+
+    /// Set when a local writer committed a length but the object may not be
+    /// published yet.
+    ///
+    /// A deferred create publishes at close, so for a moment the path exists in
+    /// this mount's cache and not in the backend. Lookups inside that window are
+    /// answered from the dcache while this is set; any backend status that lands
+    /// afterwards clears it, because backend truth wins.
+    #[serde(default)]
+    pub published_pending: bool,
 
     pub dir: Option<Box<DirEntry>>,
 
@@ -122,6 +156,14 @@ pub struct Inode {
     /// backwards.
     #[serde(default)]
     pub status_time_floor: Option<i64>,
+
+    /// Explicit local mtime/atime override that outlives cache invalidations.
+    ///
+    /// Path-level and fd-level setattr both record it here; `update_status`,
+    /// `fs_stat` and a mode-only SETATTR (chmod/chown) consult it until it
+    /// expires, so a backend LastModified refresh cannot clobber it.
+    #[serde(default)]
+    pub time_override: Option<TimeOverride>,
 }
 
 impl Inode {
@@ -259,6 +301,76 @@ impl Inode {
         self.status_time_floor = None;
     }
 
+    /// The still-valid explicit time override at `now`, if any.
+    pub fn active_time_override(&self, now: u64) -> Option<TimeOverride> {
+        self.time_override.filter(|ov| ov.expires_at >= now)
+    }
+
+    /// Record explicit times a backend-ignored setattr requested.
+    ///
+    /// Only fields present in the request are replaced (UTIME_OMIT leaves the
+    /// other time as it was); a stale override is discarded first. The expiry
+    /// is anchored to the setattr time so a later status refresh cannot extend
+    /// it.
+    pub fn set_time_override(
+        &mut self,
+        mtime: Option<i64>,
+        atime: Option<i64>,
+        now: u64,
+        ttl: u64,
+    ) {
+        if mtime.is_none() && atime.is_none() {
+            return;
+        }
+        let mut next = self.active_time_override(now).unwrap_or_default();
+        if mtime.is_some() {
+            next.mtime = mtime;
+        }
+        if atime.is_some() {
+            next.atime = atime;
+        }
+        next.expires_at = now.saturating_add(ttl);
+        self.time_override = Some(next);
+    }
+
+    /// Overlay the active explicit time override onto a status.
+    pub fn apply_time_override(&self, status: &mut FileStatus, now: u64) {
+        let Some(ov) = self.active_time_override(now) else {
+            return;
+        };
+        if let Some(mtime) = ov.mtime {
+            status.mtime = mtime;
+        }
+        if let Some(atime) = ov.atime {
+            status.atime = atime;
+        }
+    }
+
+    /// Record the length and mtime a writer committed at close.
+    ///
+    /// The writer knows exactly how many bytes it made durable, so the inode can
+    /// answer `stat` from the dcache instead of re-reading the backend. On a
+    /// cache-mode mount that read is a UFS HEAD round trip, and until it happens
+    /// the kernel keeps serving the create-time size of 0 for the whole attr
+    /// timeout.
+    pub fn commit_written_len(&mut self, len: i64, mtime: i64) {
+        // The writer's committed time now owns mtime (a write after futimens
+        // advances it; an explicit futimens after the last write is already
+        // folded into `mtime`), so a stale override must not outlive it.
+        self.time_override = None;
+        self.status.len = len;
+        self.status.is_complete = true;
+        if mtime > self.status.mtime {
+            self.status.mtime = mtime;
+        }
+        self.lifecycle = Lifecycle::Cached;
+        self.last_access = LocalTime::mills();
+        self.status_seq = self.status_seq.saturating_add(1);
+        // The object appears when RELEASE completes; until a backend status says
+        // otherwise, answer lookups from this mount's cache.
+        self.published_pending = true;
+    }
+
     pub fn update_dirty_len(&mut self, len: i64) -> FuseResult<()> {
         if self.is_dirty() && !self.is_dir {
             self.len = len;
@@ -277,6 +389,12 @@ impl Inode {
         if self.is_dirty() {
             return;
         }
+
+        let now = LocalTime::mills();
+        if self.time_override.is_some_and(|ov| ov.expires_at < now) {
+            self.time_override = None;
+        }
+        self.apply_time_override(&mut status, now);
 
         if status.is_dir {
             let needs_fresh_dir = self.dir.is_none() || !self.status.is_dir;
@@ -314,11 +432,16 @@ impl Inode {
 
         self.lifecycle = Lifecycle::Cached;
         self.last_access = LocalTime::mills();
+        self.status_seq = self.status_seq.saturating_add(1);
+        self.published_pending = false;
     }
 
     pub fn invalid_cache(&mut self) {
         if matches!(self.lifecycle, Lifecycle::Cached) {
             self.lifecycle = Lifecycle::Invalid;
+            // A resolve that started before this invalidation must not
+            // re-publish the pre-invalidation status as a fresh one.
+            self.status_seq = self.status_seq.saturating_add(1);
         }
     }
 
@@ -409,8 +532,12 @@ impl Inode {
     }
 
     pub fn cache_valid(&self, ttl: u64) -> bool {
+        let now = LocalTime::mills();
         match self.lifecycle {
-            Lifecycle::Cached => self.last_access + ttl >= LocalTime::mills(),
+            Lifecycle::Cached => {
+                self.last_access + ttl >= now
+                    && self.time_override.is_none_or(|ov| ov.expires_at >= now)
+            }
             Lifecycle::Dirty => true,
             Lifecycle::Invalid => false,
         }
@@ -500,6 +627,7 @@ impl DerefMut for Inode {
 mod tests {
     use super::Inode;
     use curvine_model::FileStatus;
+    use curvine_runtime::common::LocalTime;
 
     #[test]
     fn n_lookup_serializes_as_plain_number() {
@@ -512,6 +640,117 @@ mod tests {
         let restored: Inode = serde_json::from_value(json).unwrap();
         assert_eq!(restored.n_lookup(), 5);
         assert_eq!(restored.clone().n_lookup(), 5);
+    }
+
+    /// The writer has seen every byte, so its length must win over whatever the
+    /// backend last reported (on a cache-mode mount that is still the 0 the
+    /// CREATE reply carried, and the kernel caches it for `attr_timeout`).
+    #[test]
+    fn commit_written_len_updates_status_and_caches_it() {
+        let mut inode = Inode::with_status(
+            7,
+            1,
+            "f",
+            FileStatus {
+                len: 0,
+                mtime: 100,
+                is_complete: false,
+                ..Default::default()
+            },
+            0,
+        );
+        inode.invalid_cache();
+
+        inode.commit_written_len(50_000, 200);
+
+        assert_eq!(inode.status.len, 50_000);
+        assert_eq!(inode.status.mtime, 200);
+        assert!(inode.status.is_complete);
+        assert!(
+            inode.cache_valid(0),
+            "the committed status must be servable"
+        );
+    }
+
+    /// A commit marks the length as locally known but not yet published, so
+    /// lookups inside the publish window can be answered from the dcache.
+    /// Backend truth clears it.
+    #[test]
+    fn commit_marks_unpublished_and_backend_status_clears_it() {
+        let mut inode = Inode::with_status(7, 1, "f", FileStatus::default(), 0);
+
+        inode.commit_written_len(4096, 10);
+        assert!(inode.published_pending);
+
+        inode.update_status(FileStatus {
+            len: 4096,
+            ..Default::default()
+        });
+        assert!(!inode.published_pending);
+    }
+
+    /// An older mtime from a racy second writer must not roll the timestamp back.
+    #[test]
+    fn commit_written_len_keeps_a_newer_mtime() {
+        let mut inode = Inode::with_status(
+            7,
+            1,
+            "f",
+            FileStatus {
+                mtime: 500,
+                ..Default::default()
+            },
+            0,
+        );
+
+        inode.commit_written_len(10, 400);
+
+        assert_eq!(inode.status.mtime, 500);
+        assert_eq!(inode.status.len, 10);
+    }
+
+    /// A backend-ignored setattr records mtime and atime independently (one
+    /// `UTIME_OMIT` must not clear the other), the override expires at its
+    /// deadline, and a committed write drops it so the write time wins.
+    #[test]
+    fn time_override_merges_fields_expires_and_resets_on_commit() {
+        let mut inode = Inode::with_status(7, 1, "f", FileStatus::default(), 0);
+        inode.status.mtime = 100;
+        inode.status.atime = 200;
+        let now = LocalTime::mills();
+        let ttl = 60_000;
+
+        inode.set_time_override(Some(1_000), None, now, ttl);
+        let mut status = FileStatus {
+            mtime: 100,
+            atime: 200,
+            ..Default::default()
+        };
+        inode.apply_time_override(&mut status, now);
+        assert_eq!((status.mtime, status.atime), (1_000, 200));
+
+        inode.set_time_override(None, Some(2_000), now + 1, ttl);
+        let ov = inode.active_time_override(now + 1).unwrap();
+        assert_eq!((ov.mtime, ov.atime), (Some(1_000), Some(2_000)));
+        assert_eq!(ov.expires_at, now + 1 + ttl);
+
+        let mut status = FileStatus {
+            mtime: 100,
+            atime: 200,
+            ..Default::default()
+        };
+        inode.apply_time_override(&mut status, now + 1 + ttl + 1);
+        assert_eq!(
+            (status.mtime, status.atime),
+            (100, 200),
+            "an expired override must not be applied"
+        );
+
+        inode.set_time_override(Some(3_000), Some(4_000), now, ttl);
+        inode.commit_written_len(10, 5_000);
+        assert!(inode.time_override.is_none());
+        assert_eq!(inode.status.mtime, 5_000);
+        assert_eq!(inode.status.len, 10);
     }
 
     fn status_with_nlink(nlink: u32) -> FileStatus {
