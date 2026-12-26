@@ -23,7 +23,7 @@ use curvine_fault::FaultHttpConfig;
 use curvine_net::net::{InetAddr, NodeAddr};
 use curvine_net::retry::TimeBondedRetryBuilder;
 use curvine_rpc::client::{ClientConf as RpcConf, ClientFactory, SyncClient};
-use curvine_rpc::ServerConf;
+use curvine_rpc::{NetworkBackend, ServerConf};
 use curvine_runtime::common::{LogConf, Utils};
 use log::info;
 use serde::{Deserialize, Serialize};
@@ -320,10 +320,17 @@ impl ClusterConf {
     /// read a cluster file whose `[worker]` section selects a transport that
     /// only the Worker binary needs.
     pub fn validate_worker_network(&self) -> CommonResult<()> {
-        match self.worker_server_conf().validate() {
-            Ok(()) => Ok(()),
-            Err(e) => err_box!("invalid [worker] network settings: {}", e),
+        if let Err(e) = self.worker_server_conf().validate() {
+            return err_box!("invalid [worker] network settings: {}", e);
         }
+        // The RPC server can serve compio, but Worker read responses are still
+        // file backed, which the compio codec does not send.
+        if self.worker.network_backend == NetworkBackend::Compio {
+            return err_box!(
+                "invalid [worker] network settings: the Worker cannot use the compio backend yet"
+            );
+        }
+        Ok(())
     }
 
     pub fn worker_web_conf(&self) -> ServerConf {
@@ -597,13 +604,9 @@ mod tests {
         // Loading stays role-neutral: a client or Master reading this file is unaffected.
         conf.validate().unwrap();
 
-        let result = conf.validate_worker_network();
-        assert_eq!(result.is_ok(), NetworkBackend::Compio.compiled());
-        if let Err(e) = result {
-            let message = e.to_string();
-            assert!(message.contains("[worker]"), "{message}");
-            assert!(message.contains("compio"), "{message}");
-        }
+        let message = conf.validate_worker_network().unwrap_err().to_string();
+        assert!(message.contains("[worker]"), "{message}");
+        assert!(message.contains("compio"), "{message}");
     }
 
     #[test]

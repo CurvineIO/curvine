@@ -168,7 +168,7 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_backend_is_rejected() {
+    fn backend_availability_is_checked() {
         let mut conf = conf();
         conf.network_backend = NetworkBackend::Compio;
         assert_eq!(conf.validate().is_ok(), NetworkBackend::Compio.compiled());

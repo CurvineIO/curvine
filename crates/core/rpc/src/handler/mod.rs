@@ -24,7 +24,7 @@ pub use self::handler_service::{HandlerService, LimitConf};
 mod rpc_codec;
 pub use self::rpc_codec::RpcCodec;
 
-mod stream_handler;
+pub(crate) mod stream_handler;
 pub use self::stream_handler::StreamHandler;
 
 mod buffer_handler;
