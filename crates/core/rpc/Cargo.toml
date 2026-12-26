@@ -7,6 +7,11 @@ repository.workspace = true
 homepage.workspace = true
 description = "Curvine RPC primitives."
 
+[features]
+default = []
+# Linux io_uring RPC transport built on Compio.
+compio-net = ["dep:compio"]
+
 [dependencies]
 curvine-io = { workspace = true }
 curvine-metrics = { workspace = true }
@@ -24,6 +29,9 @@ num_enum = { workspace = true }
 serde = { workspace = true }
 log = { workspace = true }
 socket2 = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+compio = { version = "=0.19.1", features = ["runtime", "net", "io-uring", "bytes"], optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
