@@ -479,15 +479,18 @@ impl WriteHandler {
         //   A block file that is longer than what this session synced proves
         //   it, and an idle flush must then still make the file durable
         //   instead of reporting an extent it never wrote.
-        let extent_unchanged = match file.durable_len() {
-            Ok(len) => Some(len) == self.persisted_watermark,
-            // The read below reports the failure with the flush error handling.
-            Err(_) => false,
-        };
-        let unchanged = self.persisted_watermark.is_some()
+        // The extent check is the last operand and the whole chain is gated on
+        // `need_flush`, so `durable_len()`'s metadata syscall only runs for a
+        // flush frame that qualifies for the idle shortcut on the cheap flags.
+        let unchanged = need_flush
+            && self.persisted_watermark.is_some()
             && !self.watermark_dirty
             && !self.store.ordinary_writers_overlapped(context.block.id)
-            && extent_unchanged;
+            && match file.durable_len() {
+                Ok(len) => Some(len) == self.persisted_watermark,
+                // The read below reports the failure with the flush error handling.
+                Err(_) => false,
+            };
         if need_flush && !unchanged {
             if let Err(e) = file.flush() {
                 Self::record_write_error(self.metrics, context.dir_id, &e);
