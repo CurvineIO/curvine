@@ -331,6 +331,7 @@ mod tests {
 
     impl MessageHandler for DownloadTestHandler {
         type Error = LabError;
+        type CompioState = ();
 
         fn handle(&self, msg: &Message) -> LabResult<Message> {
             if msg.request_status() == RequestStatus::Open {

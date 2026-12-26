@@ -50,6 +50,7 @@ impl HandlerService for BlockingFirstReport {
 
 impl MessageHandler for BlockingFirstReport {
     type Error = FsError;
+    type CompioState = ();
 
     fn handle(&self, msg: &Message) -> FsResult<Message> {
         assert_eq!(RpcCode::from(msg.code()), RpcCode::ReportTransferTask);

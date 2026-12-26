@@ -2042,6 +2042,7 @@ impl MasterHandler {
 
 impl MessageHandler for MasterHandler {
     type Error = FsError;
+    type CompioState = ();
 
     fn is_sync(&self, _msg: &Message) -> bool {
         false

@@ -49,6 +49,7 @@ impl HandlerService for ReportRecorder {
 
 impl MessageHandler for ReportRecorder {
     type Error = FsError;
+    type CompioState = ();
 
     fn handle(&self, msg: &Message) -> FsResult<Message> {
         assert_eq!(RpcCode::from(msg.code()), RpcCode::ReportTransferTask);

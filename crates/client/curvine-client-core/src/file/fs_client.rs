@@ -1802,6 +1802,7 @@ mod tests {
 
     impl MessageHandler for FakeRpcHandler {
         type Error = CommonErrorExt;
+        type CompioState = ();
 
         fn handle(&self, msg: &Message) -> Result<Message, Self::Error> {
             let code = RpcCode::from(msg.code());

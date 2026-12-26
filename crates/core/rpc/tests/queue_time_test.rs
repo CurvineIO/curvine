@@ -44,6 +44,7 @@ struct TimeProbeHandler {
 
 impl MessageHandler for TimeProbeHandler {
     type Error = CommonErrorExt;
+    type CompioState = ();
 
     fn handle(&self, msg: &Message) -> CommonResultExt<Message> {
         self.state.handler_invoked.store(true, Ordering::SeqCst);

@@ -165,6 +165,7 @@ impl RaftHandler {
 
 impl MessageHandler for RaftHandler {
     type Error = RaftError;
+    type CompioState = ();
 
     fn is_sync(&self, msg: &Message) -> bool {
         let code = RaftCode::from(msg.code());

@@ -19,17 +19,19 @@
 //! timeout from its first byte, where `StreamHandler` counts from when it
 //! started waiting.
 //!
-//! The shard only moves bytes. Handlers run on the Tokio runtime, where they
-//! are free to block or to use Tokio timers and I/O.
+//! Each request is offered to the handler on the shard first. One the handler
+//! gives back runs on the Tokio runtime, where it is free to block or to use
+//! Tokio timers and I/O.
 //!
 //! When the server stops, the request in hand is still answered and no new one
 //! is taken.
 
+use super::compio_dispatch::{CompioConnectionIo, CompioDispatch};
 use super::compio_frame::{CompioReadProgress, CompioRpcFrame, ReceiveTimeoutKind};
 use super::compio_shard::{stopping, CompioShards, ShardsStopped};
 use crate::handler::stream_handler::{dispatch, limit_response};
 use crate::handler::MessageHandler;
-use crate::message::Message;
+use crate::message::{Builder, Message};
 use crate::server::ServerConf;
 use compio::buf::BufResult;
 use compio::io::AsyncRead;
@@ -37,7 +39,7 @@ use compio::net::TcpStream;
 use curvine_io::{IOError, IOResult};
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use futures::future::{select, Either};
-use log::error;
+use log::{debug, error};
 use socket2::SockRef;
 use std::net::{Shutdown, SocketAddr};
 use std::sync::Arc;
@@ -144,6 +146,8 @@ async fn serve_requests<M: MessageHandler>(
     let frame = CompioRpcFrame::new(settings.max_frame_size)?;
     let socket = stream.clone();
     let (mut reader, mut writer) = stream.into_split();
+    let io = CompioConnectionIo::new();
+    let mut state = M::CompioState::default();
     while !stop.is_cancelled() {
         let Some(request) = frame
             .read(&mut reader, progress, settings.timeout, settings.close_idle)
@@ -161,11 +165,34 @@ async fn serve_requests<M: MessageHandler>(
             break;
         }
 
-        let response = handle(&rt, &handler, request).await?;
-        if response.not_empty() {
+        let protocol = request.protocol;
+        let (response, on_shard) = match handler.compio_handle(request, &io, &mut state).await {
+            Ok(CompioDispatch::Forward(request)) => (forward(&rt, &handler, request).await?, false),
+            Ok(CompioDispatch::Handled(response)) => {
+                let fits = response.total_len() <= settings.max_frame_size;
+                if !fits {
+                    let error = IOError::create("response is over the frame limit");
+                    handler.compio_abort_pending(&error, &mut state)?;
+                }
+                (response, fits)
+            }
+            Err(e) => {
+                debug!("handler request {} error: {}", protocol.req_id, e);
+                handler.compio_abort_pending(&IOError::create(e.to_string()), &mut state)?;
+                (Builder::protocol(protocol).build().error_ext(&e), false)
+            }
+        };
+
+        let written = if response.not_empty() {
             let response = limit_response(response, settings.max_frame_size);
-            frame.write(&mut writer, response).await.0?;
+            frame.write(&mut writer, response).await.0
+        } else {
+            Ok(())
+        };
+        if on_shard {
+            handler.compio_complete(&written, &mut state)?;
         }
+        written?;
     }
     // The server is stopping and nothing is being written.
     let _ = SockRef::from(&socket).shutdown(Shutdown::Read);
@@ -189,7 +216,7 @@ async fn discard_input<R: AsyncRead>(reader: &mut R) {
 }
 
 /// Run the handler on Tokio and wait for its response.
-async fn handle<M: MessageHandler>(
+async fn forward<M: MessageHandler>(
     rt: &Arc<Runtime>,
     handler: &Arc<M>,
     request: Message,
@@ -227,12 +254,15 @@ mod tests {
     use crate::message::{Builder, Message, ResponseStatus, HEAD_SIZE, PROTOCOL_USIZE};
     use crate::server::compio_shard::allowed_cpus;
     use crate::server::compio_test_util::ring_runtime;
-    use crate::server::{NetworkBackend, RpcServer, ServerConf};
+    use crate::server::{
+        CompioConnectionIo, CompioDispatch, NetworkBackend, RpcServer, ServerConf,
+    };
     use bytes::BytesMut;
     use curvine_core_error::CommonErrorExt;
-    use curvine_io::DataSlice;
+    use curvine_io::{DataSlice, IOError, IOResult};
     use curvine_net::net::{ConnState, NetUtils};
     use curvine_runtime::runtime::RpcRuntime;
+    use std::future::Future;
     use std::io::{ErrorKind, Read, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -274,6 +304,7 @@ mod tests {
 
     impl MessageHandler for Handler {
         type Error = CommonErrorExt;
+        type CompioState = ();
 
         fn is_sync(&self, msg: &Message) -> bool {
             msg.code() != ASYNC
@@ -970,5 +1001,212 @@ mod tests {
 
         assert!(error.to_string().contains("compio.ring_capacity"));
         assert!(NetUtils::take_held_listener(port).is_some(), "it bound");
+    }
+
+    /// Taken on the shard by `ShardHandler`; every other code is given back.
+    const LOCAL: i8 = 11;
+    const LOCAL_FAIL: i8 = 12;
+    const LOCAL_BIG: i8 = 13;
+    const REFUSE_COMPLETION: i8 = 14;
+
+    #[derive(Default)]
+    struct ShardProbe {
+        forwarded: AtomicUsize,
+        completed: Mutex<Vec<bool>>,
+        aborted: Mutex<Vec<(Option<i64>, String)>>,
+    }
+
+    #[derive(Default)]
+    struct ShardState {
+        requests: usize,
+        pending: Option<i64>,
+        refuse_completion: bool,
+    }
+
+    struct ShardHandler(Arc<ShardProbe>);
+
+    impl MessageHandler for ShardHandler {
+        type Error = CommonErrorExt;
+        type CompioState = ShardState;
+
+        fn handle(&self, msg: &Message) -> Result<Message, Self::Error> {
+            self.0.forwarded.fetch_add(1, Ordering::SeqCst);
+            Ok(msg.success())
+        }
+
+        #[allow(clippy::manual_async_fn)]
+        fn compio_handle(
+            &self,
+            msg: Message,
+            _io: &CompioConnectionIo,
+            state: &mut ShardState,
+        ) -> impl Future<Output = Result<CompioDispatch, Self::Error>> {
+            async move {
+                state.requests += 1;
+                let response = match msg.code() {
+                    LOCAL => {
+                        let thread = thread::current();
+                        let text = format!("{} {}", thread.name().unwrap(), state.requests);
+                        let data = DataSlice::Buffer(BytesMut::from(text.as_bytes()));
+                        msg.success_with_data(None, data)
+                    }
+                    LOCAL_FAIL => {
+                        state.pending = Some(msg.req_id());
+                        return Err(CommonErrorExt::from("shard failure".to_string()));
+                    }
+                    LOCAL_BIG => {
+                        state.pending = Some(msg.req_id());
+                        let data = DataSlice::Buffer(BytesMut::zeroed(8 * 1024));
+                        msg.success_with_data(None, data)
+                    }
+                    REFUSE_COMPLETION => {
+                        state.refuse_completion = true;
+                        msg.success()
+                    }
+                    _ => return Ok(CompioDispatch::Forward(msg)),
+                };
+                Ok(CompioDispatch::Handled(response))
+            }
+        }
+
+        fn compio_complete(&self, result: &IOResult<()>, state: &mut ShardState) -> IOResult<()> {
+            self.0.completed.lock().unwrap().push(result.is_ok());
+            if state.refuse_completion {
+                return Err(IOError::create("completion refused"));
+            }
+            Ok(())
+        }
+
+        fn compio_abort_pending(&self, error: &IOError, state: &mut ShardState) -> IOResult<()> {
+            let aborted = (state.pending.take(), error.to_string());
+            self.0.aborted.lock().unwrap().push(aborted);
+            Ok(())
+        }
+    }
+
+    struct ShardService(Arc<ShardProbe>);
+
+    impl HandlerService for ShardService {
+        type Item = ShardHandler;
+
+        fn get_message_handler(&self, _state: Option<ConnState>) -> Self::Item {
+            ShardHandler(self.0.clone())
+        }
+    }
+
+    struct ShardServer {
+        addr: SocketAddr,
+        probe: Arc<ShardProbe>,
+        _server: Arc<RpcServer<ShardService>>,
+    }
+
+    impl ShardServer {
+        fn start(conf: ServerConf) -> Self {
+            let probe = Arc::new(ShardProbe::default());
+            let addr = format!("127.0.0.1:{}", conf.port).parse().unwrap();
+            let server = Arc::new(RpcServer::new(conf, ShardService(probe.clone())));
+            let rt = server.clone_rt();
+            let mut listener = server.new_state_listener();
+            let running = server.clone();
+            rt.spawn(async move { running.run().await });
+            rt.block_on(listener.wait_startup()).unwrap();
+            Self {
+                addr,
+                probe,
+                _server: server,
+            }
+        }
+
+        fn connect(&self) -> TcpStream {
+            let stream = TcpStream::connect(self.addr).unwrap();
+            stream.set_read_timeout(Some(WAIT)).unwrap();
+            stream
+        }
+    }
+
+    #[test]
+    fn a_handled_request_never_reaches_the_runtime() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let server = ShardServer::start(compio_conf());
+        let mut first = server.connect();
+        let mut second = server.connect();
+
+        // Each connection keeps its own state on the shard thread.
+        let served = |client: &mut TcpStream| {
+            let response = call(client, &request(LOCAL, 1, b""));
+            let text = String::from_utf8(response.data.as_slice().to_vec()).unwrap();
+            let (thread, count) = text.split_once(' ').unwrap();
+            assert!(thread.starts_with("orpc-compio-"), "{thread}");
+            count.to_string()
+        };
+        assert_eq!(served(&mut first), "1");
+        assert_eq!(served(&mut first), "2");
+        assert_eq!(served(&mut second), "1");
+        assert_eq!(server.probe.forwarded.load(Ordering::SeqCst), 0);
+
+        // A given-back request owes no completion. Requests of one connection are
+        // served in order, so the earlier completions have run once it answers.
+        assert!(call(&mut first, &request(ECHO, 2, b"")).is_success());
+        assert!(call(&mut second, &request(ECHO, 2, b"")).is_success());
+        assert_eq!(server.probe.forwarded.load(Ordering::SeqCst), 2);
+        assert_eq!(*server.probe.completed.lock().unwrap(), [true; 3]);
+        assert!(server.probe.aborted.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn abandoned_pending_transaction_is_aborted_on_handler_error() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let server = ShardServer::start(compio_conf());
+        let mut client = server.connect();
+
+        let response = call(&mut client, &request(LOCAL_FAIL, 5, b""));
+        assert_eq!(response.req_id(), 5);
+        assert_eq!(response.response_status(), ResponseStatus::Error);
+        assert!(response.to_error_msg().contains("shard failure"));
+        assert!(call(&mut client, &request(ECHO, 6, b"")).is_success());
+
+        let aborted = server.probe.aborted.lock().unwrap();
+        assert_eq!(aborted.len(), 1);
+        assert_eq!(aborted[0].0, Some(5));
+        assert!(aborted[0].1.contains("shard failure"), "{}", aborted[0].1);
+        assert!(server.probe.completed.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_oversized_shard_response_is_aborted_not_completed() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let mut conf = compio_conf();
+        conf.compio.max_frame_size = 4096;
+        let server = ShardServer::start(conf);
+        let mut client = server.connect();
+
+        let response = call(&mut client, &request(LOCAL_BIG, 9, b""));
+        assert_eq!(response.response_status(), ResponseStatus::Error);
+        assert!(response.to_error_msg().contains("over the 4096 byte limit"));
+        assert!(call(&mut client, &request(ECHO, 10, b"")).is_success());
+
+        let aborted = server.probe.aborted.lock().unwrap();
+        assert_eq!(aborted.len(), 1);
+        assert_eq!(aborted[0].0, Some(9));
+        assert!(server.probe.completed.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failed_completion_closes_the_connection() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let server = ShardServer::start(compio_conf());
+        let mut client = server.connect();
+
+        assert!(call(&mut client, &request(REFUSE_COMPLETION, 1, b"")).is_success());
+
+        assert_closed(&mut client);
     }
 }
