@@ -769,6 +769,22 @@ impl MountTable {
         Ok(None)
     }
 
+    /// Look up a mount by its exact canonical Curvine path without matching ancestor prefixes.
+    pub fn get_mount_info_by_cv_path(&self, mount_path: &str) -> FsResult<Option<MountInfo>> {
+        let inner = self.snapshot.load();
+        let Some(id) = inner.mountpath2id.get(mount_path) else {
+            return Ok(None);
+        };
+        let Some(entry) = inner.mountid2entry.get(id) else {
+            return err_box!(
+                "mount table corrupt: path {} references missing mount id {}",
+                mount_path,
+                id
+            );
+        };
+        Ok(Some(entry.clone()))
+    }
+
     pub fn get_mount_info_by_id(&self, mount_id: u32) -> FsResult<MountInfo> {
         let inner = self.snapshot.load();
         let entry = match inner.mountid2entry.get(&mount_id) {

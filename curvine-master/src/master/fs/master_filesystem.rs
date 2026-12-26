@@ -11606,6 +11606,134 @@ mod tests {
         assert_eq!(found.cv_path, "/raw-ufs");
     }
 
+    #[test]
+    fn update_mount_requires_exact_canonical_mount_point() {
+        let fs = test_fs("mount-update-exact");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let opts = MountOptions::builder()
+            .ttl_ms(1000)
+            .add_property("s3.endpoint_url", "http://s3.example.com")
+            .add_property("s3.region_name", "us-east-1")
+            .add_property("s3.credentials.access", "access-v1")
+            .add_property("s3.credentials.secret", "secret-v1")
+            .build();
+
+        mount_manager
+            .mount(None, "/data", "s3://bucket/data", &opts)
+            .unwrap();
+        let source_id = mount_manager
+            .get_mount_info(&curvine_fs_api::Path::from_str("/data").unwrap())
+            .unwrap()
+            .unwrap()
+            .mount_id;
+        let view_opts = MountOptions::builder().ttl_ms(2000).build();
+        mount_manager
+            .bind_mount("/view", source_id, "", &view_opts)
+            .unwrap();
+
+        let mutate_source = MountOptions::builder()
+            .update(true)
+            .update_only_explicit()
+            .ttl_ms(9999)
+            .add_property("s3.credentials.access", "access-v2")
+            .build();
+
+        // A descendant path under a mount or bind view must not silently update the parent mount.
+        for child in ["/data/sub", "/data/a/b", "/view/sub"] {
+            let err = mount_manager
+                .mount(None, child, "", &mutate_source)
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("not found for update"),
+                "child {child}: {err}"
+            );
+        }
+
+        // Scheme-qualified URIs and dot segments are rejected just like add_mount and umount.
+        for bad in [
+            "s3://bucket/data",
+            "s3://bucket/data/sub",
+            "cv://cluster/data",
+            "/data/../data",
+            "/data/./sub",
+            "data",
+        ] {
+            assert!(
+                mount_manager.mount(None, bad, "", &mutate_source).is_err(),
+                "expected invalid cv_path {bad} to be rejected"
+            );
+        }
+
+        // Neither the source mount nor its bind view was mutated by any rejected call.
+        let data_before = mount_manager
+            .get_mount_info(&curvine_fs_api::Path::from_str("/data").unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(data_before.ttl_ms, 1000);
+        assert_eq!(
+            data_before
+                .properties
+                .get("s3.credentials.access")
+                .map(String::as_str),
+            Some("access-v1")
+        );
+        let view_before = mount_manager
+            .get_mount_info(&curvine_fs_api::Path::from_str("/view").unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(view_before.ttl_ms, 2000);
+        assert_eq!(
+            view_before
+                .properties
+                .get("s3.credentials.access")
+                .map(String::as_str),
+            Some("access-v1")
+        );
+
+        // Canonical spelling variants of the exact mount point still update the target mount
+        // and cascade credential updates to its bind view.
+        mount_manager
+            .mount(None, "//data/", "", &mutate_source)
+            .unwrap();
+        let data_after = mount_manager
+            .get_mount_info(&curvine_fs_api::Path::from_str("/data").unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(data_after.ttl_ms, 9999);
+        assert_eq!(
+            data_after
+                .properties
+                .get("s3.credentials.access")
+                .map(String::as_str),
+            Some("access-v2")
+        );
+        let view_after = mount_manager
+            .get_mount_info(&curvine_fs_api::Path::from_str("/view").unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            view_after
+                .properties
+                .get("s3.credentials.access")
+                .map(String::as_str),
+            Some("access-v2")
+        );
+
+        let mutate_view = MountOptions::builder()
+            .update(true)
+            .update_only_explicit()
+            .ttl_ms(3333)
+            .build();
+        mount_manager
+            .mount(None, "/view/", "", &mutate_view)
+            .unwrap();
+        let view_updated = mount_manager
+            .get_mount_info(&curvine_fs_api::Path::from_str("/view").unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(view_updated.ttl_ms, 3333);
+    }
+
     #[tokio::test]
     async fn mount_api_defaults_write_cache_by_mode() {
         let fs = test_fs("mount-api-defaults");
