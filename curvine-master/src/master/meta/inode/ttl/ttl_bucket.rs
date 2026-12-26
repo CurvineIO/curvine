@@ -269,7 +269,11 @@ impl TtlBucketList {
     }
 
     pub fn remove(&self, inode: &InodeView) -> bool {
-        self.state.lock().detach(inode.id())
+        self.remove_id(inode.id())
+    }
+
+    pub fn remove_id(&self, id: i64) -> bool {
+        self.state.lock().detach(id)
     }
 
     /// Reinsert a drained bucket after an interrupted cleanup pass (#1754).

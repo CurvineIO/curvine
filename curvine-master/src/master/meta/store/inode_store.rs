@@ -369,6 +369,12 @@ impl InodeStore {
         // The caller keeps the namespace stable until this batch commits.
         // Borrow nodes while walking instead of repeatedly cloning subtrees.
         stack.push_back((parent.id(), del_name, del));
+        // Multiple hard links of the same inode may live under the deleted
+        // subtree; share staged state across the batch so each link decrements
+        // from the updated nlink instead of re-reading the pre-batch value.
+        let mut staged: HashMap<i64, Option<InodeView>> = HashMap::new();
+        let mut ttl_removals = Vec::new();
+        let mut dir_ttl_removal_ids = Vec::new();
         let mut del_res = DeleteResult::new();
         let mut owner_removals = Vec::new();
         let mut deleted_files = 0i64;
@@ -381,7 +387,7 @@ impl InodeStore {
             match inode {
                 InodeView::Dir(dir) => {
                     batch.delete_inode(inode.id())?;
-                    self.ttl_bucket_list.remove(inode);
+                    dir_ttl_removal_ids.push(inode.id());
 
                     // Don't count root directory
                     if dir.id != ROOT_INODE_ID {
@@ -394,10 +400,12 @@ impl InodeStore {
 
                 _ => {
                     deleted_files += 1;
-                    let res = self.decrement_inode_nlink(
+                    let res = self.stage_decrement_nlink(
                         inode.id(),
                         ctime,
                         &mut batch,
+                        &mut staged,
+                        &mut ttl_removals,
                         &mut owner_removals,
                     )?;
                     del_res.inodes += res.inodes;
@@ -410,6 +418,12 @@ impl InodeStore {
         batch.commit()?;
         self.client_owners.remove_writers(&owner_removals);
 
+        for inode in &ttl_removals {
+            self.ttl_bucket_list.remove(inode);
+        }
+        for id in dir_ttl_removal_ids {
+            self.ttl_bucket_list.remove_id(id);
+        }
         if deleted_files > 0 {
             self.fs_stats.add_file_count(-deleted_files);
         }
@@ -707,15 +721,25 @@ impl InodeStore {
 
         // Decrement nlink count of the file being unlinked.
         // If nlink reaches 0 the inode is also deleted and del_res.blocks will be populated.
+        let mut ttl_removals = Vec::new();
         let mut owner_removals = Vec::new();
         let del_res = if let InodeView::File(_) = child {
-            self.decrement_inode_nlink(child.id(), ctime, &mut batch, &mut owner_removals)?
+            self.decrement_inode_nlink(
+                child.id(),
+                ctime,
+                &mut batch,
+                &mut ttl_removals,
+                &mut owner_removals,
+            )?
         } else {
             DeleteResult::new()
         };
 
         batch.commit()?;
         self.client_owners.remove_writers(&owner_removals);
+        for inode in &ttl_removals {
+            self.ttl_bucket_list.remove(inode);
+        }
 
         self.fs_stats.decrement_file_count();
 
@@ -748,12 +772,21 @@ impl InodeStore {
 
         // Decrement nlink count of the original inode.
         // If nlink reaches 0 the inode is also deleted and del_res.blocks will be populated.
+        let mut ttl_removals = Vec::new();
         let mut owner_removals = Vec::new();
-        let del_res =
-            self.decrement_inode_nlink(inode_id, ctime, &mut batch, &mut owner_removals)?;
+        let del_res = self.decrement_inode_nlink(
+            inode_id,
+            ctime,
+            &mut batch,
+            &mut ttl_removals,
+            &mut owner_removals,
+        )?;
 
         batch.commit()?;
         self.client_owners.remove_writers(&owner_removals);
+        for inode in &ttl_removals {
+            self.ttl_bucket_list.remove(inode);
+        }
 
         self.fs_stats.decrement_file_count();
 
@@ -766,23 +799,18 @@ impl InodeStore {
         inode_id: i64,
         ctime: i64,
         batch: &mut InodeWriteBatch<'_>,
+        ttl_removals: &mut Vec<InodeView>,
         owner_removals: &mut Vec<(String, i64)>,
     ) -> CommonResult<DeleteResult> {
         let mut staged = HashMap::new();
-        let mut ttl_removals = Vec::new();
-        let del_res = self.stage_decrement_nlink(
+        self.stage_decrement_nlink(
             inode_id,
             ctime,
             batch,
             &mut staged,
-            &mut ttl_removals,
+            ttl_removals,
             owner_removals,
-        )?;
-
-        for inode in &ttl_removals {
-            self.ttl_bucket_list.remove(inode);
-        }
-        Ok(del_res)
+        )
     }
 
     // Stages one nlink decrement, reading through `staged` so repeated names of
@@ -2210,6 +2238,109 @@ mod tests {
             m.values().map(|l| l.len() as i64 * 4).sum::<i64>()
         };
         assert_eq!(bytes(&release), bytes(&read), "empty entries free no bytes");
+        Ok(())
+    }
+
+    #[test]
+    fn apply_delete_reclaims_inode_when_directory_holds_all_hard_links() -> CommonResult<()> {
+        use crate::master::meta::feature::WriteFeature;
+        use crate::master::meta::BlockMeta;
+        use std::collections::HashSet;
+
+        let store = new_store("apply-delete-hardlinks-reclaim")?;
+        let root = FsDir::create_root();
+        let dir = InodeView::new_dir("dir".to_string(), InodeDir::new(7000, 1_000));
+
+        let mut file = InodeFile::new(7001, 1_000);
+        file.nlink = 2;
+        file.storage_policy.ttl_ms = 60_000;
+        file.storage_policy.ttl_action = curvine_model::TtlAction::Delete;
+        file.features.file_write = Some(WriteFeature {
+            clients: HashSet::from(["client-1".to_string()]),
+        });
+        let mut block = BlockMeta::new(101, 4096);
+        block.locs = Some(vec![BlockLocation::with_id(7)]);
+        file.blocks.push(block);
+        let file_view = InodeView::new_file("a".to_string(), file);
+
+        {
+            let mut batch = store.new_batch();
+            batch.write_inode(&root)?;
+            batch.write_inode(&dir)?;
+            batch.write_inode(&file_view)?;
+            batch.add_child(ROOT_INODE_ID, "dir", dir.id())?;
+            batch.add_child(dir.id(), "a", file_view.id())?;
+            batch.add_child(dir.id(), "b", file_view.id())?;
+            batch.commit()?;
+        }
+
+        let (_, restored_root) = store.create_tree()?;
+        assert_eq!(store.get_ttl_bucket_list().total_inodes(), 1);
+        assert_eq!(
+            store.get_client_owners("client-1")?,
+            vec![(OwnerKind::Writer, 7001)]
+        );
+
+        let restored_dir = restored_root.get_child("dir").expect("dir").clone();
+        let del_res = store.apply_delete(&restored_root, &restored_dir, "dir", 2_000)?;
+
+        assert_eq!(del_res.inodes, 1);
+        assert_eq!(del_res.bytes, 4096);
+        assert!(del_res.blocks.contains_key(&101));
+        assert!(store.get_inode(7001, None)?.is_none());
+        assert_eq!(store.get_ttl_bucket_list().total_inodes(), 0);
+        assert!(store.get_client_owners("client-1")?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn apply_delete_decrements_nlink_once_per_hard_link_in_subtree() -> CommonResult<()> {
+        use crate::master::meta::BlockMeta;
+
+        let store = new_store("apply-delete-hardlinks-partial")?;
+        let root = FsDir::create_root();
+        let dir = InodeView::new_dir("dir".to_string(), InodeDir::new(7100, 1_000));
+
+        let mut file = InodeFile::new(7101, 1_000);
+        file.nlink = 3;
+        file.storage_policy.ttl_ms = 60_000;
+        file.storage_policy.ttl_action = curvine_model::TtlAction::Delete;
+        let mut block = BlockMeta::new(102, 2048);
+        block.locs = Some(vec![BlockLocation::with_id(7)]);
+        file.blocks.push(block);
+        let file_view = InodeView::new_file("keep".to_string(), file);
+
+        {
+            let mut batch = store.new_batch();
+            batch.write_inode(&root)?;
+            batch.write_inode(&dir)?;
+            batch.write_inode(&file_view)?;
+            batch.add_child(ROOT_INODE_ID, "keep", file_view.id())?;
+            batch.add_child(ROOT_INODE_ID, "dir", dir.id())?;
+            batch.add_child(dir.id(), "a", file_view.id())?;
+            batch.add_child(dir.id(), "b", file_view.id())?;
+            batch.commit()?;
+        }
+
+        let (_, restored_root) = store.create_tree()?;
+        let restored_dir = restored_root.get_child("dir").expect("dir").clone();
+        let del_res = store.apply_delete(&restored_root, &restored_dir, "dir", 2_000)?;
+        assert_eq!(del_res.inodes, 0);
+        assert!(del_res.blocks.is_empty());
+
+        let remaining = store
+            .get_inode(7101, None)?
+            .expect("inode 7101 must survive while /keep still links to it");
+        assert_eq!(remaining.nlink()?, 1);
+        assert_eq!(store.get_ttl_bucket_list().total_inodes(), 1);
+
+        let keep = restored_root.get_child("keep").expect("keep").clone();
+        let del_res2 = store.apply_delete(&restored_root, &keep, "keep", 3_000)?;
+        assert_eq!(del_res2.inodes, 1);
+        assert_eq!(del_res2.bytes, 2048);
+        assert!(del_res2.blocks.contains_key(&102));
+        assert!(store.get_inode(7101, None)?.is_none());
+        assert_eq!(store.get_ttl_bucket_list().total_inodes(), 0);
         Ok(())
     }
 }
