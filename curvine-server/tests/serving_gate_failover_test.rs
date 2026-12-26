@@ -14,6 +14,9 @@
 
 #![cfg(target_os = "linux")]
 
+#[path = "common/master_leadership.rs"]
+mod master_leadership;
+
 #[path = "common/follower_daemon.rs"]
 mod daemon;
 
@@ -35,7 +38,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 fn cluster_config() -> (TestDirectory, Vec<ClusterConf>) {
-    let sockets: Vec<_> = (0..9)
+    let sockets: Vec<_> = (0..12)
         .map(|_| TcpListener::bind(("127.0.0.1", 0)).unwrap())
         .collect();
     let ports: Vec<_> = sockets
@@ -64,11 +67,14 @@ fn cluster_config() -> (TestDirectory, Vec<ClusterConf>) {
     base.journal.raft_tick_interval_ms = 100;
     base.journal.raft_heartbeat_tick = 1;
     base.journal.journal_addrs = (0..3)
-        .map(|i| RaftPeer::new(i as u64 + 1, "127.0.0.1", ports[3 * i + 2]))
+        .map(|i| {
+            RaftPeer::new(i as u64 + 1, "127.0.0.1", ports[4 * i + 2])
+                .with_snapshot_port(ports[4 * i + 3])
+        })
         .collect();
 
     base.client.master_addrs = (0..3)
-        .map(|i| InetAddr::new("127.0.0.1", ports[3 * i]))
+        .map(|i| InetAddr::new("127.0.0.1", ports[4 * i]))
         .collect();
     base.client.hostname = "127.0.0.1".to_string();
     base.client.io_threads = 1;
@@ -86,9 +92,10 @@ fn cluster_config() -> (TestDirectory, Vec<ClusterConf>) {
     let confs = (0..3)
         .map(|i| {
             let mut conf = base.clone();
-            conf.master.rpc_port = ports[3 * i];
-            conf.master.web_port = ports[3 * i + 1];
-            conf.journal.rpc_port = ports[3 * i + 2];
+            conf.master.rpc_port = ports[4 * i];
+            conf.master.web_port = ports[4 * i + 1];
+            conf.journal.rpc_port = ports[4 * i + 2];
+            conf.journal.snapshot_rpc_port = ports[4 * i + 3];
             conf.master.meta_dir = root
                 .0
                 .join(format!("meta-{i}"))
@@ -122,26 +129,6 @@ async fn wait_ready(fs: &CurvineFileSystem, daemons: &mut [Daemon]) {
         assert!(Instant::now() < deadline, "no elected master became ready");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-}
-
-async fn leader_index(confs: &[ClusterConf]) -> Option<usize> {
-    for (index, conf) in confs.iter().enumerate() {
-        let Ok(rpc) =
-            RpcClient::with_raw(&conf.client.master_addrs[index], &conf.client_rpc_conf()).await
-        else {
-            continue;
-        };
-        let request = MessageBuilder::new_rpc(RpcCode::GetFilesystemInfo)
-            .seq_id(INIT_SEQ_ID)
-            .proto_header(GetFilesystemInfoRequest::default())
-            .build();
-        if let Ok(response) = rpc.timeout_rpc(Duration::from_secs(2), request).await {
-            if response.is_success() {
-                return Some(index);
-            }
-        }
-    }
-    None
 }
 
 async fn status_with_retry(fs: &CurvineFileSystem, path: &Path) -> curvine_model::FileStatus {
@@ -216,7 +203,7 @@ fn abrupt_failover_during_writes_keeps_inode_ids_unique() {
         let leader_idx = {
             let deadline = Instant::now() + Duration::from_secs(30);
             loop {
-                if let Some(index) = leader_index(&confs).await {
+                if let Some(index) = master_leadership::leader_index(&confs).await {
                     break index;
                 }
                 assert!(Instant::now() < deadline, "no master reported leadership");
