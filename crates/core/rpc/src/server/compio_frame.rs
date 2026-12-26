@@ -1,0 +1,684 @@
+// Copyright 2025 OPPO.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! RPC framing over Compio's owned-buffer I/O.
+//!
+//! The wire format and the receive rules are those of `RpcFrame`: heartbeats
+//! are consumed here, and every other decoded message is stamped with its
+//! receipt time.
+
+use crate::message::{Message, HEAD_SIZE, MAX_FRAME_SIZE, PROTOCOL_USIZE};
+use bytes::BytesMut;
+use compio::buf::{BufResult, IntoInner, IoBuf, IoVectoredBuf};
+use compio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use curvine_io::{DataSlice, IOError, IOResult};
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ReceiveTimeoutKind {
+    Idle,
+    PartialFrame,
+}
+
+#[derive(Clone, Copy)]
+enum ReceiveState {
+    Waiting(Instant),
+    Reading(Instant),
+    Handling,
+}
+
+/// Per-connection receive progress shared by the reader and its watchdog.
+///
+/// The state is shard-local. It lets the watchdog tell an idle connection from
+/// a partially received frame without cancelling the read future: cancelling a
+/// completion read after it consumed bytes would desynchronize the stream, so
+/// an expired connection is shut down instead.
+#[derive(Clone)]
+pub(super) struct CompioReadProgress {
+    state: Rc<Cell<ReceiveState>>,
+    expired: Rc<Cell<bool>>,
+}
+
+impl CompioReadProgress {
+    pub(super) fn new() -> Self {
+        Self {
+            state: Rc::new(Cell::new(ReceiveState::Waiting(Instant::now()))),
+            expired: Rc::new(Cell::new(false)),
+        }
+    }
+
+    /// Record received bytes. The partial-frame deadline starts with the first
+    /// byte of a frame and covers the whole frame.
+    fn received(&self, timeout: Duration, close_idle: bool) {
+        let now = Instant::now();
+        match self.state.get() {
+            ReceiveState::Waiting(since) => {
+                if close_idle && now.duration_since(since) >= timeout {
+                    self.expired.set(true);
+                }
+                self.state.set(ReceiveState::Reading(now));
+            }
+            ReceiveState::Reading(since) if now.duration_since(since) >= timeout => {
+                self.expired.set(true);
+            }
+            ReceiveState::Reading(_) | ReceiveState::Handling => {}
+        }
+    }
+
+    fn handling(&self) {
+        self.state.set(ReceiveState::Handling);
+    }
+
+    fn next_frame(&self) {
+        self.state.set(ReceiveState::Waiting(Instant::now()));
+    }
+
+    pub(super) fn expire(&self) {
+        self.expired.set(true);
+    }
+
+    pub(super) fn is_expired(&self) -> bool {
+        self.expired.get()
+    }
+
+    /// The deadline that has passed, if any. A request being handled has none.
+    pub(super) fn timeout_kind(
+        &self,
+        timeout: Duration,
+        close_idle: bool,
+    ) -> Option<ReceiveTimeoutKind> {
+        let now = Instant::now();
+        match self.state.get() {
+            ReceiveState::Waiting(since) if close_idle && now.duration_since(since) >= timeout => {
+                Some(ReceiveTimeoutKind::Idle)
+            }
+            ReceiveState::Reading(since) if now.duration_since(since) >= timeout => {
+                Some(ReceiveTimeoutKind::PartialFrame)
+            }
+            ReceiveState::Waiting(_) | ReceiveState::Reading(_) | ReceiveState::Handling => None,
+        }
+    }
+}
+
+/// One encoded response, owned for the whole vectored write.
+///
+/// The protocol prefix has a fixed size and stays inline, so no allocation is
+/// made per response. The message owns header and payload until the write
+/// completes.
+struct CompioWriteBuffer {
+    protocol: [u8; PROTOCOL_USIZE],
+    message: Message,
+}
+
+impl IoVectoredBuf for CompioWriteBuffer {
+    #[allow(refining_impl_trait)]
+    fn iter_slice(&self) -> impl Iterator<Item = &[u8]> + '_ {
+        let header = self.message.header_bytes().unwrap_or_default();
+        let payload = self.message.data.as_slice();
+        std::iter::once(self.protocol.as_slice())
+            .chain((!header.is_empty()).then_some(header))
+            .chain((!payload.is_empty()).then_some(payload))
+    }
+}
+
+impl CompioWriteBuffer {
+    fn into_reusable_buffer(self) -> Option<BytesMut> {
+        match self.message.data {
+            DataSlice::Buffer(buffer) => Some(buffer),
+            _ => None,
+        }
+    }
+}
+
+/// RPC framing for one Compio TCP connection.
+///
+/// Responses must be memory backed. A file-backed payload is rejected rather
+/// than read with blocking I/O on the shard thread.
+pub(super) struct CompioRpcFrame {
+    max_frame_size: usize,
+}
+
+impl CompioRpcFrame {
+    pub(super) fn new(max_frame_size: usize) -> IOResult<Self> {
+        if max_frame_size < PROTOCOL_USIZE {
+            return Err(IOError::create(
+                "Compio RPC maximum frame is smaller than the protocol prefix",
+            ));
+        }
+        Ok(Self {
+            max_frame_size: max_frame_size.min(MAX_FRAME_SIZE as usize),
+        })
+    }
+
+    /// Read the next non-heartbeat message. `None` is a clean EOF between frames.
+    ///
+    /// EOF inside a frame is an error. After an error, or if this future is
+    /// dropped before it completes, the stream must be discarded.
+    pub(super) async fn read<R: AsyncRead>(
+        &self,
+        reader: &mut R,
+        progress: &CompioReadProgress,
+        timeout: Duration,
+        close_idle: bool,
+    ) -> IOResult<Option<Message>> {
+        progress.next_frame();
+        let waiting = progress.state.get();
+        loop {
+            let Some(mut message) = self
+                .read_frame(reader, progress, timeout, close_idle)
+                .await?
+            else {
+                return Ok(None);
+            };
+            if message.is_heartbeat() {
+                // As on the Tokio path, a heartbeat does not extend the idle deadline.
+                progress.state.set(waiting);
+                continue;
+            }
+            progress.handling();
+            message.set_time();
+            return Ok(Some(message));
+        }
+    }
+
+    async fn read_frame<R: AsyncRead>(
+        &self,
+        reader: &mut R,
+        progress: &CompioReadProgress,
+        timeout: Duration,
+        close_idle: bool,
+    ) -> IOResult<Option<Message>> {
+        let mut section = SectionReader {
+            reader,
+            progress,
+            timeout,
+            close_idle,
+        };
+
+        let Some(mut protocol) = section
+            .read_or_eof(PROTOCOL_USIZE, "Compio read RPC protocol")
+            .await?
+        else {
+            return Ok(None);
+        };
+        let (decoded, header_size, data_size) = Message::decode_protocol(&mut protocol)?;
+        let (header_size, data_size) = (header_size as usize, data_size as usize);
+        self.check_frame_size(HEAD_SIZE as usize + header_size + data_size)?;
+
+        let header = match header_size {
+            0 => None,
+            len => Some(section.read_exact(len, "Compio read RPC header").await?),
+        };
+        let data = match data_size {
+            0 => DataSlice::Empty,
+            len => DataSlice::Buffer(section.read_exact(len, "Compio read RPC payload").await?),
+        };
+        Ok(Some(Message::new(decoded, header, data)))
+    }
+
+    /// Write one response. The payload buffer is returned for reuse when it is
+    /// an owned `BytesMut`. After a write error the stream must be discarded.
+    pub(super) async fn write<W: AsyncWrite>(
+        &self,
+        writer: &mut W,
+        message: Message,
+    ) -> (IOResult<()>, Option<BytesMut>) {
+        let buffers = match self.write_buffer(message) {
+            Ok(buffers) => buffers,
+            Err(error) => return (Err(error), None),
+        };
+        let BufResult(result, buffers) = writer.write_vectored_all(buffers).await;
+        (
+            result.map_err(|error| IOError::with_msg(error, "Compio write RPC frame")),
+            buffers.into_reusable_buffer(),
+        )
+    }
+
+    fn write_buffer(&self, message: Message) -> IOResult<CompioWriteBuffer> {
+        if matches!(message.data, DataSlice::IOSlice(_)) {
+            return Err(IOError::create(
+                "Compio RPC framing does not support file-backed payloads",
+            ));
+        }
+        self.check_frame_size(HEAD_SIZE as usize + message.header_len() + message.data_len())?;
+
+        let mut protocol = [0; PROTOCOL_USIZE];
+        message.encode_protocol(protocol.as_mut_slice());
+        Ok(CompioWriteBuffer { protocol, message })
+    }
+
+    /// `declared_size` is the value of the frame's leading length field.
+    fn check_frame_size(&self, declared_size: usize) -> IOResult<()> {
+        if declared_size > self.max_frame_size {
+            return Err(IOError::create(format!(
+                "Compio RPC frame {declared_size} exceeds maximum {}",
+                self.max_frame_size
+            )));
+        }
+        Ok(())
+    }
+}
+
+struct SectionReader<'a, R> {
+    reader: &'a mut R,
+    progress: &'a CompioReadProgress,
+    timeout: Duration,
+    close_idle: bool,
+}
+
+impl<R: AsyncRead> SectionReader<'_, R> {
+    async fn read_exact(&mut self, len: usize, operation: &'static str) -> IOResult<BytesMut> {
+        match self.read_or_eof(len, operation).await? {
+            Some(buffer) => Ok(buffer),
+            None => Err(unexpected_eof(len, 0, operation)),
+        }
+    }
+
+    /// Read exactly `len` bytes. `None` means EOF before the first byte.
+    async fn read_or_eof(
+        &mut self,
+        len: usize,
+        operation: &'static str,
+    ) -> IOResult<Option<BytesMut>> {
+        let mut buffer = BytesMut::with_capacity(len);
+        while buffer.len() < len {
+            // The slice stops the read at `len` even if the allocation is larger.
+            let BufResult(result, returned) = self.reader.append(buffer.slice(..len)).await;
+            buffer = returned.into_inner();
+            match result {
+                Ok(0) if buffer.is_empty() => return Ok(None),
+                Ok(0) => return Err(unexpected_eof(len, buffer.len(), operation)),
+                Ok(_) => self.progress.received(self.timeout, self.close_idle),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(IOError::with_msg(error, operation)),
+            }
+        }
+        Ok(Some(buffer))
+    }
+}
+
+fn unexpected_eof(expected: usize, received: usize, operation: &'static str) -> IOError {
+    IOError::with_msg(
+        std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("failed to fill {expected}-byte frame section after {received} bytes"),
+        ),
+        operation,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CompioReadProgress, CompioRpcFrame, ReceiveTimeoutKind};
+    use crate::message::{Builder, Message, HEAD_SIZE, PROTOCOL_USIZE};
+    use bytes::BytesMut;
+    use compio::buf::{BufResult, IoBuf, IoBufMut, IoVectoredBuf};
+    use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+    use compio::net::{TcpListener, TcpStream};
+    use curvine_io::{DataSlice, IOResult};
+    use futures::executor::block_on;
+    use std::collections::VecDeque;
+    use std::time::Duration;
+
+    const TIMEOUT: Duration = Duration::from_secs(2);
+
+    /// Delivers scripted chunks, so framing is tested without a socket or a ring.
+    #[derive(Default)]
+    struct ScriptedReader {
+        chunks: VecDeque<(Duration, Vec<u8>)>,
+    }
+
+    impl ScriptedReader {
+        fn chunked(bytes: &[u8], size: usize) -> Self {
+            Self {
+                chunks: bytes
+                    .chunks(size)
+                    .map(|chunk| (Duration::ZERO, chunk.to_vec()))
+                    .collect(),
+            }
+        }
+
+        fn then_after(mut self, delay: Duration, bytes: Vec<u8>) -> Self {
+            self.chunks.push_back((delay, bytes));
+            self
+        }
+    }
+
+    impl AsyncRead for ScriptedReader {
+        async fn read<B: IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
+            let Some((delay, chunk)) = self.chunks.pop_front() else {
+                return BufResult(Ok(0), buf);
+            };
+            std::thread::sleep(delay);
+            let mut source = chunk.as_slice();
+            let BufResult(result, buf) = source.read(buf).await;
+            if !source.is_empty() {
+                self.chunks.push_front((Duration::ZERO, source.to_vec()));
+            }
+            BufResult(result, buf)
+        }
+    }
+
+    /// Accepts at most `limit` bytes per call to force partial writes.
+    struct ShortWriter {
+        limit: usize,
+        written: Vec<u8>,
+    }
+
+    impl AsyncWrite for ShortWriter {
+        async fn write<T: IoBuf>(&mut self, buf: T) -> BufResult<usize, T> {
+            let bytes = buf.as_init();
+            let len = bytes.len().min(self.limit);
+            self.written.extend_from_slice(&bytes[..len]);
+            BufResult(Ok(len), buf)
+        }
+
+        async fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        async fn shutdown(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn request(req_id: i64, header: &[u8], data: &[u8]) -> Message {
+        let data = if data.is_empty() {
+            DataSlice::Empty
+        } else {
+            DataSlice::Buffer(BytesMut::from(data))
+        };
+        let builder = Builder::new_rpc(7).req_id(req_id).seq_id(9).data(data);
+        if header.is_empty() {
+            builder.build()
+        } else {
+            builder.header(BytesMut::from(header)).build()
+        }
+    }
+
+    fn encode(message: &Message) -> Vec<u8> {
+        let mut encoded = BytesMut::new();
+        message.encode(&mut encoded).unwrap();
+        encoded.to_vec()
+    }
+
+    fn read<R: AsyncRead>(frame: &CompioRpcFrame, reader: &mut R) -> IOResult<Option<Message>> {
+        block_on(frame.read(reader, &CompioReadProgress::new(), TIMEOUT, false))
+    }
+
+    fn read_error<R: AsyncRead>(frame: &CompioRpcFrame, reader: &mut R) -> String {
+        read(frame, reader).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn fragmented_frame_is_reassembled_and_timestamped() {
+        let frame = CompioRpcFrame::new(1024).unwrap();
+        let bytes = encode(&request(42, b"header", &[0x5a; 100]));
+        let mut reader = ScriptedReader::chunked(&bytes, 3);
+        let progress = CompioReadProgress::new();
+
+        let message = block_on(frame.read(&mut reader, &progress, TIMEOUT, false))
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(message.req_id(), 42);
+        assert_eq!(message.seq_id(), 9);
+        assert_eq!(message.header_bytes().unwrap(), b"header");
+        assert_eq!(message.data.as_slice(), &[0x5a; 100]);
+        assert!(message.time.is_some());
+        assert!(!progress.is_expired());
+        assert_eq!(progress.timeout_kind(Duration::ZERO, true), None);
+    }
+
+    #[test]
+    fn back_to_back_frames_are_not_over_read() {
+        let frame = CompioRpcFrame::new(1024).unwrap();
+        let mut bytes = encode(&request(1, b"", b"first"));
+        bytes.extend(encode(&request(2, b"second-header", b"")));
+        let mut reader = bytes.as_slice();
+
+        let first = read(&frame, &mut reader).unwrap().unwrap();
+        assert_eq!(first.req_id(), 1);
+        assert!(first.header.is_none());
+        assert_eq!(first.data.as_slice(), b"first");
+        let second = read(&frame, &mut reader).unwrap().unwrap();
+        assert_eq!(second.req_id(), 2);
+        assert_eq!(second.header_bytes().unwrap(), b"second-header");
+        assert!(second.data.is_empty());
+        assert!(read(&frame, &mut reader).unwrap().is_none());
+    }
+
+    #[test]
+    fn heartbeats_are_consumed_by_the_codec() {
+        let frame = CompioRpcFrame::new(1024).unwrap();
+        let mut bytes = encode(&Message::heartbeat());
+        bytes.extend(encode(&Message::heartbeat()));
+        bytes.extend(encode(&request(3, b"", b"")));
+        bytes.extend(encode(&Message::heartbeat()));
+        let mut reader = bytes.as_slice();
+
+        assert_eq!(read(&frame, &mut reader).unwrap().unwrap().req_id(), 3);
+        assert!(read(&frame, &mut reader).unwrap().is_none());
+    }
+
+    #[test]
+    fn heartbeat_does_not_extend_the_idle_deadline() {
+        let frame = CompioRpcFrame::new(1024).unwrap();
+        let delay = Duration::from_millis(120);
+        let mut reader = ScriptedReader::default()
+            .then_after(delay, encode(&Message::heartbeat()))
+            .then_after(delay, encode(&request(4, b"", b"")));
+        let progress = CompioReadProgress::new();
+
+        block_on(frame.read(&mut reader, &progress, Duration::from_millis(200), true))
+            .unwrap()
+            .unwrap();
+
+        assert!(progress.is_expired());
+    }
+
+    #[test]
+    fn eof_inside_a_frame_is_an_error() {
+        let frame = CompioRpcFrame::new(1024).unwrap();
+        let bytes = encode(&request(1, b"header", b"payload"));
+        for (len, section) in [
+            (1, "protocol"),
+            (PROTOCOL_USIZE, "header"),
+            (PROTOCOL_USIZE + 6, "payload"),
+            (bytes.len() - 1, "payload"),
+        ] {
+            let error = read_error(&frame, &mut &bytes[..len]);
+            assert!(error.contains(section), "{len}: {error}");
+            assert!(error.contains("failed to fill"), "{len}: {error}");
+        }
+    }
+
+    #[test]
+    fn inbound_frame_limit_matches_the_declared_length_boundary() {
+        let frame = CompioRpcFrame::new(1024).unwrap();
+        let body = 1024 - HEAD_SIZE as usize;
+        let at_limit = encode(&request(1, b"", &vec![1; body]));
+        assert!(read(&frame, &mut at_limit.as_slice()).unwrap().is_some());
+
+        let over_limit = encode(&request(1, b"", &vec![1; body + 1]));
+        // Only the prefix is offered: rejection must precede the body.
+        let error = read_error(&frame, &mut &over_limit[..PROTOCOL_USIZE]);
+        assert!(error.contains("exceeds maximum"), "{error}");
+    }
+
+    #[test]
+    fn invalid_declared_lengths_are_rejected() {
+        let frame = CompioRpcFrame::new(1024).unwrap();
+        for (total, header) in [(HEAD_SIZE, -1), (HEAD_SIZE - 1, 0), (-1, 0)] {
+            let mut prefix = encode(&request(1, b"", b""));
+            prefix[..4].copy_from_slice(&total.to_be_bytes());
+            prefix[4..8].copy_from_slice(&i32::to_be_bytes(header));
+            assert!(read(&frame, &mut prefix.as_slice()).is_err());
+        }
+    }
+
+    #[test]
+    fn response_survives_partial_vectored_writes() {
+        let frame = CompioRpcFrame::new(1024).unwrap();
+        let expected = encode(&request(5, b"header", b"payload"));
+        for limit in [1, 5, PROTOCOL_USIZE, PROTOCOL_USIZE + 1] {
+            let mut writer = ShortWriter {
+                limit,
+                written: Vec::new(),
+            };
+            let (result, _) = block_on(frame.write(&mut writer, request(5, b"header", b"payload")));
+            result.unwrap();
+            assert_eq!(writer.written, expected, "limit {limit}");
+        }
+    }
+
+    #[test]
+    fn write_returns_payload_buffer_without_copying() {
+        let frame = CompioRpcFrame::new(1024).unwrap();
+        let message = request(1, b"header", b"payload");
+        let payload_ptr = message.data.as_slice().as_ptr();
+        let mut writer = ShortWriter {
+            limit: usize::MAX,
+            written: Vec::new(),
+        };
+
+        let (result, buffer) = block_on(frame.write(&mut writer, message));
+
+        result.unwrap();
+        assert_eq!(buffer.unwrap().as_ptr(), payload_ptr);
+    }
+
+    #[test]
+    fn write_buffer_sends_header_and_payload_in_place() {
+        let frame = CompioRpcFrame::new(1024).unwrap();
+        for data in [
+            DataSlice::Buffer(BytesMut::from(&b"payload"[..])),
+            DataSlice::mem_slice(b"payload"),
+        ] {
+            let message = Builder::new_rpc(1)
+                .header(BytesMut::from(&b"header"[..]))
+                .data(data)
+                .build();
+            let header_ptr = message.header_bytes().unwrap().as_ptr();
+            let payload_ptr = message.data.as_slice().as_ptr();
+
+            let buffer = frame.write_buffer(message).unwrap();
+            let segments: Vec<&[u8]> = buffer.iter_slice().collect();
+
+            assert_eq!(segments.len(), 3);
+            assert_eq!(segments[1].as_ptr(), header_ptr);
+            assert_eq!(segments[2].as_ptr(), payload_ptr);
+        }
+    }
+
+    #[test]
+    fn outbound_frame_limit_matches_the_declared_length_boundary() {
+        let frame = CompioRpcFrame::new(1024).unwrap();
+        let body = 1024 - HEAD_SIZE as usize;
+        assert!(frame.write_buffer(request(1, b"", &vec![1; body])).is_ok());
+        assert!(frame
+            .write_buffer(request(1, b"", &vec![1; body + 1]))
+            .is_err());
+    }
+
+    #[test]
+    fn file_backed_response_is_rejected() {
+        let frame = CompioRpcFrame::new(1024).unwrap();
+        let message = Builder::new_rpc(1)
+            .data(DataSlice::IOSlice(curvine_sys::RawIOSlice::new(0, None, 1)))
+            .build();
+        assert!(frame.write_buffer(message).is_err());
+    }
+
+    #[test]
+    fn late_idle_read_completion_expires_before_handling() {
+        let progress = CompioReadProgress::new();
+        progress.received(Duration::ZERO, true);
+        progress.handling();
+        assert!(progress.is_expired());
+    }
+
+    #[test]
+    fn first_byte_starts_the_partial_frame_deadline() {
+        let progress = CompioReadProgress::new();
+        assert_eq!(progress.timeout_kind(Duration::ZERO, false), None);
+        assert_eq!(
+            progress.timeout_kind(Duration::ZERO, true),
+            Some(ReceiveTimeoutKind::Idle)
+        );
+
+        progress.received(Duration::ZERO, false);
+        assert!(!progress.is_expired());
+        assert_eq!(
+            progress.timeout_kind(Duration::ZERO, false),
+            Some(ReceiveTimeoutKind::PartialFrame)
+        );
+
+        progress.received(Duration::ZERO, false);
+        assert!(progress.is_expired());
+    }
+
+    #[test]
+    fn watchdog_expiry_is_visible_to_every_clone() {
+        let progress = CompioReadProgress::new();
+        let watchdog = progress.clone();
+        assert!(!progress.is_expired());
+        watchdog.expire();
+        assert!(progress.is_expired());
+    }
+
+    /// Exercises the codec on a real ring; needs io_uring.
+    #[test]
+    fn large_frame_round_trips_over_tcp() {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let address = listener.local_addr().unwrap();
+            let (client, (server, _)) =
+                futures::try_join!(TcpStream::connect(address), listener.accept()).unwrap();
+            let (mut client_rx, mut client_tx) = client.into_split();
+            let (mut server_rx, mut server_tx) = server.into_split();
+            let frame = CompioRpcFrame::new(8 * 1024 * 1024).unwrap();
+            let payload = vec![0x5a; 4 * 1024 * 1024];
+            let mut encoded = encode(&request(42, b"header", &payload));
+            let rest = encoded.split_off(17);
+            let progress = CompioReadProgress::new();
+
+            let send = async {
+                client_tx.write_all(encoded).await.0.unwrap();
+                client_tx.write_all(rest).await.0.unwrap();
+            };
+            let (received, ()) =
+                futures::join!(frame.read(&mut server_rx, &progress, TIMEOUT, false), send);
+            let received = received.unwrap().unwrap();
+            assert_eq!(received.data.as_slice(), payload);
+
+            let response =
+                received.success_with_data(None, DataSlice::Buffer(BytesMut::from(&payload[..])));
+            let response_progress = CompioReadProgress::new();
+            let ((written, _), echoed) = futures::join!(
+                frame.write(&mut server_tx, response),
+                frame.read(&mut client_rx, &response_progress, TIMEOUT, false)
+            );
+            written.unwrap();
+            let echoed = echoed.unwrap().unwrap();
+            assert_eq!(echoed.req_id(), 42);
+            assert!(echoed.is_success());
+            assert_eq!(echoed.data.as_slice(), payload);
+        });
+    }
+}
