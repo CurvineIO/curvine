@@ -1,0 +1,151 @@
+// Copyright 2025 OPPO.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use crate::message::{MAX_FRAME_SIZE, PROTOCOL_USIZE};
+use curvine_io::IOResult;
+use serde::{Deserialize, Serialize};
+
+/// Settings of the Compio (io_uring) transport.
+///
+/// They are read only when the network backend is `compio`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CompioConf {
+    /// CPUs that own one shard each. When empty, `shards` CPUs are taken from
+    /// the process affinity mask.
+    pub cpus: Vec<usize>,
+    /// Number of shards when `cpus` is empty.
+    pub shards: usize,
+    /// Capacity of each shard's command queue.
+    pub command_capacity: usize,
+    /// Submission queue entries of each shard's ring.
+    pub ring_capacity: u32,
+    /// Tasks a shard runs between two ring polls.
+    pub event_interval: usize,
+    pub max_connections_per_shard: usize,
+    /// Largest RPC frame a shard accepts, in bytes.
+    pub max_frame_size: usize,
+}
+
+impl Default for CompioConf {
+    fn default() -> Self {
+        Self {
+            cpus: Vec::new(),
+            shards: 1,
+            command_capacity: 1024,
+            ring_capacity: 4096,
+            event_interval: 128,
+            max_connections_per_shard: 1024,
+            max_frame_size: MAX_FRAME_SIZE as usize,
+        }
+    }
+}
+
+impl CompioConf {
+    /// Number of shards these settings ask for.
+    pub fn shard_count(&self) -> usize {
+        if self.cpus.is_empty() {
+            self.shards
+        } else {
+            self.cpus.len()
+        }
+    }
+
+    pub fn validate(&self) -> IOResult<()> {
+        if self.shard_count() == 0 {
+            return err_box!("compio.shards must be greater than zero when compio.cpus is empty");
+        }
+        for (name, value) in [
+            ("compio.command_capacity", self.command_capacity),
+            ("compio.ring_capacity", self.ring_capacity as usize),
+            ("compio.event_interval", self.event_interval),
+            (
+                "compio.max_connections_per_shard",
+                self.max_connections_per_shard,
+            ),
+        ] {
+            if value == 0 {
+                return err_box!("{} must be greater than zero", name);
+            }
+        }
+        if !(PROTOCOL_USIZE..=MAX_FRAME_SIZE as usize).contains(&self.max_frame_size) {
+            return err_box!(
+                "compio.max_frame_size must be between {} and {}",
+                PROTOCOL_USIZE,
+                MAX_FRAME_SIZE
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CompioConf;
+    use crate::message::{MAX_FRAME_SIZE, PROTOCOL_USIZE};
+
+    fn error(conf: &CompioConf) -> String {
+        conf.validate().unwrap_err().to_string()
+    }
+
+    #[test]
+    fn defaults_are_valid() {
+        CompioConf::default().validate().unwrap();
+    }
+
+    #[test]
+    fn explicit_cpus_determine_the_shard_count() {
+        let mut conf = CompioConf {
+            shards: 0,
+            ..Default::default()
+        };
+        assert_eq!(conf.shard_count(), 0);
+        assert!(error(&conf).contains("compio.shards"));
+
+        conf.cpus = vec![2, 4];
+        assert_eq!(conf.shard_count(), 2);
+        conf.validate().unwrap();
+    }
+
+    #[test]
+    fn limits_must_be_positive() {
+        type SetZero = fn(&mut CompioConf);
+        let cases: [(&str, SetZero); 4] = [
+            ("compio.command_capacity", |c| c.command_capacity = 0),
+            ("compio.ring_capacity", |c| c.ring_capacity = 0),
+            ("compio.event_interval", |c| c.event_interval = 0),
+            ("compio.max_connections_per_shard", |c| {
+                c.max_connections_per_shard = 0
+            }),
+        ];
+        for (name, zero) in cases {
+            let mut conf = CompioConf::default();
+            zero(&mut conf);
+            assert!(error(&conf).contains(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn frame_size_stays_within_protocol_bounds() {
+        let mut conf = CompioConf::default();
+        for valid in [PROTOCOL_USIZE, MAX_FRAME_SIZE as usize] {
+            conf.max_frame_size = valid;
+            conf.validate().unwrap();
+        }
+        for invalid in [PROTOCOL_USIZE - 1, MAX_FRAME_SIZE as usize + 1] {
+            conf.max_frame_size = invalid;
+            assert!(error(&conf).contains("compio.max_frame_size"));
+        }
+    }
+}
