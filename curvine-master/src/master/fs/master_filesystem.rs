@@ -2165,14 +2165,18 @@ impl MasterFilesystem {
     ///
     /// A live registration the creator still owns always may, and a live
     /// hand-off never may. A block with no registration at all (its entry
-    /// expired, or the block was never registered) also may: nothing can
-    /// release it later, and refusing would let the resize extend an empty
-    /// tail no worker ever wrote. The inode still refuses a block that holds
-    /// data or is not the tail, so the release stays a no-op there.
-    fn release_may_apply(&self, block_id: i64) -> bool {
+    /// expired, or the registry was lost with the previous master: it is not
+    /// journaled) may only while `single_writer` holds: the file's journaled
+    /// writer list is what survives a restart, and a block another writer is
+    /// still filling must not be dropped even when its marker is gone.
+    /// Refusing a release that nothing could ever apply again would leave the
+    /// untouched tail for the resize to extend into a hole, which is why the
+    /// single-writer case still releases it. The inode refuses a block that
+    /// holds data or is not the tail, so the release stays a no-op there.
+    fn release_may_apply(&self, block_id: i64, single_writer: bool) -> bool {
         match self.pre_alloc.lock().get(&block_id) {
             Some(entry) => !entry.transferred,
-            None => true,
+            None => single_writer,
         }
     }
 
@@ -2265,7 +2269,11 @@ impl MasterFilesystem {
         // the fs_mode export selects its UFS target from the journaled path.
         let canonical_path = fs_dir.get_inode_path(inode.id())?;
         let file = inode.as_file_ref()?;
-        self.forget_pre_alloc(commit_blocks.iter().map(|v| v.block_id));
+        // Retired once the request that commits them has been applied: an
+        // AddBlock that fails must leave the entries alone, or a block that is
+        // still empty (and may belong to another writer) would lose its
+        // registration and become releasable.
+        let commit_ids: Vec<i64> = commit_blocks.iter().map(|v| v.block_id).collect();
 
         // File allows concurrent writes, 'previous' is the previous block,
         // need to check if the next block has already been allocated。
@@ -2301,6 +2309,7 @@ impl MasterFilesystem {
             file_len,
         )?;
         self.record_deferred_under_replicated(inode_id, deferred);
+        self.forget_pre_alloc(commit_ids);
         Ok(located)
     }
 
@@ -2457,9 +2466,10 @@ impl MasterFilesystem {
         // creator still owns, or a block no registration covers any more (see
         // `release_may_apply`). Checked under `fs_dir`, which also serialises
         // the hand-offs in AddBlock/AssignWorker that mark the transfer.
+        let single_writer = inode.as_file_ref()?.writer_clients().len() <= 1;
         let release_block_id = options
             .release_block_id
-            .filter(|id| self.release_may_apply(*id));
+            .filter(|id| self.release_may_apply(*id, single_writer));
         let released = fs_dir.complete_file(
             path,
             &mut inode,
@@ -2500,7 +2510,17 @@ impl MasterFilesystem {
             let entry = self.pre_alloc.lock().remove(&b.id)?;
             Some((b.id, entry))
         });
-        self.forget_pre_alloc(committed);
+        // A file with no writer left retires every registration it still lists:
+        // the blocks are committed, so a later release is a no-op, and a
+        // hand-off marker has nothing left to protect. Without this, markers
+        // left by writers that closed without committing accumulate until the
+        // registry prune walks the whole map under the namespace write lock.
+        let writer_left = inode.as_file_ref()?.writer_clients();
+        let mut retired = committed;
+        if file_completed || writer_left.is_empty() {
+            retired.extend(inode.as_file_ref()?.block_ids());
+        }
+        self.forget_pre_alloc(retired);
 
         let res = if options.only_flush && options.return_file_blocks {
             (|| {
@@ -4754,6 +4774,7 @@ impl MasterFilesystem {
             let file = inode.as_file_ref()?;
             Self::validate_alloc_capacity(file.len, file.replicas, &opts, available)?;
             self.invalidate_cache_completion(file);
+            let single_writer = file.writer_clients().len() <= 1;
             let inode_id = inode.id();
             // Journal the canonical source path: replay selects the UFS target
             // from it, and a view alias would resolve to the view (or to
@@ -4761,7 +4782,7 @@ impl MasterFilesystem {
             let canonical_path = fs_dir.get_inode_path(inode_id)?;
             // Release only what no other writer holds, exactly like
             // CompleteFile's release_block_id (see `release_may_apply`).
-            let release = release_block_id.filter(|id| self.release_may_apply(*id));
+            let release = release_block_id.filter(|id| self.release_may_apply(*id, single_writer));
             let (del_res, released) =
                 fs_dir.resize_inode(&canonical_path, &mut inode, opts, release)?;
             let release_applied = release_block_id.map(|_| released.is_some());
@@ -11258,6 +11279,145 @@ mod tests {
             "the untouched tail must be replaced, not extended"
         );
         assert!(blocks.block_locs[0].block.alloc_opts.is_some());
+    }
+
+    // The registry is not journaled, so a restart loses the hand-off marker. A
+    // block another writer still holds must survive that: the file's writer
+    // list is journaled, and it is what tells a lost marker from a block nobody
+    // else is filling.
+    #[test]
+    fn resize_keeps_a_block_another_writer_holds_after_a_registry_restart() {
+        let fs = first_block_fs("first-block-registry-restart");
+        let status = fs.create("/a.log", true).unwrap();
+        let first = fs
+            .alloc_first_block("/a.log", status.id, ClientAddress::default())
+            .unwrap();
+
+        // A second writer opens the file for writing, so the block is no longer
+        // the creator's alone.
+        let mut open_opts = CreateFileOpts::with_create(false);
+        open_opts.client_name = "second-writer".to_string();
+        fs.open_file("/a.log", open_opts, OpenFlags::new_write_only())
+            .unwrap();
+
+        // What a master restart does: the registry starts empty.
+        fs.pre_alloc.lock().clear();
+
+        let (blocks, applied) = fs
+            .resize_by_id_release_outcome(
+                "/a.log",
+                Some(status.id),
+                FileAllocOpts::with_truncate(status.block_size),
+                Some(first.block.id),
+            )
+            .unwrap();
+
+        assert_eq!(applied, Some(false), "another writer holds the block");
+        assert_eq!(blocks.block_locs[0].block.id, first.block.id);
+        let fs_dir = fs.fs_dir.read();
+        let inode = MasterFilesystem::resolve_file_inode(&fs_dir, "/a.log", None).unwrap();
+        assert_eq!(
+            inode.as_file_ref().unwrap().block_ids(),
+            vec![first.block.id],
+            "the block another writer fills must stay in the file"
+        );
+    }
+
+    // AddBlock retires the registrations of the blocks it commits only once the
+    // request has been applied: a failed allocation must not turn a still-empty
+    // (possibly transferred) block into a releasable one.
+    #[test]
+    fn failed_add_block_keeps_the_committed_registrations() {
+        let fs = test_fs("add-block-failed-keeps-prealloc");
+        let block_id = 7 << 24;
+        fs.register_pre_alloc(
+            block_id,
+            PreAllocBlock {
+                stamps: vec![],
+                alloc_ms: LocalTime::mills(),
+                transferred: false,
+            },
+        );
+        let status = fs.create("/a.log", true).unwrap();
+
+        // No live worker, so the block allocation fails after the commits were
+        // taken in.
+        let err = fs
+            .add_block(
+                "/a.log",
+                Some(status.id),
+                ClientAddress::default(),
+                vec![CommitBlock {
+                    block_id,
+                    block_len: 1,
+                    locations: vec![],
+                }],
+                vec![],
+                0,
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, FsError::NoAvailableWorker(_)) || err.to_string().contains("worker"),
+            "expected a worker failure, got {err:?}"
+        );
+        assert!(
+            fs.has_pre_alloc(block_id),
+            "a rejected AddBlock must keep the registration"
+        );
+    }
+
+    // A completed file retires the registrations it still lists, so markers of
+    // writers that closed without committing cannot pile up until the registry
+    // prune walks the whole map.
+    #[test]
+    fn completing_a_file_retires_its_transferred_registrations() {
+        let fs = first_block_fs("first-block-complete-retires");
+        let status = fs.create("/a.log", true).unwrap();
+        let first = fs
+            .alloc_first_block("/a.log", status.id, ClientAddress::default())
+            .unwrap();
+
+        let mut open_opts = CreateFileOpts::with_create(false);
+        open_opts.client_name = "second-writer".to_string();
+        fs.open_file("/a.log", open_opts, OpenFlags::new_write_only())
+            .unwrap();
+        assert!(
+            fs.pre_alloc.lock().contains_key(&first.block.id),
+            "the hand-off is still tracked"
+        );
+
+        // Both writers close without committing anything; the last one leaves
+        // no writer on the file.
+        fs.complete_file_with_opts(
+            "/a.log",
+            Some(status.id),
+            0,
+            vec![],
+            "second-writer",
+            close_opts(None),
+            None,
+        )
+        .unwrap();
+        assert!(
+            fs.pre_alloc.lock().contains_key(&first.block.id),
+            "a writer still holds the file"
+        );
+        fs.complete_file_with_opts(
+            "/a.log",
+            Some(status.id),
+            0,
+            vec![],
+            "",
+            close_opts(None),
+            None,
+        )
+        .unwrap();
+
+        assert!(
+            !fs.pre_alloc.lock().contains_key(&first.block.id),
+            "a file with no writer left retires its registrations"
+        );
     }
 
     // A rejected resize must leave the releasable block in place, so a retry can
