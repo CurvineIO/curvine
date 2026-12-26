@@ -173,10 +173,10 @@ pub struct EvictStats {
     pub batches: Vec<usize>,
 }
 
-/// Test seam: replaces the backend stat, so a test can reject a stale path the
-/// way a master without it would.
+/// Test seam: replaces the backend stat, so a test can answer a stale path the
+/// way a master would: reject it, or report the inode that now holds it.
 #[cfg(test)]
-type StatErrorSeam = Arc<dyn Fn(&Path) -> FsError + Send + Sync>;
+type StatSeam = Arc<dyn Fn(&Path) -> FsResult<FileStatus> + Send + Sync>;
 
 pub struct NodeState {
     dir_tree: DirTreeLock,
@@ -192,11 +192,11 @@ pub struct NodeState {
     export_resolver: Arc<dyn ExportResolver>,
     export_scope: OnceCell<ExportScope>,
     export_handle_cache: std::sync::Mutex<ExportHandleCache>,
-    /// Test seam: answer every backend stat with the error this returns, so a
-    /// test can reject a stale path the way a master without it would. See
+    /// Test seam: answer every backend stat with what this returns, so a test
+    /// can answer a stale path the way a master would. See
     /// [`Self::backend_status`].
     #[cfg(test)]
-    stat_error_seam: Option<StatErrorSeam>,
+    stat_seam: Option<StatSeam>,
 }
 
 impl NodeState {
@@ -218,7 +218,7 @@ impl NodeState {
             export_scope: OnceCell::new(),
             export_handle_cache: std::sync::Mutex::new(ExportHandleCache::default()),
             #[cfg(test)]
-            stat_error_seam: None,
+            stat_seam: None,
             fs,
             conf,
             enable_meta_cache,
@@ -1562,24 +1562,26 @@ impl NodeState {
             && matches!(err, FsError::FileNotFound(_) | FsError::NameTooLong(_))
     }
 
-    /// Test seam: make every backend stat fail with what `seam` returns.
+    /// Test seam: answer every backend stat with what `seam` returns.
     ///
-    /// The export fallback only fires on a real `NotFound` from the master, which
-    /// a unit test cannot produce: `NodeState` holds a concrete
-    /// `UnifiedFileSystem` and the tests run without a master. With this seam
-    /// `fs_stat` and `fs_stat_guarded` can be driven down the missing-path branch,
-    /// so removing either fall-through fails a test.
+    /// The export fallbacks only fire on what a real master answers for a stale
+    /// path: `NotFound` once the name moved, or the status of another inode once
+    /// the name was replaced. A unit test cannot produce either: `NodeState`
+    /// holds a concrete `UnifiedFileSystem` and the tests run without a master.
+    /// With this seam `fs_stat` and `fs_stat_guarded` can be driven down the
+    /// missing-path and the identity-mismatch branches, so removing any of the
+    /// four `export_status_by_id` call sites fails a test.
     #[cfg(test)]
-    pub(crate) fn with_stat_error_seam(mut self, seam: StatErrorSeam) -> Self {
-        self.stat_error_seam = Some(seam);
+    pub(crate) fn with_stat_seam(mut self, seam: StatSeam) -> Self {
+        self.stat_seam = Some(seam);
         self
     }
 
     /// The backend stat shared by the two export stat paths.
     async fn backend_status(&self, path: &Path) -> FsResult<FileStatus> {
         #[cfg(test)]
-        if let Some(seam) = &self.stat_error_seam {
-            return Err(seam(path));
+        if let Some(seam) = &self.stat_seam {
+            return seam(path);
         }
         self.fs.get_status(path).await
     }
@@ -4347,6 +4349,17 @@ mod test {
     where
         F: Fn(&Path) -> FsError + Send + Sync + 'static,
     {
+        export_stat_seam_state_answering(rt, move |path: &Path| Err(err(path)))
+    }
+
+    /// The seeded state with every backend stat answered by `answer`.
+    fn export_stat_seam_state_answering<F>(
+        rt: &Arc<AsyncRuntime>,
+        answer: F,
+    ) -> (NodeState, Arc<CannedResolver>)
+    where
+        F: Fn(&Path) -> FsResult<FileStatus> + Send + Sync + 'static,
+    {
         let mut conf = export_mode_conf();
         // The cached path has to be read again for the missing-path branch. The
         // window is zeroed rather than the cache disabled, because a disabled
@@ -4358,7 +4371,7 @@ mod test {
             chain[3] = export_file("renamed.bin", 40);
             Ok(chain)
         });
-        let state = state.with_stat_error_seam(Arc::new(err));
+        let state = state.with_stat_seam(Arc::new(answer));
         state
             .dir_write()
             .graft_export_chain(&export_chain())
@@ -4400,6 +4413,45 @@ mod test {
                 1,
                 "the missing name is proved by id"
             );
+            assert_eq!(state.get_path(40).unwrap().path(), "/a/b/renamed.bin");
+        });
+    }
+
+    /// A rename-over by another client: the cached path still exists but now
+    /// names another inode (41), so the backend answers it with that inode's
+    /// status. The stat has to prove the handle's inode by id instead of
+    /// failing with `EIO`. Deleting either identity-mismatch call site fails
+    /// one of these tests.
+    fn export_stat_replaced_path_state(rt: &Arc<AsyncRuntime>) -> (NodeState, Arc<CannedResolver>) {
+        export_stat_seam_state_answering(rt, |_path: &Path| Ok(export_file("leaf.bin", 41)))
+    }
+
+    #[test]
+    fn export_stat_proves_an_inode_whose_path_now_names_another() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let (state, resolver) = export_stat_replaced_path_state(&rt);
+            let status = state
+                .fs_stat(40, None)
+                .await
+                .expect("a replaced path is proved by id, not EIO");
+            assert_eq!(status.id, 40, "the handle's inode, not the occupant");
+            assert_eq!(resolver.asked().len(), 1, "the mismatch is proved by id");
+            assert_eq!(state.get_path(40).unwrap().path(), "/a/b/renamed.bin");
+        });
+    }
+
+    #[test]
+    fn export_stat_guarded_proves_an_inode_whose_path_now_names_another() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let (state, resolver) = export_stat_replaced_path_state(&rt);
+            let status = state
+                .fs_stat_guarded(40)
+                .await
+                .expect("a replaced path is proved by id, not EIO");
+            assert_eq!(status.id, 40, "the handle's inode, not the occupant");
+            assert_eq!(resolver.asked().len(), 1, "the mismatch is proved by id");
             assert_eq!(state.get_path(40).unwrap().path(), "/a/b/renamed.bin");
         });
     }

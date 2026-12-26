@@ -2308,7 +2308,7 @@ mod test {
 #[cfg(test)]
 mod preview_tests {
     use super::DirTree;
-    use crate::FUSE_ROOT_ID;
+    use crate::{FuseResult, FUSE_ROOT_ID};
     use curvine_config::FuseConf;
     use curvine_model::FileStatus;
 
@@ -2375,12 +2375,46 @@ mod preview_tests {
     /// holds instead of refusing it as "invented".
     #[test]
     fn export_lookup_adopts_a_replacement_whose_inode_is_already_cached() {
+        let mut tree = warm_dst_and_src();
+
+        // Another client renames src over dst; the master answers dst -> 101.
+        let moved = FileStatus::with_name(101, "dst".to_string(), false);
+        tree.preview_lookup_status(FUSE_ROOT_ID, "dst", &moved)
+            .expect("a cached backend id is a usable node id");
+
+        let adopted = tree
+            .lookup(FUSE_ROOT_ID, "dst", moved, true)
+            .map(|inode| inode.ino)
+            .unwrap();
+        assert_eq!(adopted, 101);
+        assert_eq!(tree.get_ino(FUSE_ROOT_ID, Some("dst")), Some(101));
+        assert_eq!(tree.get_inode(101, None).unwrap().name, "dst");
+        assert_replaced_occupant_released(&tree);
+    }
+
+    /// The same rename-over seen first by a READDIRPLUS of the directory, which
+    /// is where the old preflight failed the whole `ls` with `EIO`: both phases
+    /// of `read_dir_common_inner` run over the master's post-rename listing.
+    #[test]
+    fn export_readdirplus_adopts_a_replacement_whose_inode_is_already_cached() {
+        let mut tree = warm_dst_and_src();
+
+        // After src -> dst on the master, the listing holds dst -> 101 only.
+        let listing = [FileStatus::with_name(101, "dst".to_string(), false)];
+        let inos = readdirplus_pass(&mut tree, FUSE_ROOT_ID, &listing)
+            .expect("a READDIRPLUS over the replaced name succeeds");
+        assert_eq!(inos, vec![101]);
+        assert_eq!(tree.get_ino(FUSE_ROOT_ID, Some("dst")), Some(101));
+        assert_replaced_occupant_released(&tree);
+    }
+
+    /// Both names warmed, as one `ls` leaves them: `dst` -> 100, `src` -> 101.
+    fn warm_dst_and_src() -> DirTree {
         let conf = FuseConf {
             export_mode: true,
             ..Default::default()
         };
         let mut tree = DirTree::new(conf);
-        // One `ls` warms both names, so both backend ids are cached.
         tree.lookup(
             FUSE_ROOT_ID,
             "dst",
@@ -2395,19 +2429,35 @@ mod preview_tests {
             true,
         )
         .unwrap();
+        tree
+    }
 
-        // Another client renames src over dst; the master answers dst -> 101.
-        let moved = FileStatus::with_name(101, "dst".to_string(), false);
-        tree.preview_lookup_status(FUSE_ROOT_ID, "dst", &moved)
-            .expect("a cached backend id is a usable node id");
+    /// The replaced occupant loses its dentry but keeps the kernel's ref: the
+    /// kernel may still address 100 by nodeid until it sends FORGET.
+    fn assert_replaced_occupant_released(tree: &DirTree) {
+        let a = tree.get_inode(100, None).expect("kept until FORGET");
+        assert_eq!(a.ref_ctr, 0, "the dst dentry no longer names 100");
+        assert!(a.is_unlinked());
+        assert_eq!(a.n_lookup(), 1, "the kernel ref is untouched");
+    }
 
-        let adopted = tree
-            .lookup(FUSE_ROOT_ID, "dst", moved, true)
-            .map(|inode| inode.ino)
-            .unwrap();
-        assert_eq!(adopted, 101);
-        assert_eq!(tree.get_ino(FUSE_ROOT_ID, Some("dst")), Some(101));
-        assert_eq!(tree.get_inode(101, None).unwrap().name, "dst");
+    /// The two dcache phases of `read_dir_common_inner` with `plus = true`:
+    /// preflight every child without mutating, then look each one up.
+    fn readdirplus_pass(
+        tree: &mut DirTree,
+        parent: u64,
+        listing: &[FileStatus],
+    ) -> FuseResult<Vec<u64>> {
+        for status in listing {
+            tree.preview_lookup_status(parent, &status.name, status)?;
+        }
+        listing
+            .iter()
+            .map(|status| {
+                tree.lookup(parent, &status.name, status.clone(), true)
+                    .map(|inode| inode.ino)
+            })
+            .collect()
     }
 
     #[test]
