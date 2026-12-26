@@ -34,6 +34,7 @@ A crate depends only on crates in its own row or in rows above it: `core` uses o
 | `core/curvine-alloc` | `curvine-alloc` | Global allocator for binaries: jemalloc, mimalloc or system, chosen by feature | Yes |
 | `core/curvine-metrics` | `curvine-metrics` | Prometheus metrics primitives | Yes |
 | `core/curvine-fault` | `curvine-fault` | Fault-injection framework, enabled by the `fault-injection` feature | Yes |
+| `core/curvine-rdma` | `curvine-rdma` | RDMA transport abstraction (`RdmaBackend`/`RdmaEndpoint`), handshake codecs, completion waiter primitives, and pure-Rust `TcpRmaBackend` simulator | Yes |
 | `common/curvine-error` | `curvine-error` | Filesystem error types | Yes |
 | `common/curvine-proto` | `curvine-proto` | Protobuf messages for the common, master, worker, job, mount, replication and transfer RPCs (`proto/`) | Yes |
 | `common/curvine-model` | `curvine-model` | Shared model types | Yes |

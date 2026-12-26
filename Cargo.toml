@@ -12,6 +12,7 @@ resolver = "2"
 members = [
     "crates/core/curvine-fault",
     "crates/core/curvine-metrics",
+    "crates/core/curvine-rdma",
     "crates/common/curvine-error",
     "crates/common/curvine-codec",
     "crates/common/curvine-proto",
@@ -72,6 +73,7 @@ members = [
 default-members = [
     "crates/core/curvine-fault",
     "crates/core/curvine-metrics",
+    "crates/core/curvine-rdma",
     "crates/common/curvine-error",
     "crates/common/curvine-codec",
     "crates/common/curvine-proto",
@@ -141,6 +143,7 @@ curvine-data-transfer = { path = "crates/server/curvine-data-transfer" }
 curvine-mds = { path = "curvine-mds", default-features = false }
 curvine-fault = { path = "crates/core/curvine-fault" }
 curvine-metrics = { path = "crates/core/curvine-metrics" }
+curvine-rdma = { path = "crates/core/curvine-rdma" }
 curvine-error = { path = "crates/common/curvine-error" }
 curvine-codec = { path = "crates/common/curvine-codec" }
 curvine-proto = { path = "crates/common/curvine-proto" }

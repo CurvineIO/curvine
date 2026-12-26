@@ -46,7 +46,7 @@ jobs:
   #   meta           fmt + dependency-boundary guards
   #   clippy         clippy (deny), own cache key
   #   build          link every binary, guardrail, POSIX smoke
-  #   test-unit      codec/error, runtime, openraft, raft, build-info/sys/client, master, cancellation/lifecycle, metrics, oss-hdfs
+  #   test-unit      codec/error, runtime, rdma, openraft, raft, build-info/sys/client, master, cancellation/lifecycle, metrics, oss-hdfs
   #   test-services  etcd, transfer, s3 gateway, cli, ufs, script tests
   #   cluster-tests  follower reads, journal rebuild, replication
   #
@@ -459,6 +459,13 @@ jobs:
       - name: Run curvine-raft unit tests
         run: |
           cargo test --locked -p curvine-raft --lib --jobs ${{ env.CARGO_BUILD_JOBS }}
+
+      # `clippy --all-targets` compiles the RDMA tests, so without this step a
+      # handshake, completion, cancellation, or TCP simulator failure would stay
+      # green on PRs until the daily coverage workflow.
+      - name: Run curvine-rdma unit and contract tests
+        run: |
+          cargo test --locked -p curvine-rdma --jobs ${{ env.CARGO_BUILD_JOBS }}
 
       # `clippy --all-targets` only compiles these tests, so without this step
       # a dropped build-info provider registration, a version format change or
