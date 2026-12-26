@@ -31,6 +31,12 @@ pub(crate) const STORE_SCAN_PAGE: usize = 5_000;
 /// resumes the scan from the returned cursor on the next tick.
 pub(crate) const RETRY_REQUEUE_SCAN_PAGE: usize = 5_000;
 
+/// Task ids per `IN (...)` batch when marking stale attempts. Keeps the
+/// placeholder list bounded for backends with a bind-parameter limit; Postgres
+/// passes the whole slice as one array parameter (`= any($3)`) and needs no
+/// batching.
+pub(crate) const STALE_TASK_ID_BATCH: usize = 256;
+
 /// Whether a failed task holds partial data, failed for a reason another
 /// attempt can clear, and still has retries left.
 pub(crate) fn failed_task_can_retry(task: &TransferTaskRecord, max_retries: usize) -> bool {
@@ -271,6 +277,10 @@ pub trait TransferStore: Send + Sync + 'static {
         limit: usize,
     ) -> FsResult<Vec<TransferTaskRecord>>;
 
+    /// Mark the given attempts stale when they are still Running and their
+    /// stale deadline has passed. The caller passes only the task ids whose
+    /// worker probe confirmed the attempt is no longer alive, so a task that
+    /// merely has not been probed yet is never marked stale by mistake.
     fn mark_stale_attempts(
         &self,
         job_id: &str,
@@ -278,7 +288,7 @@ pub trait TransferStore: Send + Sync + 'static {
         owner: &str,
         lease_epoch: u64,
         now_ms: i64,
-        limit: usize,
+        task_ids: &[String],
     ) -> FsResult<Vec<StaleTaskAttempt>>;
 
     fn list_stale_running_tasks(

@@ -32,7 +32,7 @@ use std::path::Path;
 use super::task_result::{task_report_write, TaskReportWrite};
 use crate::transfer::{
     apply_task_report_progress, FailedTaskScan, TransferPlanBatch, TransferPlannedTasks,
-    TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate,
+    TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate, STALE_TASK_ID_BATCH,
 };
 
 const SPEC_SCHEMA_VERSION: u64 = 3;
@@ -986,7 +986,7 @@ impl TransferStore for SqliteTransferStore {
         owner: &str,
         lease_epoch: u64,
         now_ms: i64,
-        limit: usize,
+        task_ids: &[String],
     ) -> FsResult<Vec<StaleTaskAttempt>> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(sqlite_err)?;
@@ -1005,38 +1005,42 @@ impl TransferStore for SqliteTransferStore {
             return Ok(Vec::new());
         }
 
-        let tasks = {
-            let mut stmt = tx
-                .prepare(
-                    "select job_id, run_id, task_id, attempt_id, source_path, target_path,
-                            worker_id, worker_session_id, source_read_plan_json, report_target_json,
-                            state, progress_json, retry_count, attempt_started_at, last_report_at,
-                            stale_deadline_at, updated_at, spec_blob, result_json
-                     from transfer_tasks
-                     where job_id = ?1 and run_id = ?2 and state = 2 and stale_deadline_at < ?3
-                     order by stale_deadline_at asc
-                     limit ?4",
-                )
-                .map_err(sqlite_err)?;
-            let rows = stmt
-                .query_map(
-                    params![job_id, run_id as i64, now_ms, limit as i64],
-                    sqlite_task_row,
-                )
-                .map_err(sqlite_err)?;
-            collect_sqlite_rows(rows)?
-        };
-
-        let mut stale = Vec::with_capacity(tasks.len());
-        for mut task in tasks {
-            task.result_json.clear();
-            task.state = TransferTaskState::Stale;
-            task.retry_count = task.retry_count.saturating_add(1);
-            task.progress.message = "task stale timeout".to_string();
-            task.progress.update_time = now_ms;
-            task.updated_at = now_ms;
-            update_task_record(&tx, &task)?;
-            stale.push(StaleTaskAttempt { task });
+        let mut stale = Vec::with_capacity(task_ids.len());
+        for batch in task_ids.chunks(STALE_TASK_ID_BATCH) {
+            let placeholders = vec!["?"; batch.len()].join(", ");
+            let sql = format!(
+                "select job_id, run_id, task_id, attempt_id, source_path, target_path,
+                        worker_id, worker_session_id, source_read_plan_json, report_target_json,
+                        state, progress_json, retry_count, attempt_started_at, last_report_at,
+                        stale_deadline_at, updated_at, spec_blob, result_json
+                 from transfer_tasks
+                 where job_id = ? and run_id = ? and state = 2 and stale_deadline_at < ?
+                   and task_id in ({placeholders})"
+            );
+            let mut values: Vec<SqliteValue> = Vec::with_capacity(batch.len() + 3);
+            values.push(SqliteValue::Text(job_id.to_string()));
+            values.push(SqliteValue::Integer(run_id as i64));
+            values.push(SqliteValue::Integer(now_ms));
+            for task_id in batch {
+                values.push(SqliteValue::Text(task_id.clone()));
+            }
+            let tasks = {
+                let mut stmt = tx.prepare(&sql).map_err(sqlite_err)?;
+                let rows = stmt
+                    .query_map(params_from_iter(values), sqlite_task_row)
+                    .map_err(sqlite_err)?;
+                collect_sqlite_rows(rows)?
+            };
+            for mut task in tasks {
+                task.result_json.clear();
+                task.state = TransferTaskState::Stale;
+                task.retry_count = task.retry_count.saturating_add(1);
+                task.progress.message = "task stale timeout".to_string();
+                task.progress.update_time = now_ms;
+                task.updated_at = now_ms;
+                update_task_record(&tx, &task)?;
+                stale.push(StaleTaskAttempt { task });
+            }
         }
         tx.commit().map_err(sqlite_err)?;
         Ok(stale)
