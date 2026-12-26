@@ -406,6 +406,7 @@ impl HandlerService for RecordingWorker {
 
 impl MessageHandler for RecordingWorker {
     type Error = FsError;
+    type CompioState = ();
 
     fn handle(&self, msg: &Message) -> FsResult<Message> {
         assert_eq!(msg.code(), RpcCode::SubmitTask as i8);

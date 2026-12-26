@@ -140,6 +140,7 @@ struct EchoHandler;
 
 impl MessageHandler for EchoHandler {
     type Error = CommonErrorExt;
+    type CompioState = ();
 
     fn handle(&self, msg: &Message) -> CommonResultExt<Message> {
         Ok(msg.success_with_data(None, DataSlice::Empty))

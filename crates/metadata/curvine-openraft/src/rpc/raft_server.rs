@@ -173,6 +173,7 @@ impl<SM: SnapshotReportHandler> RaftHandler<SM> {
 
 impl<SM: SnapshotReportHandler> MessageHandler for RaftHandler<SM> {
     type Error = LabError;
+    type CompioState = ();
 
     fn is_sync(&self, msg: &Message) -> bool {
         // Keep the connection permit with the blocking read if the caller is cancelled.

@@ -2128,6 +2128,7 @@ mod tests {
 
     impl MessageHandler for SummaryOnlyTransferMaster {
         type Error = FsError;
+        type CompioState = ();
 
         fn handle(&self, msg: &Message) -> Result<Message, FsError> {
             assert_eq!(msg.code(), RpcCode::GetTransferStatus as i8);

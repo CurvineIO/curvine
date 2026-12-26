@@ -678,6 +678,7 @@ mod tests {
 
     impl MessageHandler for EchoHandler {
         type Error = CommonErrorExt;
+        type CompioState = ();
 
         fn handle(&self, msg: &Message) -> CommonResultExt<Message> {
             Ok(msg.success())
