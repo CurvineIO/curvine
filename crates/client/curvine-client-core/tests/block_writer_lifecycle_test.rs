@@ -7,11 +7,11 @@
 
 use curvine_client_core::block::{
     BatchBlockWriterLocal, BlockReader, BlockReaderRemote, BlockWriter, BlockWriterLocal,
-    BlockWriterRemote,
+    BlockWriterRemote, ReplicaReplacer,
 };
 use curvine_client_core::file::FsContext;
 use curvine_config::ClusterConf;
-use curvine_error::FsResult;
+use curvine_error::{FsError, FsResult};
 use curvine_fs_api::{Path, RpcCode};
 use curvine_io::DataSlice;
 use curvine_model::{
@@ -767,6 +767,134 @@ fn three_replica_open_degrades_when_one_worker_fails() {
         assert!(BlockWriter::new(ctx.clone(), locate_committed, 0, 64)
             .await
             .is_err());
+    });
+}
+
+/// Answers one replacement request (#2966) and records the failed ids sent.
+struct ScriptedReplacer {
+    answer: Mutex<Option<FsResult<LocatedBlock>>>,
+    requests: Mutex<Vec<Vec<u32>>>,
+}
+
+impl ScriptedReplacer {
+    fn new(answer: FsResult<LocatedBlock>) -> Self {
+        Self {
+            answer: Mutex::new(Some(answer)),
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl ReplicaReplacer for ScriptedReplacer {
+    async fn replace(&self, _block: &ExtendedBlock, failed: &[u32]) -> FsResult<LocatedBlock> {
+        self.requests.lock().unwrap().push(failed.to_vec());
+        self.answer
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(|| Err(FsError::common("no more replacements")))
+    }
+}
+
+#[test]
+fn three_replica_open_replaces_the_failed_worker_and_commits_three() {
+    let (w1, _obs1) = spawn_mock_worker(71, None);
+    let (w2, obs2) = spawn_mock_worker(72, Some(RequestStatus::Open));
+    let (w3, _obs3) = spawn_mock_worker(73, None);
+    let (w4, obs4) = spawn_mock_worker(74, None);
+    let ctx = remote_test_context();
+
+    ctx.clone_runtime().block_on(async {
+        let block = ExtendedBlock::new(107, 0, StorageType::Disk, FileType::File);
+        let locate = LocatedBlock::new(block.clone(), vec![w1.clone(), w2.clone(), w3.clone()]);
+        let replacer = ScriptedReplacer::new(Ok(LocatedBlock::new(
+            block,
+            vec![w1.clone(), w3.clone(), w4.clone()],
+        )));
+        let mut writer =
+            BlockWriter::open_with_replacer(ctx.clone(), locate, 0, 64, Some(&replacer))
+                .await
+                .unwrap();
+        assert!(ctx.is_failed_worker(&w2));
+        assert_eq!(*replacer.requests.lock().unwrap(), vec![vec![72]]);
+        let open_ids: Vec<u32> = writer
+            .located_block()
+            .locs
+            .iter()
+            .map(|w| w.worker_id)
+            .collect();
+        assert_eq!(open_ids, vec![71, 73, 74]);
+
+        writer
+            .write(DataSlice::from_str("open-replace"))
+            .await
+            .unwrap();
+        let commit = writer.complete().await.unwrap();
+        let committed_ids: Vec<u32> = commit.locations.iter().map(|l| l.worker_id).collect();
+        assert_eq!(committed_ids, vec![71, 73, 74]);
+        assert_eq!(commit.block_len, 12);
+        assert_eq!(
+            observed_connections(&obs4, RequestStatus::Complete).len(),
+            1,
+            "the replacement worker must receive the block"
+        );
+
+        // The failed worker saw exactly the rejected Open and no data.
+        assert_eq!(observed_connections(&obs2, RequestStatus::Running).len(), 0);
+    });
+}
+
+#[test]
+fn three_replica_open_degrades_when_no_replacement_is_available() {
+    let (w1, _obs1) = spawn_mock_worker(81, None);
+    let (w2, _obs2) = spawn_mock_worker(82, Some(RequestStatus::Open));
+    let (w3, _obs3) = spawn_mock_worker(83, None);
+    let ctx = remote_test_context();
+
+    ctx.clone_runtime().block_on(async {
+        let block = ExtendedBlock::new(108, 0, StorageType::Disk, FileType::File);
+        let locate = LocatedBlock::new(block, vec![w1.clone(), w2.clone(), w3.clone()]);
+        // What the master answers when it has no spare worker.
+        let replacer = ScriptedReplacer::new(Err(FsError::no_available_worker(
+            "No available worker found",
+        )));
+        let degraded = || {
+            FsContext::get_metrics()
+                .write_replica_replacement
+                .with_label_values(&["degraded"])
+                .get()
+        };
+        let before = degraded();
+        let mut writer =
+            BlockWriter::open_with_replacer(ctx.clone(), locate, 0, 64, Some(&replacer))
+                .await
+                .unwrap();
+        assert_eq!(replacer.requests.lock().unwrap().len(), 1);
+        assert_eq!(degraded() - before, 1, "no spare worker counts as degraded");
+
+        writer.write(DataSlice::from_str("degrade")).await.unwrap();
+        let commit = writer.complete().await.unwrap();
+        let committed_ids: Vec<u32> = commit.locations.iter().map(|l| l.worker_id).collect();
+        assert_eq!(committed_ids, vec![81, 83]);
+    });
+}
+
+#[test]
+fn committed_reopen_never_asks_for_a_replacement() {
+    let (w1, _obs1) = spawn_mock_worker(91, None);
+    let (w2, _obs2) = spawn_mock_worker(92, Some(RequestStatus::Open));
+    let ctx = remote_test_context();
+
+    ctx.clone_runtime().block_on(async {
+        let committed = ExtendedBlock::new(109, 64, StorageType::Disk, FileType::File);
+        let locate = LocatedBlock::new(committed.clone(), vec![w1.clone(), w2.clone()]);
+        let replacer = ScriptedReplacer::new(Ok(LocatedBlock::new(committed, vec![w1])));
+        assert!(
+            BlockWriter::open_with_replacer(ctx.clone(), locate, 0, 64, Some(&replacer))
+                .await
+                .is_err()
+        );
+        assert!(replacer.requests.lock().unwrap().is_empty());
     });
 }
 

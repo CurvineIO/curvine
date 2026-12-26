@@ -13,9 +13,47 @@
 // limitations under the License.
 
 use crate::master::fs::policy::ChooseContext;
-use curvine_core_error::CommonResult;
+use curvine_core_error::{CommonError, CommonResult};
+use curvine_error::FsError;
 use curvine_model::{WorkerAddress, WorkerInfo};
 use indexmap::IndexMap;
+use std::error::Error;
+use std::fmt::{Display, Formatter};
+
+/// Worker selection found no eligible worker: none is registered, or none is
+/// left after the exclusion, weight and space filters.
+///
+/// Typed so a caller can tell this case apart from an internal selection
+/// error (for example inconsistent weight state) without matching the
+/// message. The message is kept exactly as `err_box!` would format it.
+#[derive(Debug)]
+pub struct NoAvailableWorker(String);
+
+impl NoAvailableWorker {
+    /// Wraps a message built with `err_msg!` as a selection error.
+    pub fn err<T>(msg: String) -> CommonResult<T> {
+        Err(Box::new(Self(msg)))
+    }
+
+    /// Maps a worker selection error to `FsError`: the no-worker case
+    /// becomes `FsError::NoAvailableWorker`, any other error is converted
+    /// unchanged (`FsError::Common`).
+    pub fn into_fs_error(e: CommonError) -> FsError {
+        if e.is::<Self>() {
+            FsError::no_available_worker(e.to_string())
+        } else {
+            FsError::from(e)
+        }
+    }
+}
+
+impl Display for NoAvailableWorker {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl Error for NoAvailableWorker {}
 
 /// Worker selects a policy
 pub trait WorkerPolicy: Send + Sync {

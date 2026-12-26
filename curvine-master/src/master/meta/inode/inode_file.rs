@@ -407,6 +407,59 @@ impl InodeFile {
         }
     }
 
+    /// Swaps replicas of a block that no data has reached yet (#2966).
+    ///
+    /// Only the last block qualifies, and only while it is empty, uncommitted
+    /// (it keeps its pre-assigned `locs`) and not fallocated: the same
+    /// conditions as `release_unwritten_block`. `failed` worker ids are
+    /// removed from `locs` and `added` ones appended (skipping ids already
+    /// present). Returns the resulting `locs`.
+    pub fn replace_unwritten_block_workers(
+        &mut self,
+        block_id: i64,
+        failed: &[u32],
+        added: &[u32],
+    ) -> FsResult<Vec<BlockLocation>> {
+        let locs = self.unwritten_block_locs(block_id)?.to_vec();
+        let mut next: Vec<BlockLocation> = locs
+            .into_iter()
+            .filter(|loc| !failed.contains(&loc.worker_id))
+            .collect();
+        for id in added {
+            if !next.iter().any(|loc| loc.worker_id == *id) {
+                next.push(BlockLocation::with_id(*id));
+            }
+        }
+        // unwritten_block_locs checked that the last block is this block.
+        if let Some(block) = self.blocks.last_mut() {
+            block.locs = Some(next.clone());
+        }
+        Ok(next)
+    }
+
+    /// Pre-assigned `locs` of the last block, if it is still unwritten (see
+    /// `replace_unwritten_block_workers`); an error otherwise.
+    pub fn unwritten_block_locs(&self, block_id: i64) -> FsResult<&[BlockLocation]> {
+        match self.blocks.last() {
+            Some(block)
+                if block.id == block_id && block.is_empty() && block.alloc_opts.is_none() =>
+            {
+                match &block.locs {
+                    Some(locs) => Ok(locs),
+                    None => err_box!("Block {} is already committed", block_id),
+                }
+            }
+            Some(block) if block.id == block_id => {
+                err_box!("Block {} already has data", block_id)
+            }
+            _ => err_box!(
+                "Block {} is not the last block of file {}",
+                block_id,
+                self.id
+            ),
+        }
+    }
+
     /// Drops a block that was pre-allocated for a writer but never written.
     ///
     /// Only the last block is a candidate, and only while it is still empty

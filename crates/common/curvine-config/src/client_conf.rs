@@ -228,6 +228,13 @@ pub struct ClientConf {
     #[client_cli]
     pub failed_worker_ttl_ms: u64,
 
+    // How many times a writer asks the master for replacement workers when a
+    // replica of a freshly allocated, still empty block fails to open. The
+    // writer degrades to the surviving replicas once the attempts run out.
+    // 0 disables replacement (degrade at once).
+    #[client_cli]
+    pub write_replace_worker_attempts: u32,
+
     // Whether to enable the unified file system
     #[client_cli]
     pub enable_unified_fs: bool,
@@ -582,6 +589,7 @@ impl Default for ClientConf {
             drop_cache_len_str: "1MB".to_string(),
 
             failed_worker_ttl_ms: 10 * 60 * 1000,
+            write_replace_worker_attempts: 2,
 
             enable_unified_fs: true,
             enable_rust_read_ufs: true,
