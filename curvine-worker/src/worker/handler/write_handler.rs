@@ -463,10 +463,17 @@ impl WriteHandler {
         }
 
         // A flush that carries no bytes written since the last successful
-        // watermark persist has nothing to make durable: skip the device
-        // flush, the sync and the sidecar rewrite, so an idle client's
-        // repeated hflush stays cheap.
-        let unchanged = self.persisted_watermark.is_some() && !self.watermark_dirty;
+        // persist has nothing to make durable: skip the device flush, the sync
+        // and the sidecar rewrite, so an idle client's repeated hflush stays
+        // cheap. Overlapping ordinary writers break that assumption: another
+        // session may have rewritten or extended the same staging file since
+        // this session's last persist, so a block that ever had two ordinary
+        // writers keeps the conservative path (the store keeps that fact for
+        // the block's lifetime; finalize drops a checksum hint for the same
+        // reason).
+        let unchanged = self.persisted_watermark.is_some()
+            && !self.watermark_dirty
+            && !self.store.ordinary_writers_overlapped(context.block.id);
         if need_flush && !unchanged {
             if let Err(e) = file.flush() {
                 Self::record_write_error(self.metrics, context.dir_id, &e);
@@ -485,24 +492,28 @@ impl WriteHandler {
             // were already flushed. A stale watermark must not survive either,
             // because recovery would truncate acknowledged bytes, so a failed
             // persist fails the flush.
-            // Layout block paths are absolute; a relative one means a test
-            // device, which has no staging file to protect.
+            let durable_len = match file.durable_len() {
+                Ok(len) => len,
+                Err(e) => {
+                    Self::record_write_error(self.metrics, context.dir_id, &e);
+                    return Err(e.into());
+                }
+            };
+            // Layout block paths are absolute; a relative one is a test device
+            // or a bdev name (`Nvme0n1`), which has no staging file and so no
+            // sidecar to publish.
             let path = std::path::Path::new(file.path());
             if path.is_absolute() {
-                let durable_len = match file.durable_len() {
-                    Ok(len) => len,
-                    Err(e) => {
-                        Self::record_write_error(self.metrics, context.dir_id, &e);
-                        return Err(e.into());
-                    }
-                };
                 if let Err(e) = write_watermark::write(path, durable_len as u64) {
                     Self::record_write_error(self.metrics, context.dir_id, &e);
                     return Err(e.into());
                 }
-                self.persisted_watermark = Some(durable_len);
-                self.watermark_dirty = false;
             }
+            // Recorded after a successful publish, for every layout: a device
+            // without a sidecar still synced its bytes here, so an idle flush
+            // can skip the flush command it would otherwise resubmit.
+            self.persisted_watermark = Some(durable_len);
+            self.watermark_dirty = false;
         }
 
         Ok(msg.success())
@@ -1669,6 +1680,123 @@ mod tests {
 
         let _ = write_watermark::remove(&path);
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    // Two ordinary writers may share one staging file. After A persists, B can
+    // rewrite or extend that file without touching A's session state, so A's
+    // next empty hflush must not report success for bytes B changed.
+    #[test]
+    fn overlapping_writer_disables_the_idle_shortcut() -> FsResult<()> {
+        let block_size = 512_i64;
+        let store = create_test_store("overlap-idle-flush")?;
+        let block = ExtendedBlock::new(1, 0, StorageType::Mem, FileType::File);
+
+        // Same order as the store's own overlap tests: A holds its lease
+        // before the block is opened.
+        let lease_a = store
+            .ordinary_write_lease(block.id)?
+            .ok_or_else(|| FsError::common("ordinary write lease for A"))?;
+        let meta = store.open_block(&ExtendedBlock {
+            len: block_size,
+            ..block.clone()
+        })?;
+
+        let mut handler = WriteHandler {
+            store: store.clone(),
+            context: Some(WriteContext {
+                block: block.clone(),
+                req_id: 1,
+                chunk_size: 1024,
+                short_circuit: false,
+                off: 0,
+                block_size,
+                dir_id: meta.dir_id(),
+                dir_metrics: None,
+            }),
+            file: Some(store.open_writer(&meta, 0)?),
+            lease: Some(lease_a),
+            is_commit: false,
+            io_slow_us: 0,
+            metrics: Worker::get_metrics()?,
+            client_addr: "writer-a".to_string(),
+            pending_abort: None,
+            aborted: false,
+            persisted_watermark: None,
+            watermark_dirty: false,
+        };
+
+        let _: Message = handler.write(&running_data(1, 1, "hello"))?;
+        let _: Message = handler.write(&running_flush(1, 2))?;
+        let path = std::path::PathBuf::from(
+            handler
+                .file
+                .as_ref()
+                .expect("the writer stays open")
+                .path()
+                .to_string(),
+        );
+        assert_eq!(write_watermark::read(&path), Some(5));
+
+        // B appends 5 bytes and disconnects, all before A flushes again.
+        let lease_b = store
+            .ordinary_write_lease(block.id)?
+            .ok_or_else(|| FsError::common("ordinary write lease for B"))?;
+        let mut writer_b = store.open_writer(&meta, 5)?;
+        writer_b.write_region(&DataSlice::from_str("world"))?;
+        writer_b.flush()?;
+        drop(writer_b);
+        drop(lease_b);
+
+        // A wrote nothing of its own, but the staging file it covers grew.
+        let _: Message = handler.write(&running_flush(1, 3))?;
+        assert_eq!(
+            write_watermark::read(&path),
+            Some(10),
+            "a block that had overlapping writers must not take the idle shortcut"
+        );
+
+        let _ = write_watermark::remove(&path);
+        Ok(())
+    }
+
+    // A bdev layout reports a device name (`Nvme0n1`), not an absolute staging
+    // path, so it has no sidecar. Its flush is still repeatable device work: the
+    // session records what it synced either way and skips an idle hflush.
+    #[test]
+    fn non_staging_device_takes_the_idle_shortcut() -> FsResult<()> {
+        let block_size = 1024_i64;
+        let operations = Arc::new(Mutex::new(Vec::new()));
+        let mut handler = sidecar_handler(
+            "bdev-idle",
+            RecordingBlockIO {
+                operations: operations.clone(),
+                path: "Nvme0n1".to_string(),
+            },
+            block_size,
+        )?;
+
+        let _: Message = handler.write(&running_flush(1, 1))?;
+        assert_eq!(
+            operations.lock().unwrap().as_slice(),
+            ["flush", "sync"],
+            "the first flush of a session must reach the device"
+        );
+
+        let _: Message = handler.write(&running_flush(1, 2))?;
+        assert_eq!(
+            operations.lock().unwrap().as_slice(),
+            ["flush", "sync"],
+            "an idle hflush of a device without a staging file must not be resubmitted"
+        );
+
+        let _: Message = handler.write(&running_data(1, 3, "abc"))?;
+        let _: Message = handler.write(&running_flush(1, 4))?;
+        assert_eq!(
+            operations.lock().unwrap().as_slice(),
+            ["flush", "sync", "write", "flush", "sync"],
+            "new bytes must reach the device again"
+        );
         Ok(())
     }
 
