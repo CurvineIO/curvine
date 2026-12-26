@@ -193,6 +193,20 @@ impl ClusterConnector {
             };
     }
 
+    /// Clear the cached leader hint only if it still names `expected`.
+    ///
+    /// A late failure from one request must not discard a hint that a
+    /// concurrent request has already replaced with a healthy peer, which would
+    /// cost the cluster another round of discovery.
+    pub fn clear_leader_if(&self, expected: u64) -> bool {
+        let mut membership = self.membership.write().unwrap();
+        if membership.leader_id != expected {
+            return false;
+        }
+        membership.leader_id = Self::DEFAULT_LEADER_ID;
+        true
+    }
+
     fn change_leader_if_current(&self, peer: &NodeAddr) {
         let mut membership = self.membership.write().unwrap();
         if membership

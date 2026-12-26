@@ -1280,13 +1280,22 @@ impl FsClient {
             release_block_id: Some(release_block_id),
         };
 
-        let deadline = Instant::now() + self.connector.rpc_timeout();
+        // One deadline for the whole request, drawn from the configured
+        // metadata retry budget (`client.rpc_retry_max_duration_ms`, carried to
+        // the RPC layer as `io_retry_max_duration_ms`): the leader
+        // confirmation, the send, and the second round after a leader change
+        // all share it. A zero budget leaves the previous single attempt bound
+        // by the RPC timeout.
+        let deadline = Instant::now()
+            + Duration::from_millis(self.connector.conf().io_retry_max_duration_ms)
+                .max(self.connector.rpc_timeout());
         // An attempt that already left the client makes the outcome ambiguous:
         // it may have been applied before leadership moved, so the caller must
         // not fall back to the legacy flush on top of it.
         let mut last_error: Option<FsError> = None;
-        for _ in 0..RELEASE_LEADER_ATTEMPTS {
-            let leader = match self.release_capable_leader(deadline).await {
+        for attempt in 0..RELEASE_LEADER_ATTEMPTS {
+            let attempt_deadline = self.release_attempt_deadline(deadline, attempt);
+            let leader = match self.release_capable_leader(attempt_deadline).await {
                 Some(leader) => leader,
                 None => return Self::release_outcome(last_error),
             };
@@ -1294,7 +1303,7 @@ impl FsClient {
                 .proto_header(req.clone())
                 .build();
             match self
-                .send_to_peer_until(leader, msg.into_arc(), deadline)
+                .send_to_peer_until(leader, msg.into_arc(), attempt_deadline)
                 .await
             {
                 Ok(msg) => {
@@ -1309,11 +1318,11 @@ impl FsClient {
                     // The peer may have been demoted without telling the
                     // client: a hint that still points here would fail every
                     // later sparse write without ever discovering the
-                    // replacement. Drop it so the next round probes and
-                    // confirms the capability of whoever leads now.
-                    self.context
-                        .connector
-                        .change_leader(ClusterConnector::DEFAULT_LEADER_ID);
+                    // replacement. Clearing it is a compare-and-clear, so a
+                    // concurrent request that already found a healthy leader
+                    // keeps it and this late failure does not cost the cluster
+                    // another round of probes.
+                    self.context.connector.clear_leader_if(leader);
                     debug!("resize with release to leader {leader} failed: {error}");
                     last_error = Some(error);
                 }
@@ -1351,31 +1360,56 @@ impl FsClient {
         }
     }
 
-    /// The current leader, when it confirmed [`CAP_RESIZE_RELEASE_BLOCK`] for
-    /// itself. Re-reads the contract after a leader change, because a
-    /// capability cached from the previous leader says nothing about this one;
-    /// a leader that reported no capability keeps the legacy path for the
-    /// session instead of re-asking on every resize.
-    async fn release_capable_leader(&self, deadline: Instant) -> Option<u64> {
-        let leader = self.ensure_leader_until(deadline).await.ok()?;
-        if self.context.master_contract().responder() == Some(leader) {
-            // This leader already reported its contract, so do not re-ask on
-            // every resize; a leader that lacks the capability stays on the
-            // legacy path for the session.
-            return self.release_on_resize_confirmed().then_some(leader);
+    /// Time this attempt may take.
+    ///
+    /// While another round could still try a different peer, an attempt gets
+    /// half of what is left: a peer that stops answering would otherwise
+    /// consume the whole budget and leave the second round no time to discover
+    /// a healthy replacement.
+    fn release_attempt_deadline(&self, deadline: Instant, attempt: usize) -> Instant {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let attempts_left = RELEASE_LEADER_ATTEMPTS - attempt;
+        if attempts_left > 1 && self.context.connector.peer_snapshot().len() > 1 {
+            Instant::now() + remaining / 2
+        } else {
+            deadline
         }
-        // Leadership moved since the handshake: ask the new leader for its
-        // contract before assuming it drops the block on the resize.
-        self.handshake().await.ok()?;
-        self.release_on_resize_confirmed().then_some(leader)
     }
 
-    /// Whether the leader confirmed the release capability against *itself*.
-    fn release_on_resize_confirmed(&self) -> bool {
-        Self::release_confirmed_for(
-            &self.context.master_contract(),
-            self.context.connector.leader_id(),
-        )
+    /// The peer that confirmed [`CAP_RESIZE_RELEASE_BLOCK`] for itself, which
+    /// is the destination the release may be sent to.
+    ///
+    /// The contract is re-read after a leader change, because a capability
+    /// cached from the previous leader says nothing about this one; a leader
+    /// that reported no capability keeps the legacy path for the session
+    /// instead of re-asking on every resize.
+    async fn release_capable_leader(&self, deadline: Instant) -> Option<u64> {
+        let leader = self.ensure_leader_until(deadline).await.ok()?;
+        let contract = self.context.master_contract();
+        if contract.responder() == Some(leader) {
+            // This leader already reported its contract, so do not re-ask on
+            // every resize.
+            return Self::release_confirmed_for(&contract, Some(leader)).then_some(leader);
+        }
+
+        // Leadership moved since the handshake: ask the new leader for its
+        // contract before assuming it drops the block on the resize, bounded by
+        // what this request has left.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        tokio::time::timeout(remaining, self.handshake())
+            .await
+            .ok()?
+            .ok()?;
+
+        // The destination after the handshake, not the one before it: the
+        // handshake itself may have moved leadership, and only the peer whose
+        // contract was just read may receive the release.
+        let contract = self.context.master_contract();
+        let confirmed = contract.responder()?;
+        Self::release_confirmed_for(&contract, Some(confirmed)).then_some(confirmed)
     }
 
     /// Whether `leader` confirmed [`CAP_RESIZE_RELEASE_BLOCK`] in `contract`.
@@ -2172,6 +2206,42 @@ mod tests {
         let snapshot = context.master_contract();
         assert_eq!(snapshot.responder(), Some(8));
         assert!(!snapshot.has_capability(CAP_RESIZE_RELEASE_BLOCK));
+    }
+
+    #[test]
+    fn a_release_outcome_must_be_reported_and_may_say_kept() {
+        // No outcome means the master ignored the field: the resize must fail
+        // rather than count a release that never happened.
+        assert!(FsClient::check_release_report(None, 11).is_err());
+        // Applied, or deliberately kept (the block holds data or another writer
+        // owns it): both are answered outcomes.
+        assert!(FsClient::check_release_report(Some(true), 11).is_ok());
+        assert!(FsClient::check_release_report(Some(false), 11).is_ok());
+    }
+
+    #[test]
+    fn a_release_attempt_reserves_time_for_another_peer() {
+        // The context already holds one master.
+        let context = mutation_test_context(false);
+        let client = FsClient::new(context.clone());
+        let deadline = Instant::now() + Duration::from_secs(60);
+
+        // One master cannot be replaced, so the attempt may use the whole
+        // budget.
+        assert_eq!(client.release_attempt_deadline(deadline, 0), deadline);
+
+        context
+            .connector
+            .add_node(peer(2, &InetAddr::new("127.0.0.1", 7082)))
+            .unwrap();
+        let split = client.release_attempt_deadline(deadline, 0);
+        assert!(
+            split < deadline,
+            "half of the budget is left for the round that may find another leader"
+        );
+
+        // The last round gets everything that is left.
+        assert_eq!(client.release_attempt_deadline(deadline, 1), deadline);
     }
 
     #[test]
