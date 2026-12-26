@@ -14,7 +14,7 @@
 
 use crate::block::{BlockClient, BlockClientPool, WriteLimiter};
 use crate::file::WriteBudget;
-use crate::file::{FsClient, MasterHandshake, SessionPathTracker, WorkerPrecheck};
+use crate::file::{FsClient, MasterContract, MasterHandshake, SessionPathTracker, WorkerPrecheck};
 use crate::ClientMetrics;
 use curvine_config::ClusterConf;
 use curvine_core_error::err_box;
@@ -65,12 +65,14 @@ pub struct FsContext {
     /// Write bandwidth budget shared by every block writer of this client.
     pub(crate) write_limiter: Arc<WriteLimiter>,
     // Client-master handshake result: the master's advertised version /
-    // protocol / capabilities (or a legacy marker when the master does not
-    // advertise a compatibility contract). Populated by the first
-    // GetFilesystemInfo call and shared by every FsClient clone. Stored
-    // inline: FsContext itself is only ever shared behind an `Arc`, so the
-    // interior-mutable FastRwLock needs no extra heap allocation.
-    master_handshake: FastRwLock<MasterHandshake>,
+    // protocol / capabilities together with the peer that reported them (or a
+    // legacy marker when the master does not advertise a compatibility
+    // contract). Populated by `GetFilesystemInfo` and shared by every FsClient
+    // clone. The pair is one value so a contract is never read together with
+    // another peer's identity. Stored inline: FsContext itself is only ever
+    // shared behind an `Arc`, so the interior-mutable FastRwLock needs no extra
+    // heap allocation.
+    master_contract: FastRwLock<MasterContract>,
     // Last-known live workers reported by the master on GetFilesystemInfo,
     // keyed by worker_id. Used by the T10 client-side worker pre-check to
     // evaluate a worker's structured version before opening a data connection.
@@ -193,7 +195,7 @@ impl FsContext {
             session_path_tracker,
             write_budget,
             write_limiter,
-            master_handshake: FastRwLock::new(MasterHandshake::default()),
+            master_contract: FastRwLock::new(MasterContract::default()),
             live_workers: FastRwLock::new(HashMap::new()),
             worker_precheck: FastRwLock::new(WorkerPrecheck::default()),
             handshake_reported: AtomicBool::new(false),
@@ -232,18 +234,38 @@ impl FsContext {
     }
 
     /// Cache the master's advertised version / protocol / capabilities from
-    /// the client-master handshake. A master without a compatibility contract
-    /// is recorded as legacy and never rejected. The worker pre-check bounds
-    /// are refreshed from the same contract.
-    pub fn set_master_handshake(&self, handshake: MasterHandshake) {
-        self.worker_precheck.write().refresh(&handshake);
-        *self.master_handshake.write() = handshake;
+    /// the client-master handshake, together with the peer that reported them.
+    /// A master without a compatibility contract is recorded as legacy and
+    /// never rejected. The worker pre-check bounds are refreshed from the same
+    /// contract.
+    pub fn set_master_contract(&self, contract: MasterContract) {
+        self.worker_precheck.write().refresh(contract.handshake());
+        *self.master_contract.write() = contract;
+    }
+
+    /// Cached handshake and the peer that reported it, read as one snapshot.
+    ///
+    /// A capability is only trustworthy for the peer that advertised it: a
+    /// different peer may run an older master that ignores the request fields
+    /// the capability covers, so callers compare [`MasterContract::responder`]
+    /// with the peer they are about to talk to.
+    pub fn master_contract(&self) -> MasterContract {
+        self.master_contract.read().clone()
+    }
+
+    /// Peer the session currently treats as the leader, when known.
+    ///
+    /// Only meaningful together with [`Self::master_contract`]: the contract
+    /// describes the peer [`MasterContract::responder`] names, which is this one
+    /// only when leadership has not moved since the handshake.
+    pub fn leader_id(&self) -> Option<u64> {
+        self.connector.leader_id()
     }
 
     /// Cached master handshake. Defaults to a legacy peer before the first
     /// successful handshake so no component is rejected by default.
     pub fn master_handshake(&self) -> MasterHandshake {
-        self.master_handshake.read().clone()
+        self.master_contract.read().handshake().clone()
     }
 
     pub(crate) fn session_path_tracker(&self) -> &SessionPathTracker {
@@ -418,6 +440,18 @@ impl FsContext {
             .with_label_values(&[operation])
             .observe(spent.used_us() as f64);
         result
+    }
+
+    /// Number of completed metadata operations recorded for `operation`
+    /// (`"Flush"`, `"Complete"`, `"AddBlock"`, ...).
+    ///
+    /// The counter is cumulative for the process, so callers compare the delta
+    /// across one operation to assert how many master requests it took.
+    pub fn metadata_operation_count(operation: &str) -> u64 {
+        Self::get_metrics()
+            .metadata_operation_duration
+            .with_label_values(&[operation])
+            .get_sample_count()
     }
 
     // Exclude a worker

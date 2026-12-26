@@ -467,10 +467,24 @@ message FileResizeRequest {
     required string path = 1;
     required FileAllocOptsProto opts = 2;
     optional int64 inode_id = 3;
+    // A block pre-allocated by CreateFile/OpenFile that the client never
+    // wrote. The master drops it before the resize moves block boundaries if
+    // it is still empty and uncommitted, so a sparse extend does not need a
+    // separate CompleteFile just to release it.
+    optional int64 release_block_id = 4;
 }
 
 message FileResizeResponse {
     required FileBlocksProto file_blocks = 1;
+    // What happened to the request's `release_block_id`. Absent when the
+    // request carried no release. `false` means the master kept the block on
+    // purpose (it already holds data or another writer owns it).
+    //
+    // A client that sent a release and finds no value here was answered by a
+    // master that ignores the field: that master extended the untouched block
+    // instead of dropping it, so the client must not count the release as
+    // applied.
+    optional bool release_applied = 2;
 }
 
 message AssignWorkerRequest {

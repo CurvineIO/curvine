@@ -50,6 +50,50 @@ impl Default for MasterHandshake {
     }
 }
 
+/// The cached handshake together with the peer that reported it.
+///
+/// Published and read as one value: a contract learned from one peer must never
+/// be paired with another peer's identity, or the client could rely on a
+/// capability the peer it is about to talk to does not have.
+#[derive(Clone, Debug, Default)]
+pub struct MasterContract {
+    responder: Option<u64>,
+    handshake: MasterHandshake,
+}
+
+impl MasterContract {
+    pub fn new(responder: Option<u64>, handshake: MasterHandshake) -> Self {
+        Self {
+            responder,
+            handshake,
+        }
+    }
+
+    /// Peer that answered the handshake, or `None` while the session has not
+    /// completed one (the identity of a peer is not known then, so no
+    /// capability may be attributed to anyone).
+    pub fn responder(&self) -> Option<u64> {
+        self.responder
+    }
+
+    pub fn handshake(&self) -> &MasterHandshake {
+        &self.handshake
+    }
+
+    pub fn into_handshake(self) -> MasterHandshake {
+        self.handshake
+    }
+
+    /// Whether `capability` was advertised by the peer that reported this
+    /// contract.
+    pub fn has_capability(&self, capability: &str) -> bool {
+        self.handshake
+            .capabilities()
+            .iter()
+            .any(|cap| cap == capability)
+    }
+}
+
 impl MasterHandshake {
     /// Whether the peer master is a legacy component (no compatibility
     /// contract advertised). Legacy peers are never rejected.
