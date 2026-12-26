@@ -2718,6 +2718,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "curvine-rdma"
+version = "0.6.1-alpha"
+dependencies = [
+ "curvine-error",
+ "curvine-io",
+ "thiserror 1.0.69",
+ "tokio",
+]
+
+[[package]]
 name = "curvine-rocksdb"
 version = "0.6.1-alpha"
 dependencies = [
