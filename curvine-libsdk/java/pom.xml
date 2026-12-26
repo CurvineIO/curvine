@@ -35,7 +35,7 @@
         <scala.version>2.12.18</scala.version>
         <scala.compat.version>2.12</scala.compat.version>
         <dependency.scope>compile</dependency.scope>
-        <protobuf.version>4.37.0</protobuf.version>
+        <protobuf.version>4.37.1</protobuf.version>
         <!-- Hadoop 3.5.0 is compiled for Java 17; the SDK still ships Java 8
              bytecode, so stay on the last Java 8 compatible line until the
              Java baseline moves. -->
@@ -228,7 +228,7 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-source-plugin</artifactId>
-                <version>3.4.0</version>
+                <version>3.5.0</version>
                 <configuration>
                     <attach>true</attach>
                     <skipSource>true</skipSource>
