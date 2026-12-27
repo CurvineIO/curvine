@@ -23,7 +23,9 @@ pub enum CompioDispatch {
     /// Served on the shard. The shard writes this response, unless it is empty.
     Handled(Message),
     /// Not taken. The request, unchanged, goes to `handle` or `async_handle` on
-    /// the Tokio runtime.
+    /// the Tokio runtime, and its response comes back to the shard to be written.
+    /// A service avoids this hand-off by leaving connections that send such
+    /// requests on Tokio, with `HandlerService::compio_accepts`.
     Forward(Message),
 }
 
