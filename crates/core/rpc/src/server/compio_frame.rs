@@ -21,9 +21,10 @@
 use crate::message::{Message, HEAD_SIZE, MAX_FRAME_SIZE, PROTOCOL_USIZE};
 use bytes::BytesMut;
 use compio::buf::{BufResult, IntoInner, IoBuf, IoVectoredBuf};
-use compio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use compio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use curvine_io::{DataSlice, IOError, IOResult};
 use std::cell::Cell;
+use std::io::ErrorKind;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -157,6 +158,56 @@ impl CompioWriteBuffer {
     }
 }
 
+/// `write_vectored_all` that also serves a peer that has shut its sending side
+/// down. io_uring then fails a vectored send with `EAGAIN` once the send buffer
+/// is full, while a plain send still waits for room.
+async fn write_buffers<W: AsyncWrite>(
+    writer: &mut W,
+    mut buffers: CompioWriteBuffer,
+) -> BufResult<(), CompioWriteBuffer> {
+    let total = buffers.total_len();
+    let mut written = 0;
+    let mut vectored = true;
+    while written < total {
+        let result = if vectored {
+            let BufResult(result, slice) = writer.write_vectored(buffers.slice(written)).await;
+            buffers = slice.into_inner();
+            result
+        } else {
+            let BufResult(result, unsent) = writer.write(Unsent { buffers, written }).await;
+            buffers = unsent.buffers;
+            result
+        };
+        match result {
+            Ok(0) => return BufResult(Err(ErrorKind::WriteZero.into()), buffers),
+            Ok(len) => written += len,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == ErrorKind::WouldBlock && vectored => vectored = false,
+            Err(error) => return BufResult(Err(error), buffers),
+        }
+    }
+    BufResult(Ok(()), buffers)
+}
+
+/// The unsent rest of the segment at offset `written`, for a plain write.
+struct Unsent {
+    buffers: CompioWriteBuffer,
+    written: usize,
+}
+
+impl IoBuf for Unsent {
+    fn as_init(&self) -> &[u8] {
+        let mut skip = self.written;
+        for segment in self.buffers.iter_slice() {
+            if skip < segment.len() {
+                return &segment[skip..];
+            }
+            skip -= segment.len();
+        }
+        &[]
+    }
+}
+
 /// RPC framing for one Compio TCP connection.
 ///
 /// Responses must be memory backed. A file-backed payload is rejected rather
@@ -258,7 +309,7 @@ impl CompioRpcFrame {
             Ok(buffers) => buffers,
             Err(error) => return (Err(error), None),
         };
-        let BufResult(result, buffers) = writer.write_vectored_all(buffers).await;
+        let BufResult(result, buffers) = write_buffers(writer, buffers).await;
         (
             result.map_err(|error| IOError::with_msg(error, "Compio write RPC frame")),
             buffers.into_reusable_buffer(),
@@ -350,6 +401,7 @@ mod tests {
     use curvine_io::{DataSlice, IOResult};
     use futures::executor::block_on;
     use std::collections::VecDeque;
+    use std::io::ErrorKind;
     use std::time::Duration;
 
     const TIMEOUT: Duration = Duration::from_secs(2);
@@ -395,6 +447,35 @@ mod tests {
     struct ShortWriter {
         limit: usize,
         written: Vec<u8>,
+    }
+
+    /// Takes `vectored` bytes of one vectored write, then refuses vectored writes.
+    struct BlockedVectoredWriter {
+        vectored: Option<usize>,
+        plain: ShortWriter,
+    }
+
+    impl AsyncWrite for BlockedVectoredWriter {
+        async fn write<T: IoBuf>(&mut self, buf: T) -> BufResult<usize, T> {
+            self.plain.write(buf).await
+        }
+
+        async fn write_vectored<T: IoVectoredBuf>(&mut self, buf: T) -> BufResult<usize, T> {
+            let Some(len) = self.vectored.take() else {
+                return BufResult(Err(ErrorKind::WouldBlock.into()), buf);
+            };
+            let bytes: Vec<u8> = buf.iter_slice().flatten().copied().take(len).collect();
+            self.plain.written.extend_from_slice(&bytes);
+            BufResult(Ok(bytes.len()), buf)
+        }
+
+        async fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        async fn shutdown(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 
     impl AsyncWrite for ShortWriter {
@@ -590,6 +671,24 @@ mod tests {
             let (result, _) = block_on(frame.write(&mut writer, request(5, b"header", b"payload")));
             result.unwrap();
             assert_eq!(writer.written, expected, "limit {limit}");
+        }
+    }
+
+    #[test]
+    fn response_continues_with_plain_writes_when_a_vectored_write_would_block() {
+        let frame = CompioRpcFrame::new(1024).unwrap();
+        let expected = encode(&request(5, b"header", b"payload"));
+        for sent in 0..expected.len() {
+            let mut writer = BlockedVectoredWriter {
+                vectored: Some(sent).filter(|sent| *sent > 0),
+                plain: ShortWriter {
+                    limit: 3,
+                    written: Vec::new(),
+                },
+            };
+            let (result, _) = block_on(frame.write(&mut writer, request(5, b"header", b"payload")));
+            result.unwrap();
+            assert_eq!(writer.plain.written, expected, "{sent} bytes sent first");
         }
     }
 
