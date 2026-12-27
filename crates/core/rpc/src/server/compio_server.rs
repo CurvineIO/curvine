@@ -659,6 +659,30 @@ mod tests {
     }
 
     #[test]
+    fn a_half_closed_peer_gets_the_whole_response() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let server = TestServer::start(compio_conf());
+        let mut client = server.connect();
+        // Too large to sit in the socket buffers, so the server is still writing
+        // it after the read side is closed.
+        let payload = vec![7; 8 * 1024 * 1024];
+        send(&mut client, &request(ECHO, 1, &payload));
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        thread::sleep(Duration::from_millis(200));
+
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        assert!(
+            response.len() > payload.len(),
+            "got {} bytes",
+            response.len()
+        );
+        assert!(response.ends_with(&payload));
+    }
+
+    #[test]
     fn a_connection_over_the_limit_is_closed() {
         if ring_runtime().is_none() {
             return;
