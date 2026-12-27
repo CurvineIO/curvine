@@ -46,6 +46,13 @@ use std::time::{Duration, Instant};
 
 static CLIENT_METRICS: OnceCell<ClientMetrics> = OnceCell::new();
 
+/// A block a writer of this session still owes a release for.
+#[derive(Clone, Copy)]
+struct OrphanRelease {
+    inode: i64,
+    block_id: i64,
+}
+
 // Bound sticky-path state per client session. SessionPathTracker caps retained
 // keys at 4 KiB each and conservatively pins all reads to the leader on overflow.
 const SESSION_PATH_TRACKER_CAPACITY: usize = 1_024;
@@ -120,7 +127,7 @@ pub struct FsContext {
     // dropping it would leave the untouched block for the next sparse resize to
     // extend into a hole. A later writer of the same file re-arms the id, so
     // any master request it carries releases the block.
-    orphan_releases: FastRwLock<HashMap<i64, i64>>,
+    orphan_releases: FastRwLock<HashMap<String, OrphanRelease>>,
 }
 
 impl FsContext {
@@ -290,23 +297,19 @@ impl FsContext {
     ///
     /// Recorded before the request leaves, so a writer that is dropped (a data
     /// timeout aborts the buffer task) leaves the id behind instead of taking
-    /// it. The next writer of the same file adopts it through
-    /// [`Self::take_orphan_release`].
+    /// it. Records are keyed by the path the writer opened, so the lookup at
+    /// open time is local: a session that owes one release must not pay a
+    /// metadata round trip on every unrelated open.
     ///
     /// Returns `false` when the session already tracks
-    /// [`ORPHAN_RELEASE_CAPACITY`] unsettled ids and this one is for another
-    /// file. Every recorded id may be the only copy a cancelled writer has
-    /// left, so the caller has to refuse that request instead of dropping
-    /// somebody else's: an obligation is never taken over by evicting another.
-    ///
-    /// Callers that abort a writer task themselves (a FUSE worker dropping an
-    /// in-flight request) record the id the writer was carrying here, so the
-    /// release is not lost with the task.
-    pub fn record_orphan_release(&self, inode: i64, block_id: i64) -> bool {
+    /// [`ORPHAN_RELEASE_CAPACITY`] files and this one is new. The caller still
+    /// carries the id — dropping the request would lose it with the writer —
+    /// but the release can no longer survive a cancelled request.
+    pub fn record_orphan_release(&self, path: &str, inode: i64, block_id: i64) -> bool {
         let mut releases = self.orphan_releases.write();
-        if let Some(slot) = releases.get_mut(&inode) {
+        if let Some(slot) = releases.get_mut(path) {
             // Same file, newer id: no other obligation is touched.
-            *slot = block_id;
+            *slot = OrphanRelease { inode, block_id };
             return true;
         }
 
@@ -314,33 +317,45 @@ impl FsContext {
             return false;
         }
 
-        releases.insert(inode, block_id);
+        releases.insert(path.to_string(), OrphanRelease { inode, block_id });
         true
     }
 
-    /// Whether this session still owes a release to some file.
-    pub fn has_orphan_releases(&self) -> bool {
-        !self.orphan_releases.read().is_empty()
+    /// The release `path` still owes, as `(inode, block_id)`, without claiming
+    /// it.
+    ///
+    /// An open that spends the release clears the record only after the master
+    /// answered, so a settlement that was cancelled is retried by the next one
+    /// and a concurrent settlement that already applied it is a no-op.
+    pub fn orphan_release_for(&self, path: &str) -> Option<(i64, i64)> {
+        self.orphan_releases
+            .read()
+            .get(path)
+            .map(|release| (release.inode, release.block_id))
     }
 
-    /// The release id a previous writer of `inode` left behind, without
-    /// claiming it: the caller records it again through
-    /// [`Self::record_orphan_release`] before it starts carrying the id.
-    pub(crate) fn orphan_release_for(&self, inode: i64) -> Option<i64> {
-        self.orphan_releases.read().get(&inode).copied()
-    }
-
-    /// Adopt the release id a previous writer of `inode` left behind.
-    pub fn take_orphan_release(&self, inode: i64) -> Option<i64> {
-        self.orphan_releases.write().remove(&inode)
-    }
-
-    /// Forget the record once the request carrying the id was answered.
-    pub(crate) fn clear_orphan_release(&self, inode: i64, block_id: i64) {
+    /// Forget the record once a request carrying the id was answered.
+    pub(crate) fn clear_orphan_release(&self, path: &str, block_id: i64) {
         let mut releases = self.orphan_releases.write();
-        if releases.get(&inode) == Some(&block_id) {
-            releases.remove(&inode);
+        if releases
+            .get(path)
+            .is_some_and(|release| release.block_id == block_id)
+        {
+            releases.remove(path);
         }
+    }
+
+    /// Follow a rename: the file, and the release it owes, moved together.
+    pub(crate) fn rename_orphan_release(&self, from: &str, to: &str) {
+        let mut releases = self.orphan_releases.write();
+        if let Some(release) = releases.remove(from) {
+            releases.insert(to.to_string(), release);
+        }
+    }
+
+    /// A deleted file no longer owes a release: its blocks went with it.
+    pub(crate) fn forget_orphan_release(&self, path: &str) {
+        self.orphan_releases.write().remove(path);
     }
 
     pub(crate) fn session_path_tracker(&self) -> &SessionPathTracker {
@@ -818,33 +833,50 @@ mod tests {
     #[test]
     fn an_unsettled_release_is_never_evicted_for_another_file() {
         let ctx = context(1_000);
+        let path_for = |inode: i64| format!("/file-{inode}");
         for inode in 0..ORPHAN_RELEASE_CAPACITY as i64 {
-            assert!(ctx.record_orphan_release(inode, 100 + inode));
+            assert!(ctx.record_orphan_release(&path_for(inode), inode, 100 + inode));
         }
 
-        // A file the session already tracks keeps its slot: taking a newer id
-        // for it does not touch another file's obligation.
-        assert!(ctx.record_orphan_release(0, 9_999));
-        assert_eq!(ctx.take_orphan_release(0), Some(9_999));
-        assert_eq!(
-            ctx.take_orphan_release(1),
-            Some(101),
-            "a neighbour is untouched"
-        );
-        assert!(ctx.record_orphan_release(0, 100));
-        assert!(ctx.record_orphan_release(1, 101));
+        // A path the session already tracks keeps its slot: a newer id for it
+        // does not touch another file's obligation.
+        assert!(ctx.record_orphan_release(&path_for(0), 0, 9_999));
+        assert_eq!(ctx.orphan_release_for(&path_for(0)), Some((0, 9_999)));
+        assert!(ctx.record_orphan_release(&path_for(0), 0, 100));
+        assert_eq!(ctx.orphan_release_for(&path_for(1)), Some((1, 101)));
 
-        // A new file is refused: the ids of the others may each be the only
+        // A new path is refused: the ids of the others may each be the only
         // copy a cancelled writer has left.
-        assert!(!ctx.record_orphan_release(-5, 1));
-        assert_eq!(ctx.take_orphan_release(-5), None);
-        for inode in 1..ORPHAN_RELEASE_CAPACITY as i64 {
+        assert!(!ctx.record_orphan_release("/other", -5, 1));
+        assert_eq!(ctx.orphan_release_for("/other"), None);
+        for inode in 0..ORPHAN_RELEASE_CAPACITY as i64 {
             assert_eq!(
-                ctx.take_orphan_release(inode),
-                Some(100 + inode),
+                ctx.orphan_release_for(&path_for(inode)),
+                Some((inode, 100 + inode)),
                 "inode {inode} kept its unsettled release"
             );
         }
+    }
+
+    #[test]
+    fn a_release_follows_the_paths_its_file_takes() {
+        let ctx = context(1_000);
+        assert!(ctx.record_orphan_release("/a.log", 7, 42));
+
+        // A remove that names another block leaves the record alone: a newer
+        // request for the same path must not lose it.
+        ctx.clear_orphan_release("/a.log", 43);
+        assert_eq!(ctx.orphan_release_for("/a.log"), Some((7, 42)));
+        ctx.clear_orphan_release("/a.log", 42);
+        assert_eq!(ctx.orphan_release_for("/a.log"), None);
+
+        // Rename moves the obligation, delete drops it.
+        assert!(ctx.record_orphan_release("/a.log", 7, 42));
+        ctx.rename_orphan_release("/a.log", "/b.log");
+        assert_eq!(ctx.orphan_release_for("/a.log"), None);
+        assert_eq!(ctx.orphan_release_for("/b.log"), Some((7, 42)));
+        ctx.forget_orphan_release("/b.log");
+        assert_eq!(ctx.orphan_release_for("/b.log"), None);
     }
 
     #[test]

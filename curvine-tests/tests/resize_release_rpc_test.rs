@@ -187,10 +187,17 @@ fn a_write_open_settles_the_release_a_cancelled_writer_left() -> CommonResult<()
         let inode = master.file_status(path.path())?.id;
         let context = fs.fs_client().context().clone();
         assert!(
-            context.record_orphan_release(inode, pre_allocated[0]),
+            context.record_orphan_release(path.path(), inode, pre_allocated[0]),
             "the session accepts the obligation"
         );
         drop(writer);
+
+        // A create-capable open of an unrelated path must not be blocked by a
+        // record that belongs to another file: the lookup is local, so nothing
+        // is asked about a path the master does not know yet.
+        let other = Path::from_str("/resize_release/unrelated.data")?;
+        let mut other_writer = fs.create(&other, true).await?;
+        other_writer.complete().await?;
 
         let mut writer = fs.open_for_write(&path, false).await?;
         assert!(
@@ -210,6 +217,47 @@ fn a_write_open_settles_the_release_a_cancelled_writer_left() -> CommonResult<()
         let mut expect = vec![0u8; (BLOCK_SIZE * 2) as usize];
         expect.push(b'z');
         assert_eq!(read_all(&fs, &path).await?, expect);
+        Ok(())
+    })
+}
+
+/// The same obligation has to be settled by the resize entry point, which opens
+/// the file for write on its own instead of going through `open_for_write`.
+#[test]
+fn a_resize_settles_the_release_a_cancelled_writer_left() -> CommonResult<()> {
+    let _counts = rpc_count_guard();
+    let testing = Testing::builder().default().build()?;
+    let cluster = testing.start_cluster()?;
+    let mut conf = testing.get_active_cluster_conf()?;
+    conf.client.short_circuit = false;
+    conf.client.block_size = BLOCK_SIZE;
+    conf.client.alloc_first_block_on_create = true;
+    let rt = Arc::new(conf.client_rpc_conf().create_runtime());
+    let fs = testing.get_fs(Some(rt.clone()), Some(conf))?;
+    let master = cluster.get_active_master_fs();
+
+    rt.block_on(async move {
+        fs.handshake().await?;
+
+        let path = Path::from_str("/resize_release/cancelled-resize.data")?;
+        let writer = fs.create(&path, true).await?;
+        let pre_allocated = master_block_ids(&master, path.path())?;
+        assert_eq!(pre_allocated.len(), 1, "create pre-allocates block 0");
+
+        let inode = master.file_status(path.path())?.id;
+        let context = fs.fs_client().context().clone();
+        assert!(context.record_orphan_release(path.path(), inode, pre_allocated[0]));
+        drop(writer);
+
+        fs.resize(&path, FileAllocOpts::with_truncate(0)).await?;
+        assert!(
+            !master_block_ids(&master, path.path())?.contains(&pre_allocated[0]),
+            "the resize must release the block it opens over"
+        );
+        assert!(
+            context.orphan_release_for(path.path()).is_none(),
+            "the settled record is gone"
+        );
         Ok(())
     })
 }

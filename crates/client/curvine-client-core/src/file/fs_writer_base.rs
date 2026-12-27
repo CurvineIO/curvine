@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::block::{BlockWriter, ReplicaReplacer};
+use crate::file::fs_context::ORPHAN_RELEASE_CAPACITY;
 use crate::file::{FsClient, FsContext};
 use curvine_core_error::{err_box, try_option, try_option_mut};
 use curvine_error::FsError;
@@ -334,7 +335,7 @@ impl FsWriterBase {
     /// master request that carried it is answered: a request the master rejected
     /// (ENOSPC, lost response, leader change) must be able to resend it, or the
     /// next resize would extend the untouched block into a hole.
-    fn release_block_for_request(&mut self) -> FsResult<Option<i64>> {
+    fn release_block_for_request(&mut self) -> Option<i64> {
         self.adopt_release()
     }
 
@@ -347,29 +348,29 @@ impl FsWriterBase {
     /// extended into a hole by a later sparse resize. The record is written
     /// before the request that carries the id leaves and cleared once it was
     /// answered.
-    fn adopt_release(&mut self) -> FsResult<Option<i64>> {
-        let inode = self.file_blocks.status.id;
+    fn adopt_release(&mut self) -> Option<i64> {
         if self.pending_release.is_none() {
-            let candidate = self
-                .first_block
-                .as_ref()
-                .map(|v| v.block.id)
-                .or_else(|| self.fs_context.orphan_release_for(inode));
+            let candidate = self.first_block.as_ref().map(|v| v.block.id).or_else(|| {
+                self.fs_context
+                    .orphan_release_for(self.path.path())
+                    .map(|(_, block_id)| block_id)
+            });
 
-            let Some(block_id) = candidate else {
-                return Ok(None);
-            };
+            let block_id = candidate?;
 
-            // The session copy is what makes the release survive a task that is
-            // aborted mid-request. When the session cannot take another
-            // obligation, the request is refused rather than sent with a
-            // release whose only copy can die with this task.
-            if !self.fs_context.record_orphan_release(inode, block_id) {
-                return Err(FsError::common(format!(
-                    "this client tracks too many unsettled block releases to guarantee that \
-                     releasing block {block_id} of {} survives a cancelled write",
+            if !self.fs_context.record_orphan_release(
+                self.path.path(),
+                self.file_blocks.status.id,
+                block_id,
+            ) {
+                // Carrying the release is still the safe move: failing here
+                // would drop this writer, and with it the only id for the
+                // block. Only a request cancelled in this state can lose it.
+                warn!(
+                    "this client already tracks the releases of {} files, so releasing block                      {block_id} of {} could not be resumed after a cancelled write",
+                    ORPHAN_RELEASE_CAPACITY,
                     self.path.path()
-                )));
+                );
             }
 
             // Recorded first, so dropping the source cannot lose the id.
@@ -377,21 +378,20 @@ impl FsWriterBase {
             self.pending_release = Some(block_id);
         }
 
-        Ok(self.pending_release)
+        self.pending_release
     }
 
     /// Whether a resize has to deal with an untouched pre-allocated block,
     /// adopting the one a cancelled writer left behind.
-    fn has_pending_release(&mut self) -> FsResult<bool> {
-        let adopted = self.adopt_release()?.is_some();
-        Ok(adopted || self.first_block.is_some())
+    fn has_pending_release(&mut self) -> bool {
+        self.adopt_release().is_some() || self.first_block.is_some()
     }
 
     /// The master answered the request that carried the pending release.
     fn confirm_release(&mut self) {
         if let Some(block_id) = self.pending_release {
             self.fs_context
-                .clear_orphan_release(self.file_blocks.status.id, block_id);
+                .clear_orphan_release(self.path.path(), block_id);
         }
         self.pending_release = None;
     }
@@ -403,7 +403,7 @@ impl FsWriterBase {
     /// hole. CompleteFile carries the release id in every master version, so
     /// this is the fallback that needs no capability.
     async fn settle_pending_release(&mut self) -> FsResult<()> {
-        if !self.has_pending_release()? {
+        if !self.has_pending_release() {
             return Ok(());
         }
 
@@ -496,7 +496,7 @@ impl FsWriterBase {
         }
 
         let commit_blocks = self.file_blocks.take_commit_blocks();
-        let release_block_id = self.release_block_for_request()?;
+        let release_block_id = self.release_block_for_request();
         if !commit_blocks.is_empty() || release_block_id.is_some() {
             let committed_len = self.committed_len();
             let result = self
@@ -561,7 +561,7 @@ impl FsWriterBase {
             self.durable_blocks.insert(commit.block_id);
         }
 
-        let release_block_id = self.release_block_for_request()?;
+        let release_block_id = self.release_block_for_request();
         let result = self
             .fs_client
             .complete_file_release(
@@ -834,14 +834,14 @@ impl FsWriterBase {
         let publish_data = self.cur_writer.is_some()
             || !self.cache_writers.is_empty()
             || self.file_blocks.has_commit_blocks();
-        let has_release = self.has_pending_release()?;
+        let has_release = self.has_pending_release();
         let release_on_resize = opts.truncate && has_release;
         if should_flush_before_resize(publish_data, has_release, release_on_resize) {
             self.flush().await?;
         }
 
         if release_on_resize {
-            if let Some(block_id) = self.release_block_for_request()? {
+            if let Some(block_id) = self.release_block_for_request() {
                 let release_opts = opts.clone();
                 // `None` means no leader confirmed the capability for this
                 // request, so the release stays pending and the flush below
@@ -880,7 +880,7 @@ impl FsWriterBase {
             }
         }
 
-        if self.has_pending_release()? {
+        if self.has_pending_release() {
             self.flush().await?;
         }
         self.fs_client
@@ -896,6 +896,7 @@ mod tests {
         complete_writers_in_place, needs_append_block, record_durable_commit,
         should_flush_before_resize, PendingBlockWriter,
     };
+    use crate::file::fs_context::ORPHAN_RELEASE_CAPACITY;
     use crate::file::FsContext;
     use curvine_config::ClusterConf;
     use curvine_error::{FsError, FsResult};
@@ -942,55 +943,51 @@ mod tests {
     fn a_cancelled_writer_leaves_its_release_for_the_next_one() {
         let context = orphan_release_context();
         let block_id = 4_242;
+        let path = "/cancel.data";
 
         // What the aborted buffer task leaves behind when its resize never came
         // back: the session copy of the id.
-        context.record_orphan_release(17, block_id);
+        assert!(context.record_orphan_release(path, 17, block_id));
 
         // The next writer of the same file has no pre-allocation of its own, but
         // adopts the id on the request that carries it, so its resize still
         // releases the untouched block.
         let mut writer = empty_file_writer(context.clone(), 17);
-        assert_eq!(writer.release_block_for_request().unwrap(), Some(block_id));
+        assert_eq!(writer.release_block_for_request(), Some(block_id));
         assert_eq!(
-            context.take_orphan_release(17),
-            Some(block_id),
-            "carrying the id re-arms the record, so a cancel still keeps it"
+            context.orphan_release_for(path),
+            Some((17, block_id)),
+            "carrying the id leaves the record in place, so a cancel keeps it"
         );
 
         // Answering the request is what forgets the record for good.
-        context.record_orphan_release(17, block_id);
         writer.confirm_release();
         assert_eq!(
-            context.take_orphan_release(17),
+            context.orphan_release_for(path),
             None,
             "an answered release leaves nothing behind"
         );
 
         // The resize entry point adopts it too, for a writer that reaches the
         // resize without a flush first.
-        context.record_orphan_release(17, block_id);
+        assert!(context.record_orphan_release(path, 17, block_id));
         let mut writer = empty_file_writer(context.clone(), 17);
-        assert!(writer.has_pending_release().unwrap());
+        assert!(writer.has_pending_release());
         assert_eq!(writer.pending_release, Some(block_id));
-        assert_eq!(context.take_orphan_release(17), Some(block_id));
-        context.record_orphan_release(17, block_id);
 
-        // A writer that settles the release clears the record; a stale one may
-        // not clear somebody else's.
+        // A stale answer may not clear a newer obligation for the same path.
+        assert!(context.record_orphan_release(path, 17, block_id + 1));
         writer.confirm_release();
-        context.record_orphan_release(17, block_id);
-        context.clear_orphan_release(17, block_id + 1);
-        assert_eq!(context.take_orphan_release(17), Some(block_id));
+        assert_eq!(context.orphan_release_for(path), Some((17, block_id + 1)));
     }
 
     #[test]
-    fn a_session_that_cannot_track_another_release_refuses_the_write() {
+    fn a_session_that_cannot_track_another_release_still_carries_it() {
         let context = orphan_release_context();
         // The session already owes a release for every file it can track.
-        let capacity = crate::file::fs_context::ORPHAN_RELEASE_CAPACITY as i64;
+        let capacity = ORPHAN_RELEASE_CAPACITY as i64;
         for inode in 0..capacity {
-            assert!(context.record_orphan_release(inode, 1));
+            assert!(context.record_orphan_release(&format!("/file-{inode}"), inode, 1));
         }
 
         let block = LocatedBlock::new(
@@ -999,17 +996,15 @@ mod tests {
         );
         let mut writer = empty_file_writer(context.clone(), 10_000).with_first_block(Some(block));
 
-        // No slot for this file: the write is refused instead of taking over
-        // another file's unsettled id.
-        assert!(writer.has_pending_release().is_err());
-        // The refusal spends nothing: the block is still this writer's.
-        assert!(writer.pending_release.is_none());
-        assert!(writer.first_block.is_some());
-
-        // With a slot freed the same writer adopts it as usual.
-        assert!(context.take_orphan_release(0).is_some());
-        assert!(writer.has_pending_release().unwrap());
+        // No slot for this file, but the write goes on: failing here would drop
+        // the writer and take the only release id of the block with it.
+        assert!(writer.has_pending_release());
         assert_eq!(writer.pending_release, Some(11));
+        assert_eq!(
+            context.orphan_release_for("/cancel.data"),
+            None,
+            "nothing was recorded for the refused file"
+        );
     }
 
     #[test]

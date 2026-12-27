@@ -318,13 +318,6 @@ impl FsClient {
         flags: OpenFlags,
         alloc_first_block: bool,
     ) -> FsResult<(FileBlocks, Option<LocatedBlock>)> {
-        // A write-open hands every block of the file to the opener in the
-        // master, after which a release of the untouched pre-allocated tail is
-        // no longer allowed. A block a cancelled writer of this session still
-        // owes a release for is therefore released first, or the next sparse
-        // resize would extend it into a hole.
-        self.settle_orphan_release(path).await?;
-
         let alloc = alloc_first_block
             && self.can_alloc_first_block()
             && !flags.read_only()
@@ -341,11 +334,21 @@ impl FsClient {
     ) -> FsResult<(FileBlocks, Option<LocatedBlock>)> {
         // Any non-read-only access mode or status bit could create or mutate
         // metadata. Treat unknown flag bits conservatively as a write too.
-        let _mutation_guard = if flags.bits() != OpenFlags::RDONLY.bits() {
+        let writable = flags.bits() != OpenFlags::RDONLY.bits();
+        let _mutation_guard = if writable {
             self.mutation_guard([path])
         } else {
             None
         };
+
+        if writable {
+            // Every writable open hands the file's blocks to the opener in the
+            // master, after which a release of an untouched pre-allocated tail
+            // is no longer allowed. Spending what this session still owes here
+            // covers every writable open, including the ones that do not go
+            // through `open_for_write`.
+            self.settle_orphan_release(path).await?;
+        }
         let header = OpenFileRequest {
             path: path.encode(),
             opts: ProtoUtils::create_opts_to_pb(opts, self.context.clone_client_name()),
@@ -1251,42 +1254,29 @@ impl FsClient {
     /// Apply a release a cancelled writer of this session left behind.
     ///
     /// The id is kept in the session so an aborted buffer task cannot lose it
-    /// (see [`FsContext::record_orphan_release`]), and this is the point where
-    /// it has to be spent: after a write-open the master treats the block as
-    /// handed to the opener and refuses to release it, so the untouched tail
-    /// would be extended into a hole no worker ever wrote. CompleteFile carries
-    /// the release in every master version, and a block that is already gone
-    /// makes it a no-op.
-    pub async fn settle_orphan_release(&self, path: &Path) -> FsResult<()> {
-        if !self.context.has_orphan_releases() {
-            return Ok(());
-        }
-
-        let status = self.file_status(path).await?;
-        let Some(block_id) = self.context.take_orphan_release(status.id) else {
+    /// (see [`FsContext::record_orphan_release`]), and a writable open is where
+    /// it has to be spent: afterwards the master treats the file's blocks as
+    /// handed to the opener and refuses to release them, so the untouched tail
+    /// would be extended into a hole no worker ever wrote.
+    ///
+    /// The record is looked up by path in the session, so an open that owes
+    /// nothing pays no request, a path the master does not know yet (a create)
+    /// is not an error, and a follower-routed reply cannot make the lookup
+    /// stale. The release itself rides on a flush: `CompleteFile` carries it in
+    /// every master version, and `len` never shrinks the file, so passing zero
+    /// leaves the length alone.
+    async fn settle_orphan_release(&self, path: &Path) -> FsResult<()> {
+        let Some((inode, block_id)) = self.context.orphan_release_for(path.path()) else {
             return Ok(());
         };
 
-        let settled = self
-            .complete_file_release(
-                path,
-                status.id,
-                status.len,
-                Vec::new(),
-                true,
-                None,
-                Some(block_id),
-            )
-            .await;
-        match settled {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                // The obligation outlives this attempt: a later write-open or
-                // resize of the file retries it.
-                self.context.record_orphan_release(status.id, block_id);
-                Err(e)
-            }
-        }
+        // Cleared only after the answer: a settlement that was cancelled has to
+        // be retried by the next open, and one that already applied the release
+        // makes this a no-op.
+        self.flush_file_by_id(path, inode, 0, Vec::new(), Some(block_id))
+            .await?;
+        self.context.clear_orphan_release(path.path(), block_id);
+        Ok(())
     }
 
     pub async fn resize(&self, path: &Path, alloc_opts: FileAllocOpts) -> FsResult<FileBlocks> {

@@ -248,7 +248,14 @@ impl CurvineFileSystem {
         dst: &Path,
         flags: RenameFlags,
     ) -> FsResult<bool> {
-        self.fs_client.rename(src, dst, flags).await
+        let renamed = self.fs_client.rename(src, dst, flags).await?;
+        if renamed {
+            // A release this session still owes belongs to the file, so it
+            // follows the file to its new path.
+            self.fs_context
+                .rename_orphan_release(src.path(), dst.path());
+        }
+        Ok(renamed)
     }
 
     pub async fn delete(&self, path: &Path, recursive: bool) -> FsResult<DeleteResult> {
@@ -261,9 +268,13 @@ impl CurvineFileSystem {
         recursive: bool,
         skip_trash: bool,
     ) -> FsResult<DeleteResult> {
-        self.fs_client
+        let deleted = self
+            .fs_client
             .delete_with_opts(path, recursive, skip_trash)
-            .await
+            .await?;
+        // A deleted file takes its owed release with it: its blocks are gone.
+        self.fs_context.forget_orphan_release(path.path());
+        Ok(deleted)
     }
 
     /// Deletes without waiting for the master to reclaim the entry; see
