@@ -1466,15 +1466,16 @@ impl MasterHandler {
     }
 
     fn set_attr_retry_check(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
-        if self.check_is_retry(ctx.msg.req_id())? {
-            return ctx.response(SetAttrResponse::default());
-        }
-
         let header: SetAttrRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.path.to_string()), None);
 
-        let opts = ProtoUtils::set_attr_opts_from_pb(header.opts);
-        let status = self.fs.set_attr(header.path, opts)?;
+        let req_id = ctx.msg.req_id();
+        let status = if self.check_is_retry(req_id)? {
+            self.fs.file_status(&header.path)?
+        } else {
+            let opts = ProtoUtils::set_attr_opts_from_pb(header.opts);
+            self.set_req_cache(req_id, self.fs.set_attr(header.path, opts))?
+        };
 
         ctx.response(SetAttrResponse {
             status: ProtoUtils::file_status_to_pb(status),
@@ -1488,18 +1489,20 @@ impl MasterHandler {
             Some(header.link.to_string()),
         );
 
-        if self.check_is_retry(ctx.msg.req_id())? {
+        let req_id = ctx.msg.req_id();
+        if self.check_is_retry(req_id)? {
             return ctx.response(SymlinkResponse::default());
         }
 
-        self.fs.symlink_with_owner_group(
+        let res = self.fs.symlink_with_owner_group(
             &header.target,
             &header.link,
             header.force,
             header.mode,
             header.owner,
             header.group,
-        )?;
+        );
+        self.set_req_cache(req_id, res)?;
 
         ctx.response(SymlinkResponse::default())
     }
@@ -1613,11 +1616,13 @@ impl MasterHandler {
             Some(header.dst_path.to_string()),
         );
 
-        if self.check_is_retry(ctx.msg.req_id())? {
+        let req_id = ctx.msg.req_id();
+        if self.check_is_retry(req_id)? {
             return ctx.response(LinkResponse::default());
         }
 
-        self.fs.link(&header.src_path, &header.dst_path)?;
+        let res = self.fs.link(&header.src_path, &header.dst_path);
+        self.set_req_cache(req_id, res)?;
 
         ctx.response(LinkResponse::default())
     }
@@ -3135,6 +3140,150 @@ mod tests {
 
         let cursor = parse_trash_page_token("/.Trash/1-a").unwrap();
         assert_eq!(cursor.path, "/.Trash/1-a");
+    }
+
+    #[test]
+    fn set_attr_retry_returns_updated_status_and_records_failures() {
+        let (_master, handler) = test_rpc_handler(&Utils::rand_str(6));
+        handler
+            .fs
+            .master_monitor
+            .set_role_for_test(curvine_raft::raft::RoleState::Leader);
+        handler.fs.create("/retry-attr", true).unwrap();
+
+        let req = SetAttrRequest {
+            path: "/retry-attr".to_string(),
+            opts: SetAttrOptsProto {
+                mode: Some(0o600),
+                mtime: Some(12_345),
+                ..Default::default()
+            },
+        };
+        let msg = Builder::new_rpc(RpcCode::SetAttr as i8)
+            .proto_header(req)
+            .build();
+
+        let mut first_ctx = RpcContext::new(&msg);
+        let first_rep: SetAttrResponse = handler
+            .set_attr_retry_check(&mut first_ctx)
+            .expect("first set_attr must succeed")
+            .parse_header()
+            .unwrap();
+        assert_eq!(first_rep.status.path, "/retry-attr");
+        assert_eq!(first_rep.status.mode, 0o600);
+        assert_eq!(first_rep.status.mtime, 12_345);
+
+        let mut retry_ctx = RpcContext::new(&msg);
+        let retry_rep: SetAttrResponse = handler
+            .set_attr_retry_check(&mut retry_ctx)
+            .expect("retried set_attr must succeed instead of returning InProgress")
+            .parse_header()
+            .unwrap();
+        assert_eq!(retry_rep.status.id, first_rep.status.id);
+        assert_eq!(retry_rep.status.path, "/retry-attr");
+        assert_eq!(retry_rep.status.mode, 0o600);
+        assert_eq!(retry_rep.status.mtime, 12_345);
+
+        // Failed requests must record Failed (not stay stuck in Init/InProgress).
+        let missing = SetAttrRequest {
+            path: "/missing-attr".to_string(),
+            opts: SetAttrOptsProto::default(),
+        };
+        let missing_msg = Builder::new_rpc(RpcCode::SetAttr as i8)
+            .proto_header(missing)
+            .build();
+        let err1 = handler
+            .set_attr_retry_check(&mut RpcContext::new(&missing_msg))
+            .unwrap_err();
+        assert!(matches!(err1, FsError::FileNotFound(_)), "{err1}");
+        let err2 = handler
+            .set_attr_retry_check(&mut RpcContext::new(&missing_msg))
+            .unwrap_err();
+        assert!(matches!(err2, FsError::FileNotFound(_)), "{err2}");
+    }
+
+    #[test]
+    fn symlink_and_link_retries_record_cache_status() {
+        let (_master, handler) = test_rpc_handler(&Utils::rand_str(6));
+        handler
+            .fs
+            .master_monitor
+            .set_role_for_test(curvine_raft::raft::RoleState::Leader);
+        handler.fs.create("/retry-src", true).unwrap();
+
+        let sym_req = SymlinkRequest {
+            target: "/retry-src".to_string(),
+            link: "/retry-sym".to_string(),
+            force: false,
+            mode: 0o777,
+            owner: None,
+            group: None,
+        };
+        let sym_msg = Builder::new_rpc(RpcCode::Symlink as i8)
+            .proto_header(sym_req)
+            .build();
+        handler
+            .symlink_retry_check(&mut RpcContext::new(&sym_msg))
+            .expect("first symlink must succeed");
+        handler
+            .symlink_retry_check(&mut RpcContext::new(&sym_msg))
+            .expect("retried symlink must succeed instead of returning InProgress");
+
+        let bad_sym = SymlinkRequest {
+            target: "/retry-src".to_string(),
+            link: "/retry-sym".to_string(),
+            force: false,
+            mode: 0o777,
+            owner: None,
+            group: None,
+        };
+        let bad_sym_msg = Builder::new_rpc(RpcCode::Symlink as i8)
+            .proto_header(bad_sym)
+            .build();
+        let sym_err1 = handler
+            .symlink_retry_check(&mut RpcContext::new(&bad_sym_msg))
+            .unwrap_err();
+        assert!(
+            matches!(sym_err1, FsError::FileAlreadyExists(_)),
+            "{sym_err1}"
+        );
+        let sym_err2 = handler
+            .symlink_retry_check(&mut RpcContext::new(&bad_sym_msg))
+            .unwrap_err();
+        assert!(
+            matches!(sym_err2, FsError::FileAlreadyExists(_)),
+            "{sym_err2}"
+        );
+
+        let link_req = LinkRequest {
+            src_path: "/retry-src".to_string(),
+            dst_path: "/retry-hardlink".to_string(),
+        };
+        let link_msg = Builder::new_rpc(RpcCode::Link as i8)
+            .proto_header(link_req)
+            .build();
+        handler
+            .link_retry_check(&mut RpcContext::new(&link_msg))
+            .expect("first link must succeed");
+        handler
+            .link_retry_check(&mut RpcContext::new(&link_msg))
+            .expect("retried link must succeed instead of returning InProgress");
+
+        let bad_link = LinkRequest {
+            src_path: "/missing-src".to_string(),
+            dst_path: "/retry-hardlink-2".to_string(),
+        };
+        let bad_link_msg = Builder::new_rpc(RpcCode::Link as i8)
+            .proto_header(bad_link)
+            .build();
+        let link_err1 = handler
+            .link_retry_check(&mut RpcContext::new(&bad_link_msg))
+            .unwrap_err();
+        assert!(matches!(link_err1, FsError::FileNotFound(_)), "{link_err1}");
+        let link_err2 = handler
+            .link_retry_check(&mut RpcContext::new(&bad_link_msg))
+            .unwrap_err();
+        assert!(matches!(link_err2, FsError::FileNotFound(_)), "{link_err2}");
     }
 }
 
