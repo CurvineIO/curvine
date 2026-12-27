@@ -49,7 +49,7 @@ jobs:
   #   test-unit      codec/error, runtime, openraft, raft, build-info/sys/client, master, cancellation/lifecycle, metrics, oss-hdfs
   #   test-services  etcd, transfer, s3 gateway, cli, ufs, script tests
   #   cluster-tests  follower reads, journal rebuild, replication
-  #   compio-net     clippy and curvine-rpc unit tests with the `compio-net` feature
+  #   compio-net     clippy, unit tests and a Worker read test with the `compio-net` feature
   #
   # Each job restores the third-party dependency artifacts (~1:15) and compiles
   # only the workspace crates it needs, so the jobs overlap instead of queueing
@@ -278,6 +278,7 @@ jobs:
       - name: Run compio-net clippy
         run: |
           cargo clippy --locked -p curvine-rpc --features compio-net --all-targets --jobs ${{ env.CARGO_BUILD_JOBS }} -- --deny warnings --allow clippy::uninlined-format-args
+          cargo clippy --locked -p curvine-worker --features compio-net --all-targets --jobs ${{ env.CARGO_BUILD_JOBS }} -- --deny warnings --allow clippy::uninlined-format-args
 
       - name: Run compio-net unit tests
         env:
@@ -285,6 +286,13 @@ jobs:
           CURVINE_REQUIRE_IO_URING: "1"
         run: |
           cargo test --locked -p curvine-rpc --features compio-net --lib --jobs ${{ env.CARGO_BUILD_JOBS }}
+          cargo test --locked -p curvine-config --features curvine-rpc/compio-net --lib --jobs ${{ env.CARGO_BUILD_JOBS }}
+
+      - name: Run compio-net Worker read test
+        env:
+          CURVINE_REQUIRE_IO_URING: "1"
+        run: |
+          cargo test --locked -p curvine-tests --features compio-net --test compio_read_test --jobs ${{ env.CARGO_BUILD_JOBS }}
 
   # The build gate: every binary in the workspace is linked here (curvine-libsdk
   # is a cdylib, the CLI/gateway/bench bins are not covered by any test target),
