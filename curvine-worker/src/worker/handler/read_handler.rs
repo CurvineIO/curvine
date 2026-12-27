@@ -15,12 +15,18 @@
 use crate::worker::block::BlockStore;
 use crate::worker::handler::ReadContext;
 use crate::worker::storage::BlockReadContext;
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+use crate::worker::storage::PositionalRead;
 use crate::worker::{Worker, WorkerMetrics};
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+use bytes::BytesMut;
 use curvine_config::ClientConf;
 use curvine_core_error::ErrorExt;
 use curvine_core_error::{err_box, ternary, try_option_mut, CommonResult};
 use curvine_error::FsError;
 use curvine_error::FsResult;
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+use curvine_io::IOResult;
 use curvine_io::{CacheManager, ReadAheadTask};
 use curvine_proto::{BlockReadResponse, DataHeaderProto};
 use curvine_rpc::message::{Builder, Message, RequestStatus};
@@ -194,14 +200,33 @@ impl ReadHandler {
         Ok(())
     }
 
-    pub fn read(&mut self, msg: &Message) -> FsResult<Message> {
-        let file = try_option_mut!(self.file);
-        let context = try_option_mut!(self.context);
-
+    /// Apply the offset a data request may carry.
+    fn seek_to_request(file: &mut BlockReadContext, msg: &Message) -> FsResult<()> {
         if msg.header_len() > 0 {
             let header: DataHeaderProto = msg.parse_header()?;
             file.seek_to(header.offset)?;
         }
+        Ok(())
+    }
+
+    fn record_read(&self, len: usize, used_us: u64) {
+        if used_us >= self.io_slow_us {
+            let path = self.file.as_ref().map_or("", |file| file.path());
+            warn!(
+                "Slow read data from disk cost: {}us (threshold={}us), path: {} ",
+                used_us, self.io_slow_us, path
+            );
+        }
+        self.metrics.read_bytes.inc_by(len as i64);
+        self.metrics.read_time_us.inc_by(used_us as i64);
+        self.metrics.read_count.inc();
+    }
+
+    pub fn read(&mut self, msg: &Message) -> FsResult<Message> {
+        let file = try_option_mut!(self.file);
+        let context = try_option_mut!(self.context);
+
+        Self::seek_to_request(file, msg)?;
 
         let spend = TimeSpent::new();
         if let Some(local) = file.as_local_mut() {
@@ -220,18 +245,54 @@ impl ReadHandler {
             }
         };
 
-        let used = spend.used_us();
-        if used >= self.io_slow_us {
-            warn!(
-                "Slow read data from disk cost: {}us (threshold={}us), path: {} ",
-                used,
-                self.io_slow_us,
-                file.path()
-            );
+        self.record_read(region.len(), spend.used_us());
+
+        Ok(msg.success_with_data(None, region))
+    }
+
+    /// A handle to the block file of the open read session. `None` when there is
+    /// none, as for a short-circuit session.
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    pub(crate) fn local_file(&self) -> FsResult<Option<std::fs::File>> {
+        match &self.file {
+            Some(file) => Ok(file.local_file()?),
+            None => Ok(None),
         }
-        self.metrics.read_bytes.inc_by(region.len() as i64);
-        self.metrics.read_time_us.inc_by(used as i64);
-        self.metrics.read_count.inc();
+    }
+
+    /// The first half of [`Self::read`], for a caller that reads the file itself.
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    pub(crate) fn plan_read(&mut self, msg: &Message) -> FsResult<PositionalRead> {
+        let file = try_option_mut!(self.file);
+        let context = try_option_mut!(self.context);
+
+        Self::seek_to_request(file, msg)?;
+        let read = file
+            .plan_read(context.chunk_size)
+            .inspect_err(|e| Self::record_read_error(self.metrics, context.dir_id, e))?;
+        self.last_task = file.read_ahead(&self.os_cache, &read, self.last_task.take());
+        Ok(read)
+    }
+
+    /// The second half: `data` is what the planned file read returned.
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    pub(crate) fn finish_read(
+        &mut self,
+        msg: &Message,
+        read: PositionalRead,
+        data: IOResult<BytesMut>,
+        used_us: u64,
+    ) -> FsResult<Message> {
+        let file = try_option_mut!(self.file);
+        let context = try_option_mut!(self.context);
+
+        let region = data
+            .and_then(|data| file.finish_read(read, data))
+            .inspect_err(|e| Self::record_read_error(self.metrics, context.dir_id, e))?;
+
+        self.record_read(region.len(), used_us);
+        self.metrics.compio_read_count.inc();
+        self.metrics.compio_read_bytes.inc_by(region.len() as i64);
 
         Ok(msg.success_with_data(None, region))
     }
