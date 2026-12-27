@@ -20,8 +20,6 @@ use crate::worker::replication::worker_replication_handler::WorkerReplicationHan
 use crate::worker::task::TaskManager;
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
 use crate::worker::Worker;
-#[cfg(all(feature = "compio-net", target_os = "linux"))]
-use bytes::BytesMut;
 use curvine_core_error::err_box;
 use curvine_error::FsError;
 use curvine_error::FsResult;
@@ -221,11 +219,10 @@ impl WorkerHandler {
         let read = self.with_reader(msg, |reader| reader.plan_read(msg))?;
 
         let spend = TimeSpent::new();
-        let data = match read.device_len() {
-            // Entirely in the sparse tail.
-            0 => Ok(BytesMut::new()),
-            len => io.read_local_file(read.device_offset(), len).await,
-        };
+        // A range in the sparse tail has no bytes to read, but is still admitted.
+        let data = io
+            .read_local_file(read.device_offset(), read.device_len(), read.response_len())
+            .await;
         let used_us = spend.used_us();
 
         self.with_reader(msg, |reader| reader.finish_read(msg, read, data, used_us))

@@ -14,6 +14,7 @@
 
 use crate::message::{MAX_FRAME_SIZE, PROTOCOL_USIZE};
 use curvine_io::IOResult;
+use curvine_runtime::common::ByteUnit;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -22,6 +23,11 @@ const MAX_RING_CAPACITY: u32 = 32768;
 /// Each shard preallocates its task queue at `command_capacity`, so an
 /// unbounded value can exhaust memory and abort the process.
 const MAX_COMMAND_CAPACITY: usize = 1 << 16;
+/// The byte budget has to hold the largest block read a client may ask for.
+const MIN_READ_BYTES: u64 = 16 * ByteUnit::MB;
+/// Budget units are taken with a `u32`.
+const MAX_READ_BYTES: u64 = u32::MAX as u64;
+const MAX_READ_OPS: usize = 1 << 16;
 
 /// Settings of the Compio (io_uring) transport.
 ///
@@ -51,6 +57,11 @@ pub struct CompioConf {
     pub max_connections_per_shard: usize,
     /// Largest RPC frame a shard accepts, in bytes.
     pub max_frame_size: usize,
+    /// File reads a shard has in flight at once. Further reads wait.
+    pub max_read_ops_per_shard: usize,
+    /// Memory a shard's read buffers may hold, from the read until the response
+    /// is sent, such as "256MB". Further reads wait.
+    pub max_read_bytes_per_shard: String,
 }
 
 impl Default for CompioConf {
@@ -63,6 +74,8 @@ impl Default for CompioConf {
             event_interval: 128,
             max_connections_per_shard: 1024,
             max_frame_size: MAX_FRAME_SIZE as usize,
+            max_read_ops_per_shard: 256,
+            max_read_bytes_per_shard: "256MB".to_string(),
         }
     }
 }
@@ -74,6 +87,20 @@ impl CompioConf {
             self.shards
         } else {
             self.cpus.len()
+        }
+    }
+
+    /// `max_read_bytes_per_shard` in bytes.
+    pub fn read_bytes(&self) -> IOResult<usize> {
+        let size = &self.max_read_bytes_per_shard;
+        match ByteUnit::from_str(size) {
+            Ok(bytes) if (MIN_READ_BYTES..=MAX_READ_BYTES).contains(&bytes.as_byte()) => {
+                Ok(bytes.as_byte() as usize)
+            }
+            _ => err_box!(
+                "compio.max_read_bytes_per_shard must be a size between 16MB and 4095MB, not {:?}",
+                size
+            ),
         }
     }
 
@@ -108,6 +135,13 @@ impl CompioConf {
         if self.ring_capacity > MAX_RING_CAPACITY {
             return err_box!("compio.ring_capacity must be at most {}", MAX_RING_CAPACITY);
         }
+        if !(1..=MAX_READ_OPS).contains(&self.max_read_ops_per_shard) {
+            return err_box!(
+                "compio.max_read_ops_per_shard must be between 1 and {}",
+                MAX_READ_OPS
+            );
+        }
+        self.read_bytes()?;
         if !(PROTOCOL_USIZE..=MAX_FRAME_SIZE as usize).contains(&self.max_frame_size) {
             return err_box!(
                 "compio.max_frame_size must be between {} and {}",
@@ -126,6 +160,39 @@ mod tests {
 
     fn error(conf: &CompioConf) -> String {
         conf.validate().unwrap_err().to_string()
+    }
+
+    #[test]
+    fn read_limits_have_bounded_defaults() {
+        let conf = CompioConf::default();
+        assert_eq!(conf.max_read_ops_per_shard, 256);
+        assert_eq!(conf.read_bytes().unwrap(), 256 * 1024 * 1024);
+    }
+
+    #[test]
+    fn read_limits_are_validated() {
+        for ops in [0, (1 << 16) + 1] {
+            let conf = CompioConf {
+                max_read_ops_per_shard: ops,
+                ..Default::default()
+            };
+            assert!(error(&conf).contains("compio.max_read_ops_per_shard"));
+        }
+        for bytes in ["", "lots", "0", "15MB", "4GB"] {
+            let conf = CompioConf {
+                max_read_bytes_per_shard: bytes.to_string(),
+                ..Default::default()
+            };
+            assert!(
+                error(&conf).contains("compio.max_read_bytes_per_shard"),
+                "{bytes}"
+            );
+        }
+        let conf = CompioConf {
+            max_read_bytes_per_shard: "16MB".to_string(),
+            ..Default::default()
+        };
+        conf.validate().unwrap();
     }
 
     #[test]

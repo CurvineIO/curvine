@@ -19,6 +19,9 @@ mod network_backend;
 pub use self::network_backend::NetworkBackend;
 
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
+mod compio_admission;
+
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
 mod compio_dispatch;
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
 pub use self::compio_dispatch::{CompioConnectionIo, CompioDispatch};
