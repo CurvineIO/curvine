@@ -39,10 +39,22 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{channel, Receiver, Sender};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::CancellationToken;
 
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a stopping shard waits for its connections to finish.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+/// How long it then waits for those it has force-closed to end.
+const FORCED_CLOSE_WAIT: Duration = Duration::from_millis(100);
+
+thread_local!(static STOPPING: CancellationToken = CancellationToken::new());
+
+/// Cancelled when the shard of the calling thread stops. A connection must then
+/// finish what it has in hand and return. One still open after the grace period
+/// is closed.
+pub(super) fn stopping() -> CancellationToken {
+    STOPPING.with(Clone::clone)
+}
 
 /// A connection on its way to a shard.
 struct Attachment<C> {
@@ -86,6 +98,9 @@ impl<C: Send + 'static> CompioShards<C> {
     /// `serve` must not block the thread: no `std::thread::sleep`, blocking I/O,
     /// contended `std::sync` locks or long CPU work. One thread serves every
     /// connection of the shard, so blocking it stalls them all.
+    ///
+    /// When the shards stop, `serve` is told through [`stopping`] and its
+    /// socket is left alone for the grace period.
     ///
     /// `serve` must close the connection by dropping the stream, never with
     /// `TcpStream::close`. That waits until no other handle is left, and the
@@ -286,13 +301,14 @@ fn run_shard<C, S, F>(
             registry.set_task(id, task);
         }
 
-        // Closing the sockets completes the pending reads and writes, so the
-        // connection tasks can finish and release their buffers.
+        // The sockets are not shut down yet: on io_uring, a large vectored write
+        // fails with EAGAIN once the read side of its socket is shut down.
+        STOPPING.with(CancellationToken::cancel);
+        registry.wait_empty(config.shutdown_grace).await;
+        // Completes the pending reads and writes of the connections that are
+        // left, so their tasks can finish and release their buffers.
         registry.shutdown_all();
-        let deadline = Instant::now() + config.shutdown_grace;
-        while !registry.is_empty() && Instant::now() < deadline {
-            compio::time::sleep(Duration::from_millis(10)).await;
-        }
+        registry.wait_empty(FORCED_CLOSE_WAIT).await;
 
         // Dropping the runtime frees the tasks left only if none of them holds a
         // `Runtime`, so they must be gone before that. A cancelled task is
@@ -396,6 +412,14 @@ impl ConnectionRegistry {
             let _ = SockRef::from(&connection.stream).shutdown(Shutdown::Both);
         }
     }
+
+    /// Returns when no connection is left, or after `limit`.
+    async fn wait_empty(&self, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        while !self.is_empty() && Instant::now() < deadline {
+            compio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
 }
 
 /// Unlists a connection and frees its slot when its task ends. That includes a
@@ -459,7 +483,8 @@ fn allowed_cpus() -> IOResult<Vec<usize>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        allowed_cpus, select_cpus, CompioShards, Shard, ShardConfig, ShardsStopped, SHUTDOWN_GRACE,
+        allowed_cpus, select_cpus, stopping, CompioShards, Shard, ShardConfig, ShardsStopped,
+        SHUTDOWN_GRACE,
     };
     use crate::server::compio_test_util::ring_runtime;
     use crate::server::CompioConf;
@@ -520,7 +545,15 @@ mod tests {
     }
 
     /// Reports the serving thread, then echoes until the peer closes.
-    async fn echo(mut stream: TcpStream, _: ()) {
+    /// Echoes until the peer closes or the shard stops.
+    async fn echo(stream: TcpStream, _: ()) {
+        let stop = stopping();
+        let serving = std::pin::pin!(echo_until_closed(stream));
+        let stopped = std::pin::pin!(stop.cancelled());
+        futures::future::select(serving, stopped).await;
+    }
+
+    async fn echo_until_closed(mut stream: TcpStream) {
         let name = thread::current().name().unwrap_or_default().to_string();
         let greeting = format!("{name} {:?}\n", allowed_cpus().unwrap());
         if stream.write_all(greeting.into_bytes()).await.0.is_err() {
@@ -879,5 +912,36 @@ mod tests {
         assert_stops(stopped);
         assert_eq!(Arc::strong_count(&alive), 1, "a connection task leaked");
         clients.into_iter().for_each(assert_closed);
+    }
+
+    #[test]
+    fn stopping_force_closes_a_peer_that_does_not_read() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let grace = Duration::from_millis(200);
+        let (writing, started_writing) = mpsc::channel();
+        let (done, written) = mpsc::channel();
+        let (shards, stopped) =
+            CompioShards::start_with_grace(&conf(1), grace, move |mut stream: TcpStream, _: ()| {
+                let (writing, done) = (writing.clone(), done.clone());
+                async move {
+                    writing.send(()).unwrap();
+                    // More than the socket buffers of both ends hold.
+                    let sent = stream.write_all(vec![0; 64 << 20]).await.0;
+                    done.send(sent.is_ok()).unwrap();
+                }
+            })
+            .unwrap();
+        let _client = attach(&shards, ());
+        started_writing.recv_timeout(WAIT).unwrap();
+
+        let started = Instant::now();
+        drop(shards);
+        assert_stops(stopped);
+
+        assert!(started.elapsed() >= grace);
+        // The write ended with an error; it was not just dropped with the shard.
+        assert_eq!(written.try_recv(), Ok(false));
     }
 }
