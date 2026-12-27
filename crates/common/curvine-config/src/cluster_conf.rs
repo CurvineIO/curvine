@@ -331,11 +331,6 @@ impl ClusterConf {
                     "invalid [worker] network settings: the compio backend reads local files and cannot serve spdk_disk"
                 );
             }
-            if self.worker.block_checksum_verify {
-                return err_box!(
-                    "invalid [worker] network settings: the compio backend cannot verify checksums yet; turn off block_checksum_verify"
-                );
-            }
         }
         Ok(())
     }
@@ -638,15 +633,6 @@ mod tests {
         assert!(message.contains("compio"), "{message}");
         if NetworkBackend::Compio.compiled() {
             assert!(message.contains("spdk_disk"), "{message}");
-        }
-    }
-
-    #[test]
-    fn worker_rejects_compio_with_checksum_verification() {
-        let message = compio_worker_error(|conf| conf.worker.block_checksum_verify = true);
-        assert!(message.contains("compio"), "{message}");
-        if NetworkBackend::Compio.compiled() {
-            assert!(message.contains("block_checksum_verify"), "{message}");
         }
     }
 

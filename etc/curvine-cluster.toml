@@ -248,9 +248,9 @@ dir_reserved = "0"
 # [worker.compio] below. A connection that reads blocks is then served on its own
 # shard thread, network and disk. Every other connection, such as one that
 # writes, is served on Tokio exactly as with "tokio". It cannot be used with
-# spdk_disk or block_checksum_verify, and the Worker does not start when the
-# shards cannot. Reads on a shard skip the Worker's read-ahead, even for a
-# client that has enable_read_ahead set.
+# spdk_disk, and the Worker does not start when the shards cannot. Reads on a
+# shard skip the Worker's read-ahead, even for a client that has
+# enable_read_ahead set.
 # network_backend = "tokio"
 # Optional follower worker-state mirroring. The byte budget must accommodate
 # the full block inventory plus per-peer Start messages and queue descriptors;
@@ -321,7 +321,7 @@ log = { level = "info", log_dir = "logs", file_name = "worker.log" }
 # max_read_ops_per_shard = 256     # file reads in flight at once
 # Further reads wait. While they do, a client that takes nothing of its response
 # for 30 seconds, or not all of it within worker.io_timeout, is disconnected.
-# max_read_bytes_per_shard = "256MB" # read buffers held until sent; 16MB to 4095MB
+# max_read_bytes_per_shard = "256MB" # read buffers held until sent; 32MB to 4095MB
 
 # Customer service configuration.
 # [job.adaptive_concurrency]
