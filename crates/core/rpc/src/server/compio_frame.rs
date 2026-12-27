@@ -78,6 +78,11 @@ impl CompioReadProgress {
         }
     }
 
+    /// Waiting for a request or part way through one, so nothing is being sent.
+    pub(super) fn is_receiving(&self) -> bool {
+        !matches!(self.state.get(), ReceiveState::Handling)
+    }
+
     fn handling(&self) {
         self.state.set(ReceiveState::Handling);
     }
