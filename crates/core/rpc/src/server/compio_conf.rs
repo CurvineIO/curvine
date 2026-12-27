@@ -46,7 +46,10 @@ pub struct CompioConf {
     pub ring_capacity: u32,
     /// Tasks a shard runs between two ring polls, at most `u32::MAX`.
     pub event_interval: usize,
-    /// Connections a shard serves at a time, at most 65535.
+    /// Open connections one shard accepts, at most 65535. The server closes a
+    /// connection when every shard is full, so `shards` times this is a limit on
+    /// the whole server, 1024 with the defaults. The Tokio backend has no such
+    /// limit.
     pub max_connections_per_shard: usize,
     /// Largest RPC frame a shard accepts, in bytes.
     pub max_frame_size: usize,
