@@ -17,8 +17,10 @@
 use super::compio_admission::ReadAdmission;
 use super::compio_file::CompioLocalFile;
 use crate::message::Message;
+use crate::server::io_metrics::{ShardMetrics, StageTimer};
 use bytes::BytesMut;
 use curvine_io::{IOError, IOResult};
+use curvine_metrics::Gauge;
 use std::cell::{Cell, RefCell};
 use std::fs::File;
 use std::rc::Rc;
@@ -46,6 +48,7 @@ pub struct CompioConnectionIo {
     /// Byte budget of the read buffers in the response being built.
     held: RefCell<Option<OwnedSemaphorePermit>>,
     read_time: Cell<Duration>,
+    metrics: Option<ShardMetrics>,
 }
 
 impl CompioConnectionIo {
@@ -55,7 +58,16 @@ impl CompioConnectionIo {
             reads,
             held: RefCell::new(None),
             read_time: Cell::new(Duration::ZERO),
+            metrics: None,
         }
+    }
+
+    pub(super) fn with_metrics(mut self, metrics: Option<ShardMetrics>) -> Self {
+        if let Some(metrics) = &metrics {
+            metrics.connections.inc();
+        }
+        self.metrics = metrics;
+        self
     }
 
     /// Make `file` the one [`Self::read_local_file`] reads, replacing any other.
@@ -88,13 +100,19 @@ impl CompioConnectionIo {
         let file = self.file.borrow().clone();
         let file = file.ok_or_else(|| IOError::create("no file is attached to the connection"))?;
 
+        let metrics = self.metrics.as_ref();
+        let waiting = StageTimer::start(metrics.map(|metrics| &metrics.admission));
         let bytes = self.reads.bytes(len.max(response_len)).await?;
         // Before the bytes are stored, so a read given up here returns them.
         let _operation = match len {
             0 => None,
             _ => Some(self.reads.operation().await?),
         };
+        drop(waiting);
 
+        if let Some(metrics) = metrics {
+            metrics.read_bytes.add(bytes.num_permits() as i64);
+        }
         let mut held = self.held.take();
         match &mut held {
             Some(held) => held.merge(bytes),
@@ -107,6 +125,8 @@ impl CompioConnectionIo {
             self.read_time.set(Duration::ZERO);
             return Ok(BytesMut::new());
         }
+        let _in_flight = metrics.map(|metrics| InFlight::new(&metrics.read_ops));
+        let _reading = StageTimer::start(metrics.map(|metrics| &metrics.io));
         let started = Instant::now();
         let data = file.read_exact(offset, len, response_len).await;
         self.read_time.set(started.elapsed());
@@ -126,7 +146,36 @@ impl CompioConnectionIo {
 
     /// Return the byte budget, once the response is sent or given up.
     pub(super) fn release_reads(&self) {
-        self.held.take();
+        if let Some(held) = self.held.take() {
+            if let Some(metrics) = &self.metrics {
+                metrics.read_bytes.sub(held.num_permits() as i64);
+            }
+        }
+    }
+}
+
+impl Drop for CompioConnectionIo {
+    fn drop(&mut self) {
+        self.release_reads();
+        if let Some(metrics) = &self.metrics {
+            metrics.connections.dec();
+        }
+    }
+}
+
+/// Counts a read in a gauge until it ends or is dropped.
+struct InFlight<'a>(&'a Gauge);
+
+impl<'a> InFlight<'a> {
+    fn new(gauge: &'a Gauge) -> Self {
+        gauge.inc();
+        Self(gauge)
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.dec();
     }
 }
 
