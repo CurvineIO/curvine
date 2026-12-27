@@ -25,6 +25,8 @@ const MAX_COMMAND_CAPACITY: usize = 1 << 16;
 
 /// Settings of the Compio (io_uring) transport.
 ///
+/// It needs io_uring on Linux 5.19 or newer.
+///
 /// They are read only when the network backend is `compio`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
