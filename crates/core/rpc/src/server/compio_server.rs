@@ -224,6 +224,7 @@ async fn expired_receive(
 
 #[cfg(test)]
 mod tests {
+    use super::{serve_requests, CompioReadProgress, ConnectionSettings};
     use crate::handler::{HandlerService, LimitConf, MessageHandler};
     use crate::message::{Builder, Message, ResponseStatus, PROTOCOL_USIZE};
     use crate::server::compio_test_util::ring_runtime;
@@ -234,11 +235,12 @@ mod tests {
     use curvine_net::net::{ConnState, NetUtils};
     use curvine_runtime::runtime::RpcRuntime;
     use std::io::{Read, Write};
-    use std::net::{SocketAddr, TcpStream};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
+    use tokio_util::sync::CancellationToken;
 
     const ECHO: i8 = 1;
     const ASYNC: i8 = 2;
@@ -561,6 +563,49 @@ mod tests {
         assert_closed(&mut client);
         assert!(started.elapsed() >= SHORT_TIMEOUT);
         assert_eq!(server.probe.requests.load(Ordering::SeqCst), 0);
+    }
+
+    /// The last bytes can reach the reader before the watchdog has run. No
+    /// watchdog runs here, so only the reader can notice the deadline.
+    #[test]
+    fn a_request_completed_after_its_deadline_is_not_handled() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let conf = compio_conf();
+        let probe = Arc::new(Probe::default());
+        let rt = Arc::new(conf.create_runtime());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let server = listener.accept().unwrap().0;
+        let mut encoded = BytesMut::new();
+        request(ECHO, 1, b"late").encode(&mut encoded).unwrap();
+        client.write_all(&encoded[..4]).unwrap();
+        let sender = thread::spawn(move || {
+            thread::sleep(SHORT_TIMEOUT * 2);
+            client.write_all(&encoded[4..]).unwrap();
+            client
+        });
+        let settings = ConnectionSettings {
+            max_frame_size: conf.compio.max_frame_size,
+            timeout: SHORT_TIMEOUT,
+            close_idle: false,
+        };
+
+        let result = runtime.block_on(async {
+            server.set_nonblocking(true).unwrap();
+            let stream = compio::net::TcpStream::from_std(server).unwrap();
+            let progress = CompioReadProgress::new();
+            let handler = Arc::new(Handler(probe.clone()));
+            let stop = CancellationToken::new();
+            let served = serve_requests(stream, handler, rt, settings, &progress, stop);
+            compio::time::timeout(WAIT, served).await
+        });
+
+        let error = result.expect("the request was handled").unwrap_err();
+        assert!(error.to_string().contains("after its deadline"), "{error}");
+        assert_eq!(probe.requests.load(Ordering::SeqCst), 0);
+        sender.join().unwrap();
     }
 
     #[test]
