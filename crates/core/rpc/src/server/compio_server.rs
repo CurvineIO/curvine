@@ -21,13 +21,18 @@
 //!
 //! The shard only moves bytes. Handlers run on the Tokio runtime, where they
 //! are free to block or to use Tokio timers and I/O.
+//!
+//! When the server stops, the request in hand is still answered and no new one
+//! is taken.
 
 use super::compio_frame::{CompioReadProgress, CompioRpcFrame, ReceiveTimeoutKind};
-use super::compio_shard::{CompioShards, ShardsStopped};
+use super::compio_shard::{stopping, CompioShards, ShardsStopped};
 use crate::handler::stream_handler::{dispatch, limit_response};
 use crate::handler::MessageHandler;
 use crate::message::Message;
 use crate::server::ServerConf;
+use compio::buf::BufResult;
+use compio::io::AsyncRead;
 use compio::net::TcpStream;
 use curvine_io::{IOError, IOResult};
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
@@ -37,6 +42,7 @@ use socket2::SockRef;
 use std::net::{Shutdown, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 /// Longest single pause of the watchdog, which keeps its timer arithmetic in range.
 const MAX_WATCHDOG_PAUSE: Duration = Duration::from_secs(3600);
@@ -84,13 +90,33 @@ async fn serve_connection<M: MessageHandler>(
 ) -> IOResult<()> {
     let progress = CompioReadProgress::new();
     let socket = stream.clone();
-    let requests = serve_requests(stream, Arc::new(handler), rt, settings, &progress);
+    let stop = stopping();
+    let requests = serve_requests(
+        stream,
+        Arc::new(handler),
+        rt,
+        settings,
+        &progress,
+        stop.clone(),
+    );
     let watchdog = expired_receive(&progress, settings);
-    futures::pin_mut!(requests, watchdog);
+    let stopped = stop.cancelled();
+    futures::pin_mut!(requests, watchdog, stopped);
 
-    match select(requests, watchdog).await {
+    match select(requests, select(watchdog, stopped)).await {
         Either::Left((result, _)) => result,
-        Either::Right((kind, requests)) => {
+        Either::Right((Either::Right(_), requests)) => {
+            // Ends the wait for a request. A request in hand is left to finish:
+            // shutting the read side down now would break its response.
+            if !progress.is_receiving() {
+                return requests.await;
+            }
+            let _ = SockRef::from(&socket).shutdown(Shutdown::Read);
+            // A request cut off by the stop is not an error of the connection.
+            let _ = requests.await;
+            Ok(())
+        }
+        Either::Right((Either::Left((kind, _)), requests)) => {
             // Ends the pending read. It is awaited, not cancelled, so the kernel
             // is done with its buffer before the connection is released.
             let _ = SockRef::from(&socket).shutdown(Shutdown::Read);
@@ -112,10 +138,12 @@ async fn serve_requests<M: MessageHandler>(
     rt: Arc<Runtime>,
     settings: ConnectionSettings,
     progress: &CompioReadProgress,
+    stop: CancellationToken,
 ) -> IOResult<()> {
     let frame = CompioRpcFrame::new(settings.max_frame_size)?;
+    let socket = stream.clone();
     let (mut reader, mut writer) = stream.into_split();
-    loop {
+    while !stop.is_cancelled() {
         let Some(request) = frame
             .read(&mut reader, progress, settings.timeout, settings.close_idle)
             .await?
@@ -128,12 +156,34 @@ async fn serve_requests<M: MessageHandler>(
         if request.is_empty() {
             return Ok(());
         }
+        if stop.is_cancelled() {
+            break;
+        }
 
         let response = handle(&rt, &handler, request).await?;
         if response.not_empty() {
             let response = limit_response(response, settings.max_frame_size);
             frame.write(&mut writer, response).await.0?;
         }
+    }
+    // The server is stopping and nothing is being written.
+    let _ = SockRef::from(&socket).shutdown(Shutdown::Read);
+    discard_input(&mut reader).await;
+    Ok(())
+}
+
+/// Read what the peer has already sent, until the end of a stream whose read
+/// side is shut down. Closing with unread input resets the connection, which can
+/// discard a response that is still on its way.
+async fn discard_input<R: AsyncRead>(reader: &mut R) {
+    let mut buffer = Vec::with_capacity(64 * 1024);
+    loop {
+        let BufResult(result, returned) = reader.read(buffer).await;
+        if !matches!(result, Ok(read) if read > 0) {
+            return;
+        }
+        buffer = returned;
+        buffer.clear();
     }
 }
 
@@ -617,7 +667,56 @@ mod tests {
 
         // The connection task was still waiting for its handler.
         assert!(hook_saw_it.load(Ordering::SeqCst));
+        assert_eq!(receive(&mut client).req_id(), 1);
         assert_closed(&mut client);
+    }
+
+    #[test]
+    fn stopping_answers_only_the_request_in_hand() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let probe = Arc::new(Probe::default());
+        let conf = compio_conf();
+        let addr = format!("127.0.0.1:{}", conf.port);
+        let service = Service {
+            probe: probe.clone(),
+            concurrent: false,
+        };
+        let server = RpcServer::new(conf, service);
+        let rt = server.clone_rt();
+        let stop = server.stop_handle();
+        let mut listener = server.start();
+        rt.block_on(listener.wait_startup()).unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(WAIT)).unwrap();
+
+        // Too large to sit in the socket buffers, so it is cut off if the
+        // connection is reset or closed before the client has read it all.
+        let payload = vec![7; 8 * 1024 * 1024];
+        send(&mut client, &request(SLOW, 1, &payload));
+        // These wait in the server's receive buffer behind it.
+        for req_id in 2..=20 {
+            send(&mut client, &request(ECHO, req_id, b"queued"));
+        }
+        let deadline = Instant::now() + WAIT;
+        while !probe.slow_started.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the request never started");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        stop.notify_one();
+        let reader = thread::spawn(move || {
+            let response = receive(&mut client);
+            assert_closed(&mut client);
+            response
+        });
+        rt.block_on(listener.wait_stop()).unwrap();
+
+        let response = reader.join().unwrap();
+        assert_eq!(response.req_id(), 1);
+        assert_eq!(response.data.as_slice(), payload);
+        assert_eq!(probe.requests.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -632,14 +731,25 @@ mod tests {
         let stop = server.stop_handle();
         let mut listener = server.start();
         rt.block_on(listener.wait_startup()).unwrap();
-        let mut client = TcpStream::connect(addr).unwrap();
+        // Part way through a request. Connected first, so it has been accepted
+        // by the time the next connection is answered.
+        let mut partial = TcpStream::connect(&addr).unwrap();
+        partial.set_read_timeout(Some(WAIT)).unwrap();
+        let mut encoded = BytesMut::new();
+        request(ECHO, 1, b"x").encode(&mut encoded).unwrap();
+        partial.write_all(&encoded[..PROTOCOL_USIZE]).unwrap();
+        let mut client = TcpStream::connect(&addr).unwrap();
         client.set_read_timeout(Some(WAIT)).unwrap();
         assert!(call(&mut client, &request(ECHO, 1, b"x")).is_success());
 
+        let started = Instant::now();
         stop.notify_one();
         rt.block_on(listener.wait_stop()).unwrap();
 
+        // Neither is waited for until the shard's grace period ends.
+        assert!(started.elapsed() < Duration::from_secs(2));
         assert_closed(&mut client);
+        assert_closed(&mut partial);
     }
 
     /// The error `run` returns for a server that must not start.
