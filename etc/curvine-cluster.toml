@@ -243,6 +243,14 @@ dir_reserved = "0"
 # threads, so their synchronous block I/O cannot stall RPC handling. 0 runs
 # them on the RPC runtime instead.
 # transfer_io_threads = 32
+# Network transport of the data plane: "tokio" (default) or "compio". compio needs
+# io_uring (Linux 5.19 or newer) and a build with `compio-net`; tune it under
+# [worker.compio] below. A connection that reads blocks is then served on its own
+# shard thread, network and disk. Every other connection, such as one that
+# writes, is served on Tokio exactly as with "tokio". It cannot be used with
+# spdk_disk or block_checksum_verify, and the Worker does not start when the
+# shards cannot.
+# network_backend = "tokio"
 # Optional follower worker-state mirroring. The byte budget must accommodate
 # the full block inventory plus per-peer Start messages and queue descriptors;
 # otherwise follower location reads fall back to the leader. Limits: 1..4096
@@ -292,6 +300,17 @@ log = { level = "info", log_dir = "logs", file_name = "worker.log" }
 # subnqn = "nqn.2024-01.io.curvine:subsystem1"
 #
 # One [[worker.spdk_disk.targets]] block per subsystem.
+
+# Used only when network_backend = "compio". Each shard is one thread with its
+# own io_uring ring, pinned to one CPU.
+# [worker.compio]
+# cpus = []                        # one shard per listed CPU
+# shards = 1                       # used when cpus is empty
+# command_capacity = 1024          # accepted connections waiting for a shard, at most 65536
+# ring_capacity = 4096             # at most 32768
+# event_interval = 128
+# max_connections_per_shard = 1024 # further connections are closed
+# max_frame_size = 67108864        # largest RPC frame, in bytes
 
 # Customer service configuration.
 # [job.adaptive_concurrency]

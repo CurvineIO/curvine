@@ -42,6 +42,11 @@ path = "tests/cli_recursive_ls_test.rs"
 harness = false
 
 [[test]]
+name = "compio_read_test"
+path = "tests/compio_read_test.rs"
+required-features = ["compio-net"]
+
+[[test]]
 name = "lancedb_object_store_e2e"
 path = "tests/lancedb_object_store_e2e.rs"
 required-features = ["lancedb"]
@@ -82,3 +87,4 @@ url = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 curvine-fuse = { workspace = true }
+libc = { workspace = true }

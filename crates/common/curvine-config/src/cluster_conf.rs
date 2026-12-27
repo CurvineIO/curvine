@@ -323,12 +323,19 @@ impl ClusterConf {
         if let Err(e) = self.worker_server_conf().validate() {
             return err_box!("invalid [worker] network settings: {}", e);
         }
-        // The RPC server can serve compio, but Worker read responses are still
-        // file backed, which the compio codec does not send.
         if self.worker.network_backend == NetworkBackend::Compio {
-            return err_box!(
-                "invalid [worker] network settings: the Worker cannot use the compio backend yet"
-            );
+            // Reads are served on the shard, from local files. What it cannot
+            // read is refused here rather than sent to another path.
+            if self.worker.spdk_disk.enabled {
+                return err_box!(
+                    "invalid [worker] network settings: the compio backend reads local files and cannot serve spdk_disk"
+                );
+            }
+            if self.worker.block_checksum_verify {
+                return err_box!(
+                    "invalid [worker] network settings: the compio backend cannot verify checksums yet; turn off block_checksum_verify"
+                );
+            }
         }
         Ok(())
     }
@@ -597,16 +604,48 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_worker_backend_is_rejected_only_by_worker_validation() {
+    fn the_worker_backend_is_checked_only_by_worker_validation() {
         let mut conf: ClusterConf =
             toml::from_str("[worker]\nnetwork_backend = \"compio\"\n").unwrap();
         assert_eq!(conf.worker.network_backend, NetworkBackend::Compio);
         // Loading stays role-neutral: a client or Master reading this file is unaffected.
         conf.validate().unwrap();
 
-        let message = conf.validate_worker_network().unwrap_err().to_string();
-        assert!(message.contains("[worker]"), "{message}");
+        let result = conf.validate_worker_network();
+
+        if NetworkBackend::Compio.compiled() {
+            result.unwrap();
+        } else {
+            let message = result.unwrap_err().to_string();
+            assert!(message.contains("[worker]"), "{message}");
+            assert!(message.contains("compio"), "{message}");
+        }
+    }
+
+    /// The error for a compio Worker with one more setting changed.
+    fn compio_worker_error(change: impl FnOnce(&mut ClusterConf)) -> String {
+        let mut conf = ClusterConf::default();
+        conf.worker.network_backend = NetworkBackend::Compio;
+        change(&mut conf);
+        conf.validate_worker_network().unwrap_err().to_string()
+    }
+
+    #[test]
+    fn worker_rejects_compio_with_spdk_storage() {
+        let message = compio_worker_error(|conf| conf.worker.spdk_disk.enabled = true);
         assert!(message.contains("compio"), "{message}");
+        if NetworkBackend::Compio.compiled() {
+            assert!(message.contains("spdk_disk"), "{message}");
+        }
+    }
+
+    #[test]
+    fn worker_rejects_compio_with_checksum_verification() {
+        let message = compio_worker_error(|conf| conf.worker.block_checksum_verify = true);
+        assert!(message.contains("compio"), "{message}");
+        if NetworkBackend::Compio.compiled() {
+            assert!(message.contains("block_checksum_verify"), "{message}");
+        }
     }
 
     #[test]

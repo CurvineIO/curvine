@@ -489,6 +489,8 @@ mod network_backend_tests {
     fn worker_rejects_an_unavailable_backend_before_startup() {
         let mut conf = ClusterConf::default();
         conf.worker.network_backend = NetworkBackend::Compio;
+        // Refused in every build: compio reads local files only.
+        conf.worker.spdk_disk.enabled = true;
 
         let error = match Worker::with_conf(conf) {
             Ok(_) => panic!("Worker must not start on an unavailable backend"),
