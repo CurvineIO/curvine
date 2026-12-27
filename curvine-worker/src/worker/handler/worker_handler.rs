@@ -14,8 +14,14 @@
 
 use crate::worker::block::BlockStore;
 use crate::worker::handler::BlockHandler;
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+use crate::worker::handler::ReadHandler;
 use crate::worker::replication::worker_replication_handler::WorkerReplicationHandler;
 use crate::worker::task::TaskManager;
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+use crate::worker::Worker;
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+use bytes::BytesMut;
 use curvine_core_error::err_box;
 use curvine_error::FsError;
 use curvine_error::FsResult;
@@ -26,7 +32,11 @@ use curvine_model::{
 use curvine_proto::*;
 use curvine_rpc::handler::MessageHandler;
 use curvine_rpc::message::{Builder, Message, RequestStatus, ResponseStatus};
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+use curvine_rpc::server::{CompioConnectionIo, CompioDispatch};
 use curvine_runtime::common::SerdeUtils;
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+use curvine_runtime::common::TimeSpent;
 use curvine_runtime::runtime::Runtime;
 use curvine_runtime::sync::FastMutex;
 use log::info;
@@ -84,24 +94,8 @@ impl MessageHandler for WorkerHandler {
     type CompioState = ();
 
     fn handle(&self, msg: &Message) -> FsResult<Message> {
-        crate::fault_point! {
-            sync,
-            name: "worker.rpc.before_dispatch",
-            description: "Before a Worker RPC is dispatched to its business handler",
-            context: {
-                "req_id" => msg.req_id(),
-                "rpc_code" => msg.code() as i32,
-                "request_status" => i8::from(msg.request_status()),
-            },
-            return_error: |fault| Err(FsError::common(fault.message)),
-        }
-
+        self.before_dispatch(msg)?;
         let code = RpcCode::from(msg.code());
-        // Record the client's component info on this connection (best-effort;
-        // running data frames carry no version payload and legacy clients omit
-        // the field entirely). In enforce mode an incompatible peer is
-        // rejected here, on the first data-plane open frame.
-        self.record_peer_component_info(msg)?;
 
         match code {
             RpcCode::SubmitTask => self.task_submit(msg),
@@ -140,9 +134,118 @@ impl MessageHandler for WorkerHandler {
             }
         }
     }
+
+    /// Block reads are served on the connection's shard; everything else goes to
+    /// `handle` on the Tokio runtime.
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    async fn compio_handle(
+        &self,
+        msg: Message,
+        io: &CompioConnectionIo,
+        _state: &mut (),
+    ) -> FsResult<CompioDispatch> {
+        if RpcCode::from(msg.code()) != RpcCode::ReadBlock {
+            // Only from a client that reuses a read connection for something
+            // else. It may replace the read session, whose file is then stale.
+            io.clear_file();
+            Worker::get_metrics()?.compio_forwarded_requests.inc();
+            return Ok(CompioDispatch::Forward(msg));
+        }
+        let response = match msg.request_status() {
+            RequestStatus::Running => self.read_on_shard(&msg, io).await?,
+            status => self.session_on_shard(&msg, status, io)?,
+        };
+        Ok(CompioDispatch::Handled(response))
+    }
 }
 
 impl WorkerHandler {
+    /// What every request passes before its business handler.
+    fn before_dispatch(&self, msg: &Message) -> FsResult<()> {
+        crate::fault_point! {
+            sync,
+            name: "worker.rpc.before_dispatch",
+            description: "Before a Worker RPC is dispatched to its business handler",
+            context: {
+                "req_id" => msg.req_id(),
+                "rpc_code" => msg.code() as i32,
+                "request_status" => i8::from(msg.request_status()),
+            },
+            return_error: |fault| Err(FsError::common(fault.message)),
+        }
+
+        // Record the client's component info on this connection (best-effort;
+        // running data frames carry no version payload and legacy clients omit
+        // the field entirely). In enforce mode an incompatible peer is
+        // rejected here, on the first data-plane open frame.
+        self.record_peer_component_info(msg)
+    }
+
+    /// Open, complete or cancel a read session on the shard thread. These do no
+    /// data I/O, but opening looks the block up and opens its file.
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    fn session_on_shard(
+        &self,
+        msg: &Message,
+        status: RequestStatus,
+        io: &CompioConnectionIo,
+    ) -> FsResult<Message> {
+        if status == RequestStatus::Open {
+            io.clear_file();
+        }
+        let response = self.handle(msg)?;
+        if response.response_status() != ResponseStatus::Success {
+            return Ok(response);
+        }
+        if status == RequestStatus::Open {
+            if let Some(file) = self.with_reader(msg, |reader| reader.local_file())? {
+                io.attach_file(file);
+                Worker::get_metrics()?.compio_read_sessions.inc();
+            }
+        } else {
+            io.clear_file();
+        }
+        Ok(response)
+    }
+
+    /// One chunk of the open session, read on the shard's ring. The session lock
+    /// is not held across the read.
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    async fn read_on_shard(&self, msg: &Message, io: &CompioConnectionIo) -> FsResult<Message> {
+        self.before_dispatch(msg)?;
+        let read = self.with_reader(msg, |reader| reader.plan_read(msg))?;
+
+        let spend = TimeSpent::new();
+        let data = match read.device_len() {
+            // Entirely in the sparse tail.
+            0 => Ok(BytesMut::new()),
+            len => io.read_local_file(read.device_offset(), len).await,
+        };
+        let used_us = spend.used_us();
+
+        self.with_reader(msg, |reader| reader.finish_read(msg, read, data, used_us))
+    }
+
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    fn with_reader<T>(
+        &self,
+        msg: &Message,
+        f: impl FnOnce(&mut ReadHandler) -> FsResult<T>,
+    ) -> FsResult<T> {
+        let mut session = self.handler.lock();
+        if msg.request_status() == RequestStatus::Open {
+            // `handle` has just installed the session; do not replace it.
+            return match session.as_mut() {
+                Some((_, BlockHandler::Reader(reader))) => f(reader),
+                _ => err_box!("no read session is open"),
+            };
+        }
+        match self.get_handler(msg, &mut session)? {
+            BlockHandler::Reader(reader) => f(reader),
+            _ => err_box!("no read session is open"),
+        }
+    }
+
     /// Whether the RPC code belongs to the block data plane (the only codes
     /// whose open frames carry peer metadata). Transfer/task control RPCs are
     /// excluded so they never resolve the connection peer.
