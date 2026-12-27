@@ -420,6 +420,59 @@ fn range_not_satisfiable(method: &str, file_size: u64) -> axum::response::Respon
     response
 }
 
+/// Build the GET response for a zero-byte S3 directory-marker object (`key/`).
+///
+/// Honors `Range` (any range on a 0-byte object is 416 `InvalidRange`, matching
+/// regular empty files) and `response-*` query overrides via the same
+/// `get_response_headers` validation path used by HEAD and regular GET.
+fn build_directory_marker_get_response<Q: Fn(&str) -> Option<String>>(
+    method: &str,
+    requested_range: Option<&crate::s3::types::Range>,
+    mtime: i64,
+    query: Q,
+) -> axum::response::Response {
+    if requested_range.is_some() {
+        return range_not_satisfiable(method, 0);
+    }
+    let head = crate::s3::HeadObjectResult {
+        content_length: Some(0),
+        last_modified: crate::utils::s3_utils::format_http_timestamp(mtime),
+        accept_ranges: Some("bytes".to_string()),
+        etag: Some(format!("\"{}\"", crate::utils::s3_utils::EMPTY_MD5)),
+        content_type: Some(crate::utils::s3_utils::DIRECTORY_CONTENT_TYPE.to_string()),
+        ..Default::default()
+    };
+    let object_headers = match crate::utils::s3_utils::get_response_headers(&head, query) {
+        Ok(headers) => headers,
+        Err(parameter) => {
+            tracing::warn!("rejected directory-marker GET with invalid {parameter} value");
+            return s3_error_response(
+                method,
+                "InvalidArgument: response override is not a valid header value",
+            );
+        }
+    };
+    let mut builder = axum::response::Response::builder()
+        .status(200)
+        .header("content-length", "0")
+        .header("accept-ranges", "bytes")
+        .header("etag", head.etag.as_deref().unwrap_or_default());
+    if let Some(last_modified) = head.last_modified.as_deref() {
+        builder = builder.header("last-modified", last_modified);
+    }
+    for (name, value) in object_headers {
+        builder = builder.header(name, value);
+    }
+    builder
+        .header(
+            "x-amz-request-id",
+            crate::utils::s3_utils::generate_request_id(),
+        )
+        .header("x-amz-id-2", crate::utils::s3_utils::generate_host_id())
+        .body(axum::body::Body::empty())
+        .unwrap()
+}
+
 pub async fn stream_get_object(
     req: super::axum::Request,
     handlers: &crate::s3::handlers::S3Handlers,
@@ -489,18 +542,12 @@ pub async fn stream_get_object(
         ) {
             return precondition_response(req.method().as_str(), code, Some(&etag), status.mtime);
         }
-        let mut response = axum::response::Response::builder().status(200);
-        for (name, value) in crate::utils::s3_utils::directory_marker_headers(status.mtime) {
-            response = response.header(name, value);
-        }
-        return response
-            .header(
-                "x-amz-request-id",
-                crate::utils::s3_utils::generate_request_id(),
-            )
-            .header("x-amz-id-2", crate::utils::s3_utils::generate_host_id())
-            .body(axum::body::Body::empty())
-            .unwrap();
+        return build_directory_marker_get_response(
+            req.method().as_str(),
+            requested_range.as_ref(),
+            status.mtime,
+            |name| req.get_query(name),
+        );
     }
 
     let mut reader = match handlers.fs.open(&cv_path).await {
@@ -1099,5 +1146,55 @@ mod tests {
             assert_eq!(headers["last-modified"], last_modified);
             assert!(body_text(response).await.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn directory_marker_get_honors_range_and_response_overrides() {
+        use crate::s3::types::Range;
+
+        let ok = build_directory_marker_get_response("GET", None, MTIME, |_| None);
+        assert_eq!(ok.status(), 200);
+        assert_eq!(ok.headers()["content-length"], "0");
+        assert_eq!(ok.headers()["accept-ranges"], "bytes");
+        assert_eq!(
+            ok.headers()["content-type"],
+            crate::utils::s3_utils::DIRECTORY_CONTENT_TYPE
+        );
+        assert_eq!(
+            ok.headers()["etag"],
+            format!("\"{}\"", crate::utils::s3_utils::EMPTY_MD5)
+        );
+        assert_eq!(
+            ok.headers()["last-modified"],
+            "Thu, 19 Nov 2026 00:00:00 GMT"
+        );
+
+        let range = Range::parse("bytes=0-0").unwrap();
+        let unsatisfiable =
+            build_directory_marker_get_response("GET", Some(&range), MTIME, |_| None);
+        assert_eq!(unsatisfiable.status(), 416);
+        assert_eq!(unsatisfiable.headers()["content-range"], "bytes */0");
+        let body = body_text(unsatisfiable).await;
+        assert!(body.contains("<Code>InvalidRange</Code>"), "{body}");
+
+        let overridden = build_directory_marker_get_response("GET", None, MTIME, |k| match k {
+            "response-content-type" => Some("text/plain".to_string()),
+            "response-cache-control" => Some("no-store".to_string()),
+            _ => None,
+        });
+        assert_eq!(overridden.status(), 200);
+        assert_eq!(overridden.headers()["content-type"], "text/plain");
+        assert_eq!(overridden.headers()["cache-control"], "no-store");
+
+        let bad = build_directory_marker_get_response("GET", None, MTIME, |k| match k {
+            "response-content-type" => Some("text/plain\r\nX-Injected: 1".to_string()),
+            _ => None,
+        });
+        assert_eq!(bad.status(), 400);
+        let bad_body = body_text(bad).await;
+        assert!(
+            bad_body.contains("<Code>InvalidArgument</Code>"),
+            "{bad_body}"
+        );
     }
 }
