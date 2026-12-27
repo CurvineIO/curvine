@@ -716,8 +716,8 @@ mod tests {
             wake.send(()).unwrap();
         }
         let waited = started.elapsed();
-        release.send(()).unwrap();
         assert!(waited < blocked_for / 2, "waking waited {waited:?}");
+        release.send(()).unwrap();
     }
 
     #[test]
