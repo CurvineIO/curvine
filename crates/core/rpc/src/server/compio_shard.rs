@@ -20,7 +20,8 @@
 //! connections; the caller supplies what happens on a connection.
 
 use crate::server::CompioConf;
-use compio::driver::ProactorBuilder;
+use compio::driver::op::OpCodeFlag;
+use compio::driver::{DriverType, ProactorBuilder};
 use compio::net::TcpStream;
 use compio::runtime::{JoinHandle, Runtime, RuntimeBuilder};
 use curvine_io::{IOError, IOResult};
@@ -331,8 +332,18 @@ fn run_shard<C, S, F>(
 }
 
 fn build_runtime(config: ShardConfig) -> std::io::Result<Runtime> {
+    // Where io_uring is blocked, this fails with the system's error. The opcode
+    // probe below would only report the opcode as unsupported.
+    ProactorBuilder::new()
+        .capacity(2)
+        .driver_type(DriverType::IoUring)
+        .build()?;
     let mut proactor = ProactorBuilder::new();
     proactor
+        // A shard reads files on its ring. Without these, Compio would fall back
+        // to readiness polling, or run reads on its blocking pool.
+        .driver_type(DriverType::IoUring)
+        .detect_opcode_support(OpCodeFlag::Read)
         .capacity(config.ring_capacity)
         // Both ring flags need Linux 5.19.
         .coop_taskrun(true)

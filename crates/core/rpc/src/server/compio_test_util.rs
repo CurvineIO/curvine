@@ -36,3 +36,11 @@ pub(super) fn ring_runtime() -> Option<compio::runtime::Runtime> {
         Err(error) => panic!("create Compio runtime: {error}"),
     }
 }
+
+/// A new file holding `content`. The caller removes it.
+pub(super) fn temp_file(content: &[u8]) -> std::path::PathBuf {
+    let path = std::path::PathBuf::from(curvine_runtime::common::Utils::test_file());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, content).unwrap();
+    path
+}

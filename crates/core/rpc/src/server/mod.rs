@@ -24,6 +24,9 @@ mod compio_dispatch;
 pub use self::compio_dispatch::{CompioConnectionIo, CompioDispatch};
 
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
+mod compio_file;
+
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
 mod compio_frame;
 
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
