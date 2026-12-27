@@ -15,9 +15,12 @@
 //! RPC connections served on Compio shards.
 //!
 //! A connection behaves as it does under `StreamHandler`: one request at a
-//! time, and the same idle and partial-frame rules. The shard only moves bytes.
-//! Handlers run on the Tokio runtime, where they are free to block or to use
-//! Tokio timers and I/O.
+//! time, and the same idle rule. A partial request differs: it gets a full
+//! timeout from its first byte, where `StreamHandler` counts from when it
+//! started waiting.
+//!
+//! The shard only moves bytes. Handlers run on the Tokio runtime, where they
+//! are free to block or to use Tokio timers and I/O.
 
 use super::compio_frame::{CompioReadProgress, CompioRpcFrame, ReceiveTimeoutKind};
 use super::compio_shard::{CompioShards, ShardsStopped};
