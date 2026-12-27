@@ -192,6 +192,10 @@ pub struct WorkerConf {
     pub executor_channel_size: usize,
 
     pub enable_splice: bool,
+
+    /// Record data-plane stage latencies (`rpc_stage_duration_us`) and, on
+    /// compio, shard read pressure. Off by default.
+    pub io_stage_metrics_enabled: bool,
     pub enable_send_file: bool,
 
     /// Network transport of the Worker data plane: `tokio` (default) or `compio`.
@@ -440,6 +444,7 @@ impl Default for WorkerConf {
             executor_channel_size: 1000,
 
             enable_splice: false,
+            io_stage_metrics_enabled: false,
             enable_send_file: true,
             network_backend: NetworkBackend::Tokio,
             compio: CompioConf::default(),
