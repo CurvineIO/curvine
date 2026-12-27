@@ -14,6 +14,7 @@
 
 #![allow(clippy::too_many_arguments)]
 
+use crate::block::block_client_pool::BlockUse;
 use crate::block::{
     BlockClientPool, BlockReadContext, CreateBatchBlockContext, CreateBlockContext,
 };
@@ -45,6 +46,8 @@ pub struct BlockClient {
     client_name: String,
     timeout: Duration,
     pool: Option<Arc<BlockClientPool>>,
+    /// What `pool` handed this client out for, and so the queue it returns to.
+    block_use: BlockUse,
     worker_addr: WorkerAddress,
     uptime: u64,
     /// This client's structured component version, attached to data-plane
@@ -70,6 +73,7 @@ impl BlockClient {
             client_name: context.clone_client_name(),
             timeout: context.conf.client.data_timeout(),
             pool: None,
+            block_use: BlockUse::Read,
             worker_addr,
             uptime: LocalTime::mills(),
             component_info: ProtoUtils::component_version_to_pb(
@@ -78,8 +82,9 @@ impl BlockClient {
         }
     }
 
-    pub fn set_pool(&mut self, pool: Arc<BlockClientPool>) {
+    pub(crate) fn set_pool(&mut self, pool: Arc<BlockClientPool>, block_use: BlockUse) {
         self.pool.replace(pool);
+        self.block_use = block_use;
         self.uptime = LocalTime::mills();
     }
 
@@ -93,6 +98,10 @@ impl BlockClient {
 
     pub fn pool(&self) -> &Option<Arc<BlockClientPool>> {
         &self.pool
+    }
+
+    pub(crate) fn block_use(&self) -> BlockUse {
+        self.block_use
     }
 
     pub fn uptime(&self) -> u64 {

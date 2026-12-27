@@ -383,6 +383,40 @@ async fn test_idle_client_does_not_keep_pool_alive() {
     assert_peer_closed(&mut conn.frame).await;
 }
 
+/// A connection carries only reads or only writes for its whole life, so a
+/// worker can tell from its first request how to serve it.
+#[tokio::test]
+async fn test_reads_and_writes_keep_separate_idle_connections() {
+    let (pool, ctx) = (create_test_pool(true, 30_000), create_test_context());
+    let Pair {
+        client,
+        mut frame,
+        local,
+        listener,
+        worker,
+    } = pair(&pool, &ctx, false, 1).await;
+    client.release();
+    assert_eq!(pool.idle_conn(), 1);
+
+    // A write leaves the idle read connection alone and opens its own.
+    let (writer, _write_peer) = reacquire(&pool, &ctx, &listener, &worker, true, local).await;
+    assert_eq!(pool.idle_conn(), 1);
+    writer.release();
+    assert_eq!(pool.idle_conn(), 2);
+
+    // Each use gets its own connection back: nothing new can be opened now.
+    drop(listener);
+    let writer = pool.acquire_write(&ctx, &worker).await.unwrap();
+    assert_eq!(pool.idle_conn(), 1);
+    let reader = pool.acquire_read(&ctx, &worker).await.unwrap();
+    assert_eq!(pool.idle_conn(), 0);
+
+    // The reader is the first connection, the one `frame` is the peer of.
+    drop(reader);
+    assert_peer_closed(&mut frame).await;
+    assert!(writer.is_active());
+}
+
 #[tokio::test]
 async fn test_repeated_checkout_restores_pool_but_drop_closes() {
     let (pool, ctx) = (create_test_pool(true, 30_000), create_test_context());
@@ -390,12 +424,8 @@ async fn test_repeated_checkout_restores_pool_but_drop_closes() {
     // Only the accepted socket remains: a fresh connect cannot mask failed reuse.
     drop(conn.listener);
     conn.client.release();
-    for i in 0..8 {
-        let client = if i % 2 == 0 {
-            pool.acquire_write(&ctx, &conn.worker).await.unwrap()
-        } else {
-            pool.acquire_read(&ctx, &conn.worker).await.unwrap()
-        };
+    for _ in 0..8 {
+        let client = pool.acquire_read(&ctx, &conn.worker).await.unwrap();
         assert_eq!(pool.idle_conn(), 0);
         assert!(Arc::ptr_eq(client.pool().as_ref().unwrap(), &pool));
         client.release();
@@ -415,7 +445,7 @@ async fn test_last_borrower_outlives_owner_with_an_idle_client() {
         let pool = create_test_pool(true, 30_000);
         let weak = Arc::downgrade(&pool);
         let mut idle = pair(&pool, &ctx, false, 1).await;
-        let mut active = pair(&pool, &ctx, true, 2).await;
+        let mut active = pair(&pool, &ctx, false, 2).await;
         idle.client.release();
         active.client.release();
         let last = pool.acquire_read(&ctx, &active.worker).await.unwrap();
