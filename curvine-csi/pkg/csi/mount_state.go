@@ -26,6 +26,7 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -166,9 +167,10 @@ func (m *MountInfo) UnmarshalJSON(data []byte) error {
 
 // MountState manages mount point state persisted in Kubernetes Secret
 type MountState struct {
-	client *K8sClient
-	mounts map[string]*MountInfo // key: mnt-path@cluster-id
-	mutex  sync.RWMutex
+	client   *K8sClient
+	mounts   map[string]*MountInfo // key: mnt-path@cluster-id
+	secretRV string                // last Kubernetes Secret ResourceVersion committed into memory
+	mutex    sync.RWMutex
 	// writeMu serializes read-modify-persist updates. Memory is committed only
 	// after the Secret write succeeds, so a failed save cannot leave an
 	// in-memory reference that is missing from the persisted state.
@@ -226,6 +228,7 @@ func (ms *MountState) loadFromSecret(ctx context.Context) error {
 
 	data := secret.Data[SecretDataKeyMounts]
 	if len(data) == 0 {
+		ms.secretRV = secret.ResourceVersion
 		klog.V(5).Infof("Secret data is empty, starting with empty mount state")
 		return nil
 	}
@@ -235,6 +238,7 @@ func (ms *MountState) loadFromSecret(ctx context.Context) error {
 		return err
 	}
 	ms.mounts = mounts
+	ms.secretRV = secret.ResourceVersion
 
 	klog.Infof("Loaded %d mount(s) from Secret", len(ms.mounts))
 	return nil
@@ -244,23 +248,28 @@ func (ms *MountState) loadFromSecret(ctx context.Context) error {
 // A missing Secret or key is reported as unavailable so callers never treat
 // absence of evidence as proof that a mount is orphaned.
 func (ms *MountState) readSecretSnapshot(ctx context.Context) ([]*MountInfo, error) {
+	mounts, _, err := ms.readSecretSnapshotWithRV(ctx)
+	return mounts, err
+}
+
+func (ms *MountState) readSecretSnapshotWithRV(ctx context.Context) ([]*MountInfo, string, error) {
 	if ms == nil || ms.client == nil {
-		return nil, errMountSecretSnapshotUnavailable
+		return nil, "", errMountSecretSnapshotUnavailable
 	}
 	secret, err := ms.client.GetSecret(ctx)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			return nil, errMountSecretSnapshotUnavailable
+			return nil, "", errMountSecretSnapshotUnavailable
 		}
-		return nil, err
+		return nil, "", err
 	}
 	raw, ok := secret.Data[SecretDataKeyMounts]
 	if !ok {
-		return nil, errMountSecretSnapshotUnavailable
+		return nil, "", errMountSecretSnapshotUnavailable
 	}
 	decoded, err := decodeMounts(raw)
 	if err != nil {
-		return nil, fmt.Errorf("invalid mount state Secret: %w", err)
+		return nil, "", fmt.Errorf("invalid mount state Secret: %w", err)
 	}
 	mounts := make([]*MountInfo, 0, len(decoded))
 	for _, mount := range decoded {
@@ -270,7 +279,57 @@ func (ms *MountState) readSecretSnapshot(ctx context.Context) ([]*MountInfo, err
 		return getMountKey(mounts[i].MntPath, mounts[i].ClusterID) <
 			getMountKey(mounts[j].MntPath, mounts[j].ClusterID)
 	})
-	return mounts, nil
+	return mounts, secret.ResourceVersion, nil
+}
+
+// isNewerResourceVersion reports whether candidate is strictly newer than
+// current using Kubernetes numeric ResourceVersion ordering. Empty or
+// non-numeric versions fail closed so stale snapshots without a higher RV
+// never overwrite live in-memory ownership.
+func isNewerResourceVersion(candidate, current string) bool {
+	if candidate == "" {
+		return false
+	}
+	candNum, err := strconv.ParseUint(candidate, 10, 64)
+	if err != nil {
+		return false
+	}
+	if current == "" {
+		return true
+	}
+	currNum, err := strconv.ParseUint(current, 10, 64)
+	if err != nil {
+		return false
+	}
+	return candNum > currNum
+}
+
+// syncFromNewerSecret refreshes the in-memory mount table when a Secret
+// snapshot carries a strictly newer ResourceVersion than the last committed
+// state. Serialized with writeMu so it never clobbers a concurrent local
+// mutation, and preserves local runtimeGeneration counters.
+func (ms *MountState) syncFromNewerSecret(secretMounts []*MountInfo, secretRV string) bool {
+	ms.writeMu.Lock()
+	defer ms.writeMu.Unlock()
+
+	ms.mutex.Lock()
+	defer ms.mutex.Unlock()
+
+	if !isNewerResourceVersion(secretRV, ms.secretRV) {
+		return false
+	}
+	next := make(map[string]*MountInfo, len(secretMounts))
+	for _, mount := range secretMounts {
+		cloned := copyMountInfo(mount)
+		key := getMountKey(cloned.MntPath, cloned.ClusterID)
+		if existing, ok := ms.mounts[key]; ok && existing.runtimeGeneration > cloned.runtimeGeneration {
+			cloned.runtimeGeneration = existing.runtimeGeneration
+		}
+		next[key] = cloned
+	}
+	ms.mounts = next
+	ms.secretRV = secretRV
+	return true
 }
 
 func decodeMounts(data []byte) (map[string]*MountInfo, error) {
@@ -393,7 +452,7 @@ func (ms *MountState) updateMountsLockedWithOverlay(mutate func(next map[string]
 	defer cancel()
 
 	klog.Infof("Saving mount state to Secret (timeout: 5s)")
-	err := ms.client.MutateSecretData(ctx, SecretDataKeyMounts, func(current []byte, _ bool) ([]byte, bool, error) {
+	rv, err := ms.client.mutateSecretDataWithRV(ctx, SecretDataKeyMounts, func(current []byte, _ bool) ([]byte, bool, error) {
 		next, err := decodeMounts(current)
 		if err != nil {
 			return nil, false, err
@@ -422,6 +481,9 @@ func (ms *MountState) updateMountsLockedWithOverlay(mutate func(next map[string]
 	if last != nil {
 		ms.mutex.Lock()
 		ms.mounts = last
+		if rv != "" {
+			ms.secretRV = rv
+		}
 		ms.mutex.Unlock()
 	}
 	klog.Infof("Mount state saved to Secret successfully")
@@ -443,11 +505,15 @@ func (ms *MountState) saveToSecret() error {
 // persistMounts writes next to the Secret and only then makes it the live
 // in-memory state. Callers must hold writeMu.
 func (ms *MountState) persistMounts(next map[string]*MountInfo) error {
-	if err := ms.saveMountsToSecret(next); err != nil {
+	rv, err := ms.saveMountsToSecretWithRV(next)
+	if err != nil {
 		return err
 	}
 	ms.mutex.Lock()
 	ms.mounts = next
+	if rv != "" {
+		ms.secretRV = rv
+	}
 	ms.mutex.Unlock()
 	return nil
 }
@@ -455,6 +521,11 @@ func (ms *MountState) persistMounts(next map[string]*MountInfo) error {
 // saveMountsToSecret serializes a private snapshot and writes it to the Secret.
 // It does not take ms.mutex: the caller owns snapshot and holds writeMu.
 func (ms *MountState) saveMountsToSecret(mounts map[string]*MountInfo) error {
+	_, err := ms.saveMountsToSecretWithRV(mounts)
+	return err
+}
+
+func (ms *MountState) saveMountsToSecretWithRV(mounts map[string]*MountInfo) (string, error) {
 	mountsList := make([]*MountInfo, 0, len(mounts))
 	for _, mount := range mounts {
 		mountsList = append(mountsList, mount)
@@ -468,7 +539,7 @@ func (ms *MountState) saveMountsToSecret(mounts map[string]*MountInfo) error {
 
 	data, err := json.Marshal(mountsData)
 	if err != nil {
-		return fmt.Errorf("failed to marshal mount state: %v", err)
+		return "", fmt.Errorf("failed to marshal mount state: %v", err)
 	}
 
 	// Use context with timeout to avoid blocking indefinitely
@@ -480,13 +551,13 @@ func (ms *MountState) saveMountsToSecret(mounts map[string]*MountInfo) error {
 	defer cancel()
 
 	klog.Infof("Saving mount state to Secret (timeout: 5s)")
-	err = ms.client.UpdateSecretData(ctx, SecretDataKeyMounts, string(data))
+	rv, err := ms.client.updateSecretDataWithRV(ctx, SecretDataKeyMounts, string(data))
 	if err != nil {
 		klog.Errorf("Failed to save mount state to Secret: %v", err)
-		return err
+		return "", err
 	}
 	klog.Infof("Mount state saved to Secret successfully")
-	return nil
+	return rv, nil
 }
 
 func cloneMounts(mounts map[string]*MountInfo) map[string]*MountInfo {
@@ -986,6 +1057,7 @@ func (ms *MountState) RefreshMountsFromSecret() error {
 		if apierrors.IsNotFound(err) {
 			ms.mutex.Lock()
 			ms.mounts = make(map[string]*MountInfo)
+			ms.secretRV = ""
 			ms.mutex.Unlock()
 			return nil
 		}
@@ -1004,6 +1076,7 @@ func (ms *MountState) RefreshMountsFromSecret() error {
 	ms.mutex.RUnlock()
 	ms.mutex.Lock()
 	ms.mounts = mounts
+	ms.secretRV = secret.ResourceVersion
 	ms.mutex.Unlock()
 	return nil
 }

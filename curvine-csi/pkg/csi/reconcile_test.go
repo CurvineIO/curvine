@@ -1202,3 +1202,163 @@ func TestTryLockMountLifecycle(t *testing.T) {
 		t.Fatalf("tryLock canceled ctx = ok:%v err:%v, want context error", ok, err)
 	}
 }
+
+// attachMonotonicSecretRV mimics Kubernetes apiserver's monotonic numeric
+// ResourceVersion assignment on Secret Create/Update for fake.Clientset.
+func attachMonotonicSecretRV(t *testing.T, client *K8sClient) {
+	t.Helper()
+	cs, ok := client.clientset.(*fake.Clientset)
+	if !ok {
+		t.Fatalf("unexpected clientset %T", client.clientset)
+	}
+	var rv atomic.Uint64
+	bump := func(action ktesting.Action) (bool, runtime.Object, error) {
+		var secret *corev1.Secret
+		switch a := action.(type) {
+		case ktesting.CreateAction:
+			secret, _ = a.GetObject().(*corev1.Secret)
+		case ktesting.UpdateAction:
+			secret, _ = a.GetObject().(*corev1.Secret)
+		}
+		if secret != nil {
+			secret.ResourceVersion = strconv.FormatUint(rv.Add(1), 10)
+		}
+		return false, nil, nil
+	}
+	cs.PrependReactor("create", "secrets", bump)
+	cs.PrependReactor("update", "secrets", bump)
+}
+
+func TestReconcilerReclaimsExpiredForeignClaimFromOverlappingInstance(t *testing.T) {
+	base, mnt := stagingMountForTest(t, "overlapping-foreign-claim")
+	const cluster = "cluster-overlapping-foreign-claim"
+	client := newTestK8sClient()
+	attachMonotonicSecretRV(t, client)
+
+	msA, err := NewMountState(client)
+	if err != nil {
+		t.Fatalf("NewMountState A: %v", err)
+	}
+	now := time.Unix(1700000000, 0)
+	msA.nowFn = func() time.Time { return now }
+	if err := msA.AddMount(&MountInfo{
+		MntPath: mnt, ClusterID: cluster, FSPath: "/data", MasterAddrs: "m1:8995", FusePID: 43,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := msA.AddVolume(mnt, cluster, "vol-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Instance B starts while Instance A is still alive (e.g. rolling update / surge).
+	msB, err := NewMountState(client)
+	if err != nil {
+		t.Fatalf("NewMountState B: %v", err)
+	}
+
+	// Instance A begins teardown and exits/crashes before StopFuseProcessFenced completes.
+	if _, _, err := msA.ReleaseVolumeForTeardown(mnt, cluster, "vol-1"); err != nil {
+		t.Fatalf("ReleaseVolumeForTeardown on A: %v", err)
+	}
+
+	// Teardown claim lease expires; Instance B is now the sole plugin on the node.
+	msB.nowFn = func() time.Time { return now.Add(teardownClaimLease + time.Second) }
+	fm := newSeamFuseManager(msB)
+	fm.mountIdentityFn = func(string) (string, error) { return "mount-43", nil }
+	mounted := true
+	unmounted := 0
+	fm.lazyUnmount = func(string) error {
+		mounted = false
+		unmounted++
+		return nil
+	}
+	fm.killPIDFn = func(int) error { return nil }
+
+	r, events := newSeamReconciler(t, msB, fm, nil)
+	r.stagingBase = func() string { return base }
+	r.readMountInfo = func() ([]byte, error) {
+		if !mounted {
+			return mountInfoForPaths(), nil
+		}
+		return mountInfoForPaths(mnt), nil
+	}
+	r.listFuseProcs = func() ([]fuseProcInfo, error) {
+		if !mounted {
+			return nil, nil
+		}
+		return []fuseProcInfo{{PID: 43, StartTime: "43", MntPath: mnt, ClusterID: cluster}}, nil
+	}
+
+	for i := 0; i < 4; i++ {
+		if err := r.ReconcileOnce(context.Background()); err != nil {
+			t.Fatalf("reconcile %d: %v", i+1, err)
+		}
+	}
+	if unmounted != 1 {
+		t.Fatalf("unmounted = %d, want 1", unmounted)
+	}
+	findReconcileEvent(t, *events, "sync_snapshot", "refreshed")
+	if _, ok := msB.GetMount(mnt, cluster); ok {
+		t.Fatal("expired teardown claim mount remained in memory after takeover")
+	}
+	reloaded := newTestMountStateFrom(t, client)
+	if _, ok := reloaded.GetMount(mnt, cluster); ok {
+		t.Fatal("expired teardown claim mount remained in Secret after takeover")
+	}
+}
+
+func TestReconcilerSkipsLowerResourceVersionSecretSnapshot(t *testing.T) {
+	base, mnt := stagingMountForTest(t, "lower-rv-stale")
+	const cluster = "cluster-lower-rv"
+	client := newTestK8sClient()
+	attachMonotonicSecretRV(t, client)
+
+	ms, err := NewMountState(client)
+	if err != nil {
+		t.Fatalf("NewMountState: %v", err)
+	}
+	if err := ms.AddMount(&MountInfo{MntPath: mnt, ClusterID: cluster, FSPath: "/data", FusePID: 62}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ms.AddVolume(mnt, cluster, "vol-live"); err != nil {
+		t.Fatal(err)
+	}
+	staleJSON, err := encodeMounts(map[string]*MountInfo{
+		getMountKey(mnt, cluster): {MntPath: mnt, ClusterID: cluster, FSPath: "/data", FusePID: 62},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := client.clientset.(*fake.Clientset)
+	cs.PrependReactor("get", "secrets", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            client.secretName,
+				Namespace:       client.namespace,
+				ResourceVersion: "1", // strictly older than committed RV "2"
+			},
+			Data: map[string][]byte{SecretDataKeyMounts: staleJSON},
+		}, nil
+	})
+
+	fm := newSeamFuseManager(ms)
+	unmounted := 0
+	fm.lazyUnmount = func(string) error { unmounted++; return nil }
+	fm.killPIDFn = func(int) error { return nil }
+
+	r, events := newSeamReconciler(t, ms, fm, nil)
+	r.stagingBase = func() string { return base }
+	r.readMountInfo = func() ([]byte, error) { return mountInfoForPaths(mnt), nil }
+	r.listFuseProcs = func() ([]fuseProcInfo, error) {
+		return []fuseProcInfo{{PID: 62, StartTime: "62", MntPath: mnt, ClusterID: cluster}}, nil
+	}
+	for i := 0; i < 3; i++ {
+		if err := r.ReconcileOnce(context.Background()); err != nil {
+			t.Fatalf("reconcile %d: %v", i+1, err)
+		}
+	}
+	if unmounted != 0 {
+		t.Fatalf("lower-RV stale Secret triggered %d unmount(s)", unmounted)
+	}
+	findReconcileEvent(t, *events, "validate_snapshot", "skip_stale")
+}
