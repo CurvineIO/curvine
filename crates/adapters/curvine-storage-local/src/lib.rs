@@ -49,7 +49,7 @@ pub use self::block_checksum::{
 };
 
 mod block_io_context;
-pub use self::block_io_context::{BlockReadContext, BlockWriteContext};
+pub use self::block_io_context::{BlockReadContext, BlockWriteContext, PositionalRead};
 
 pub mod write_watermark;
 pub use self::write_watermark::WATERMARK_FILE_SUFFIX;
