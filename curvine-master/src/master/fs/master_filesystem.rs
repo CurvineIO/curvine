@@ -50,6 +50,7 @@ use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(test)]
 use std::sync::mpsc;
 use std::sync::{Arc, Weak};
@@ -196,6 +197,10 @@ pub struct MasterFilesystem {
     /// release can never remove a block another writer is using. Lock order:
     /// always taken after `fs_dir`, never held while taking another lock.
     pre_alloc: Arc<Mutex<HashMap<i64, PreAllocBlock>>>,
+    /// When the registry pruning last ran, in millis. Pruning walks the whole
+    /// map under the namespace write lock, so it is rate-limited instead of
+    /// running on every create once the registry is at the threshold.
+    pre_alloc_pruned_at: Arc<AtomicU64>,
     /// Block IDs committed with fewer replicas than `file.replicas` while the
     /// file is still writable (AddBlock, `only_flush`, or non-final multi-writer
     /// closes). Drained and reported only once `file.is_complete()` becomes true
@@ -453,6 +458,7 @@ impl MasterFilesystem {
             )),
             pending_drain: Default::default(),
             pre_alloc: Default::default(),
+            pre_alloc_pruned_at: Default::default(),
             deferred_under_replicated: Default::default(),
             new_cache_files: Default::default(),
             purging_inflight: Default::default(),
@@ -496,6 +502,7 @@ impl MasterFilesystem {
             // Shared like `session_map`: CreateFile and CompleteFile may be
             // served by different handles on the same master.
             pre_alloc: js.fs().pre_alloc.clone(),
+            pre_alloc_pruned_at: js.fs().pre_alloc_pruned_at.clone(),
             deferred_under_replicated: js.fs().deferred_under_replicated.clone(),
             new_cache_files: js.fs().new_cache_files.clone(),
             // Shared like `session_map`: every handle must agree on which
@@ -2125,12 +2132,30 @@ impl MasterFilesystem {
 
     fn register_pre_alloc(&self, block_id: i64, entry: PreAllocBlock) {
         let mut map = self.pre_alloc.lock();
-        if map.len() >= PRE_ALLOC_PRUNE_THRESHOLD {
+        if map.len() >= PRE_ALLOC_PRUNE_THRESHOLD && self.pre_alloc_prune_due(map.len()) {
             let ttl = self.conf.worker_lost_interval_ms();
             let now = LocalTime::mills();
             map.retain(|_, v| now.saturating_sub(v.alloc_ms) < ttl);
         }
         map.insert(block_id, entry);
+    }
+
+    /// Whether the registry prune may run now.
+    ///
+    /// At the threshold every create would otherwise pay a full scan while all
+    /// entries are still fresh and nothing can be dropped, so the scan is
+    /// limited to once per reservation timeout. A registry far above the
+    /// threshold (heavy churn of uncommitted creates) overrides the limit, so
+    /// its growth stays bounded as well.
+    fn pre_alloc_prune_due(&self, len: usize) -> bool {
+        let now = LocalTime::mills();
+        let last = self.pre_alloc_pruned_at.load(Ordering::Relaxed);
+        let forced = len >= PRE_ALLOC_PRUNE_THRESHOLD * 4;
+        if !forced && now.saturating_sub(last) < self.conf.worker_lost_interval_ms() {
+            return false;
+        }
+        self.pre_alloc_pruned_at.store(now, Ordering::Relaxed);
+        true
     }
 
     /// Drops the release right of pre-allocated blocks that were committed or
@@ -2510,17 +2535,13 @@ impl MasterFilesystem {
             let entry = self.pre_alloc.lock().remove(&b.id)?;
             Some((b.id, entry))
         });
-        // A file with no writer left retires every registration it still lists:
-        // the blocks are committed, so a later release is a no-op, and a
-        // hand-off marker has nothing left to protect. Without this, markers
-        // left by writers that closed without committing accumulate until the
-        // registry prune walks the whole map under the namespace write lock.
-        let writer_left = inode.as_file_ref()?.writer_clients();
-        let mut retired = committed;
-        if file_completed || writer_left.is_empty() {
-            retired.extend(inode.as_file_ref()?.block_ids());
-        }
-        self.forget_pre_alloc(retired);
+        // Only the blocks this request committed lose their registration. A
+        // marker is not retired because the file shows no writer left: open
+        // handles of one session share its client name, so an empty writer list
+        // does not prove the block is unowned, and dropping the marker would let
+        // the creator's later release delete a block another handle is filling.
+        // Stale markers are bounded by the rate-limited prune instead.
+        self.forget_pre_alloc(committed);
 
         let res = if options.only_flush && options.return_file_blocks {
             (|| {
@@ -11371,7 +11392,7 @@ mod tests {
     // writers that closed without committing cannot pile up until the registry
     // prune walks the whole map.
     #[test]
-    fn completing_a_file_retires_its_transferred_registrations() {
+    fn completing_a_file_keeps_a_handed_off_block_tracked() {
         let fs = first_block_fs("first-block-complete-retires");
         let status = fs.create("/a.log", true).unwrap();
         let first = fs
@@ -11414,9 +11435,23 @@ mod tests {
         )
         .unwrap();
 
+        // The writer list is also empty when handles of one session (which share
+        // its client name) are still open, so an empty list is no proof the
+        // block is unowned: the marker has to stay, or the creator's next
+        // release would drop a block another handle is still filling.
+        let entry = fs
+            .pre_alloc
+            .lock()
+            .get(&first.block.id)
+            .map(|e| e.transferred);
+        assert_eq!(
+            entry,
+            Some(true),
+            "a hand-off marker outlives a completion that leaves no writer"
+        );
         assert!(
-            !fs.pre_alloc.lock().contains_key(&first.block.id),
-            "a file with no writer left retires its registrations"
+            !fs.release_may_apply(first.block.id, true),
+            "the creator may not release a block it handed over"
         );
     }
 
