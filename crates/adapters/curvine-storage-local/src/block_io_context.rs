@@ -252,6 +252,11 @@ impl PositionalRead {
         self.device_offset
     }
 
+    /// Bytes the finished read returns, with the sparse tail.
+    pub fn response_len(&self) -> usize {
+        self.len
+    }
+
     /// Zero when the whole range is in the sparse tail.
     pub fn device_len(&self) -> usize {
         self.device_len

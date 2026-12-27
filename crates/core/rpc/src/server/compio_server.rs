@@ -26,6 +26,7 @@
 //! When the server stops, the request in hand is still answered and no new one
 //! is taken.
 
+use super::compio_admission::ReadAdmission;
 use super::compio_dispatch::{CompioConnectionIo, CompioDispatch};
 use super::compio_frame::{CompioReadProgress, CompioRpcFrame, ReceiveTimeoutKind};
 use super::compio_shard::{stopping, CompioShards, ShardsStopped};
@@ -33,6 +34,7 @@ use crate::handler::stream_handler::{dispatch, frame_size, limit_response};
 use crate::handler::MessageHandler;
 use crate::message::{Builder, Message};
 use crate::server::ServerConf;
+use bytes::BytesMut;
 use compio::buf::BufResult;
 use compio::io::AsyncRead;
 use compio::net::TcpStream;
@@ -41,6 +43,7 @@ use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use futures::future::{select, Either};
 use log::{debug, error};
 use socket2::SockRef;
+use std::future::Future;
 use std::net::{Shutdown, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -60,6 +63,8 @@ struct ConnectionSettings {
     max_frame_size: usize,
     timeout: Duration,
     close_idle: bool,
+    read_ops: usize,
+    read_bytes: usize,
 }
 
 /// Start the shards that serve connections for a server configured by `conf`.
@@ -72,6 +77,8 @@ pub(super) fn start<M: MessageHandler>(
         max_frame_size: conf.compio.max_frame_size,
         timeout: Duration::from_millis(conf.timeout_ms),
         close_idle: conf.close_idle,
+        read_ops: conf.compio.max_read_ops_per_shard,
+        read_bytes: conf.compio.read_bytes()?,
     };
     CompioShards::start(&conf.compio, move |stream, connection: Connection<M>| {
         let (rt, name) = (rt.clone(), name.clone());
@@ -146,7 +153,8 @@ async fn serve_requests<M: MessageHandler>(
     let frame = CompioRpcFrame::new(settings.max_frame_size)?;
     let socket = stream.clone();
     let (mut reader, mut writer) = stream.into_split();
-    let io = CompioConnectionIo::new();
+    let reads = ReadAdmission::of_current_shard(settings.read_ops, settings.read_bytes);
+    let io = CompioConnectionIo::new(reads);
     let mut state = M::CompioState::default();
     while !stop.is_cancelled() {
         let Some(request) = frame
@@ -185,10 +193,12 @@ async fn serve_requests<M: MessageHandler>(
 
         let written = if response.not_empty() {
             let response = limit_response(response, settings.max_frame_size);
-            frame.write(&mut writer, response).await.0
+            let write = frame.write(&mut writer, response);
+            write_within(write, &socket, settings.timeout).await
         } else {
             Ok(())
         };
+        io.release_reads();
         if on_shard {
             handler.compio_complete(&written, &mut state)?;
         }
@@ -212,6 +222,29 @@ async fn discard_input<R: AsyncRead>(reader: &mut R) {
         }
         buffer = returned;
         buffer.clear();
+    }
+}
+
+/// Give the peer `timeout` to take a response. Until then its read buffers count
+/// against the shard's budget, which other connections wait for.
+async fn write_within(
+    write: impl Future<Output = (IOResult<()>, Option<BytesMut>)>,
+    socket: &TcpStream,
+    timeout: Duration,
+) -> IOResult<()> {
+    let deadline = compio::time::sleep(timeout.min(MAX_WATCHDOG_PAUSE));
+    futures::pin_mut!(write, deadline);
+    match select(write, deadline).await {
+        Either::Left(((written, _), _)) => written,
+        Either::Right((_, write)) => {
+            // Ends the write. It is awaited, so the kernel is done with the
+            // buffers before they are released.
+            let _ = SockRef::from(socket).shutdown(Shutdown::Both);
+            let _ = write.await;
+            Err(IOError::create(format!(
+                "the peer did not take a response within {timeout:?}"
+            )))
+        }
     }
 }
 
@@ -730,6 +763,8 @@ mod tests {
             max_frame_size: conf.compio.max_frame_size,
             timeout: SHORT_TIMEOUT,
             close_idle: false,
+            read_ops: conf.compio.max_read_ops_per_shard,
+            read_bytes: conf.compio.read_bytes().unwrap(),
         };
 
         let result = runtime.block_on(async {
@@ -1054,6 +1089,9 @@ mod tests {
     /// Reads `FILE_RANGE` of the attached file.
     const READ: i8 = 19;
     const FILE_RANGE: (u64, usize) = (64 * 1024, 128 * 1024);
+    /// Reads the smallest byte budget a shard may have, all of it.
+    const READ_BUDGET: i8 = 20;
+    const BUDGET: usize = 16 * 1024 * 1024;
 
     #[derive(Default)]
     struct ShardProbe {
@@ -1146,7 +1184,11 @@ mod tests {
                     }
                     READ => {
                         let (offset, len) = FILE_RANGE;
-                        let data = io.read_local_file(offset, len).await?;
+                        let data = io.read_local_file(offset, len, len).await?;
+                        msg.success_with_data(None, DataSlice::Buffer(data))
+                    }
+                    READ_BUDGET => {
+                        let data = io.read_local_file(0, BUDGET, BUDGET).await?;
                         msg.success_with_data(None, DataSlice::Buffer(data))
                     }
                     _ => return Ok(CompioDispatch::Forward(msg)),
@@ -1531,6 +1573,42 @@ mod tests {
         assert_eq!(response.response_status(), ResponseStatus::Error);
         assert!(response.to_error_msg().contains("no file is attached"));
         assert_eq!(server.probe.forwarded.load(Ordering::SeqCst), 0);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_peer_that_does_not_take_its_response_is_closed_and_frees_the_budget() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let path = temp_file(&vec![1; BUDGET]);
+        let mut conf = compio_conf();
+        conf.timeout_ms = SHORT_TIMEOUT.as_millis() as u64;
+        conf.compio.max_read_bytes_per_shard = "16MB".to_string();
+        let server = ShardServer::start(conf);
+        let attached = |client: &mut TcpStream| {
+            let attach = request(ATTACH, 1, path.to_str().unwrap().as_bytes());
+            assert!(call(client, &attach).is_success());
+        };
+        let (mut stalled, mut other) = (server.connect(), server.connect());
+        attached(&mut stalled);
+        attached(&mut other);
+
+        // Too large for the socket buffers, and never read.
+        send(&mut stalled, &request(READ_BUDGET, 2, b""));
+        thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        let response = call(&mut other, &request(READ_BUDGET, 3, b""));
+
+        assert_eq!(response.data_len(), BUDGET);
+        assert!(
+            started.elapsed() > Duration::from_millis(100),
+            "did not wait"
+        );
+        // Answered in order, so the earlier completions have run.
+        assert!(call(&mut other, &request(ECHO, 4, b"")).is_success());
+        let completed = server.probe.completed.lock().unwrap().clone();
+        assert_eq!(completed, [true, true, false, true]);
         std::fs::remove_file(path).unwrap();
     }
 }
