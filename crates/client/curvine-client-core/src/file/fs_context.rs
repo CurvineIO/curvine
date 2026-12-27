@@ -54,7 +54,7 @@ const SESSION_PATH_TRACKER_CAPACITY: usize = 1_024;
 // settle them. One entry per file, cleared as soon as a request that carried
 // the id was answered, so the overflow only guards against a pathological
 // sequence of cancelled resizes.
-const ORPHAN_RELEASE_CAPACITY: usize = 4_096;
+pub(crate) const ORPHAN_RELEASE_CAPACITY: usize = 4_096;
 
 // The core feature of the file system is thread-safe, which can be shared between multiple threads through Arc.
 // 1. The cluster configuration file is saved.
@@ -292,18 +292,46 @@ impl FsContext {
     /// timeout aborts the buffer task) leaves the id behind instead of taking
     /// it. The next writer of the same file adopts it through
     /// [`Self::take_orphan_release`].
-    pub(crate) fn record_orphan_release(&self, inode: i64, block_id: i64) {
+    ///
+    /// Returns `false` when the session already tracks
+    /// [`ORPHAN_RELEASE_CAPACITY`] unsettled ids and this one is for another
+    /// file. Every recorded id may be the only copy a cancelled writer has
+    /// left, so the caller has to refuse that request instead of dropping
+    /// somebody else's: an obligation is never taken over by evicting another.
+    ///
+    /// Callers that abort a writer task themselves (a FUSE worker dropping an
+    /// in-flight request) record the id the writer was carrying here, so the
+    /// release is not lost with the task.
+    pub fn record_orphan_release(&self, inode: i64, block_id: i64) -> bool {
         let mut releases = self.orphan_releases.write();
-        if releases.len() >= ORPHAN_RELEASE_CAPACITY {
-            // Never let the bookkeeping grow without bound; a dropped id only
-            // costs the protection it would have given an abandoned block.
-            releases.clear();
+        if let Some(slot) = releases.get_mut(&inode) {
+            // Same file, newer id: no other obligation is touched.
+            *slot = block_id;
+            return true;
         }
+
+        if releases.len() >= ORPHAN_RELEASE_CAPACITY {
+            return false;
+        }
+
         releases.insert(inode, block_id);
+        true
+    }
+
+    /// Whether this session still owes a release to some file.
+    pub fn has_orphan_releases(&self) -> bool {
+        !self.orphan_releases.read().is_empty()
+    }
+
+    /// The release id a previous writer of `inode` left behind, without
+    /// claiming it: the caller records it again through
+    /// [`Self::record_orphan_release`] before it starts carrying the id.
+    pub(crate) fn orphan_release_for(&self, inode: i64) -> Option<i64> {
+        self.orphan_releases.read().get(&inode).copied()
     }
 
     /// Adopt the release id a previous writer of `inode` left behind.
-    pub(crate) fn take_orphan_release(&self, inode: i64) -> Option<i64> {
+    pub fn take_orphan_release(&self, inode: i64) -> Option<i64> {
         self.orphan_releases.write().remove(&inode)
     }
 
@@ -785,6 +813,38 @@ mod tests {
         let conf = ClusterConf::default();
         let rt = Arc::new(conf.client_rpc_conf().create_runtime());
         FsContext::with_rt_and_client_name(conf, rt, name.map(str::to_string)).unwrap()
+    }
+
+    #[test]
+    fn an_unsettled_release_is_never_evicted_for_another_file() {
+        let ctx = context(1_000);
+        for inode in 0..ORPHAN_RELEASE_CAPACITY as i64 {
+            assert!(ctx.record_orphan_release(inode, 100 + inode));
+        }
+
+        // A file the session already tracks keeps its slot: taking a newer id
+        // for it does not touch another file's obligation.
+        assert!(ctx.record_orphan_release(0, 9_999));
+        assert_eq!(ctx.take_orphan_release(0), Some(9_999));
+        assert_eq!(
+            ctx.take_orphan_release(1),
+            Some(101),
+            "a neighbour is untouched"
+        );
+        assert!(ctx.record_orphan_release(0, 100));
+        assert!(ctx.record_orphan_release(1, 101));
+
+        // A new file is refused: the ids of the others may each be the only
+        // copy a cancelled writer has left.
+        assert!(!ctx.record_orphan_release(-5, 1));
+        assert_eq!(ctx.take_orphan_release(-5), None);
+        for inode in 1..ORPHAN_RELEASE_CAPACITY as i64 {
+            assert_eq!(
+                ctx.take_orphan_release(inode),
+                Some(100 + inode),
+                "inode {inode} kept its unsettled release"
+            );
+        }
     }
 
     #[test]

@@ -156,6 +156,64 @@ fn sparse_extend_releases_the_first_block_on_the_resize() -> CommonResult<()> {
     })
 }
 
+/// A writer that takes the release of the pre-allocated block and is dropped
+/// before its request reaches the master (a data timeout aborts the buffer
+/// task) must not turn that block into a hole: the session keeps the id, and
+/// the next write-open has to spend it *before* the master hands the block to
+/// the opener, after which a release is no longer allowed.
+#[test]
+fn a_write_open_settles_the_release_a_cancelled_writer_left() -> CommonResult<()> {
+    let _counts = rpc_count_guard();
+    let testing = Testing::builder().default().build()?;
+    let cluster = testing.start_cluster()?;
+    let mut conf = testing.get_active_cluster_conf()?;
+    conf.client.short_circuit = false;
+    conf.client.block_size = BLOCK_SIZE;
+    conf.client.alloc_first_block_on_create = true;
+    let rt = Arc::new(conf.client_rpc_conf().create_runtime());
+    let fs = testing.get_fs(Some(rt.clone()), Some(conf))?;
+    let master = cluster.get_active_master_fs();
+
+    rt.block_on(async move {
+        fs.handshake().await?;
+
+        let path = Path::from_str("/resize_release/cancelled.data")?;
+        let writer = fs.create(&path, true).await?;
+        let pre_allocated = master_block_ids(&master, path.path())?;
+        assert_eq!(pre_allocated.len(), 1, "create pre-allocates block 0");
+
+        // Stand in for the aborted buffer task: the writer is gone, its release
+        // survives only as the session's record.
+        let inode = master.file_status(path.path())?.id;
+        let context = fs.fs_client().context().clone();
+        assert!(
+            context.record_orphan_release(inode, pre_allocated[0]),
+            "the session accepts the obligation"
+        );
+        drop(writer);
+
+        let mut writer = fs.open_for_write(&path, false).await?;
+        assert!(
+            !master_block_ids(&master, path.path())?.contains(&pre_allocated[0]),
+            "the write-open must release the block before taking it over"
+        );
+
+        writer.seek(BLOCK_SIZE * 2).await?;
+        writer.write(b"z").await?;
+        writer.complete().await?;
+
+        let released = pre_allocated[0];
+        assert!(
+            !master_block_ids(&master, path.path())?.contains(&released),
+            "the untouched block must not be extended into the file"
+        );
+        let mut expect = vec![0u8; (BLOCK_SIZE * 2) as usize];
+        expect.push(b'z');
+        assert_eq!(read_all(&fs, &path).await?, expect);
+        Ok(())
+    })
+}
+
 /// A resize the master rejects must not leave the untouched pre-allocated block
 /// behind: the writer that took its id is dropped on the error, so a later
 /// writer of the same file would extend that block into a hole no worker wrote.
