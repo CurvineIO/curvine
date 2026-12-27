@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use crate::handler::{BufferHandler, Frame, MessageHandler, StreamHandler, TestMessageHandler};
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+use crate::message::Protocol;
 use crate::ServerConf;
 use curvine_net::net::ConnState;
 use curvine_runtime::runtime::Runtime;
@@ -91,6 +93,16 @@ pub trait HandlerService: Send + Sync + 'static {
 
     fn get_limit(&self) -> LimitConf {
         panic!("BufferHandler service must provide a shared LimitConf")
+    }
+
+    /// Whether a Compio shard serves the connection whose first request is
+    /// `first`. Any other connection is served on the Tokio runtime, exactly as
+    /// under the Tokio backend. A connection keeps its runtime for the requests
+    /// that follow, whatever they are.
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    #[allow(unused)]
+    fn compio_accepts(&self, first: &Protocol) -> bool {
+        true
     }
 
     /// Builds a [`BufferHandler`], which processes requests of one connection
