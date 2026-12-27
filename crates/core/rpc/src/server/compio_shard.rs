@@ -41,6 +41,8 @@ use tokio::sync::mpsc::{channel, Receiver, Sender};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const START_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound of the preallocated cross-thread wake queue.
+const MAX_WAKE_QUEUE: usize = 1 << 16;
 /// How long a stopping shard waits for its connections to finish.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
@@ -82,6 +84,11 @@ impl<C: Send + 'static> CompioShards<C> {
     ///
     /// `serve` runs on the owning shard thread for every attached connection,
     /// which is closed when the returned future completes.
+    ///
+    /// `serve` must close the connection by dropping the stream, never with
+    /// `TcpStream::close`. That waits until no other handle is left, and the
+    /// shard keeps one until `serve` returns, so it would never finish and the
+    /// connection would keep its slot.
     pub(super) fn start<S, F>(conf: &CompioConf, serve: S) -> IOResult<(Self, ShardsStopped)>
     where
         S: Fn(TcpStream, C) -> F + Clone + Send + 'static,
@@ -245,7 +252,8 @@ fn run_shard<C, S, F>(
     let runtime = match build_runtime(config) {
         Ok(runtime) => runtime,
         Err(error) => {
-            let _ = ready.send(Err(IOError::with_msg(error, "create Compio shard runtime")));
+            let context = "create Compio shard runtime (needs Linux 5.19 or newer)";
+            let _ = ready.send(Err(IOError::with_msg(error, context)));
             return;
         }
     };
@@ -285,6 +293,7 @@ fn build_runtime(config: ShardConfig) -> std::io::Result<Runtime> {
     let mut proactor = ProactorBuilder::new();
     proactor
         .capacity(config.ring_capacity)
+        // Both ring flags need Linux 5.19.
         .coop_taskrun(true)
         .taskrun_flag(true)
         // Only for operations Compio cannot issue on the ring.
@@ -293,7 +302,9 @@ fn build_runtime(config: ShardConfig) -> std::io::Result<Runtime> {
         .with_proactor(proactor)
         .thread_affinity(HashSet::from([config.cpu]))
         .event_interval(config.event_interval)
-        .sync_queue_size(config.command_capacity)
+        // Wakes from other threads. A task queues at most one, so room for every
+        // connection plus the accepting task means a waking thread never spins.
+        .sync_queue_size(config.max_connections.saturating_add(1).min(MAX_WAKE_QUEUE))
         .local_queue_size(config.command_capacity)
         .build()
 }
@@ -659,6 +670,54 @@ mod tests {
             // Either may have been greeted before the shutdown reached it.
             client.read_to_end(&mut Vec::new()).unwrap();
         }
+    }
+
+    #[test]
+    fn waking_a_busy_shard_does_not_wait_for_it() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        /// A connection that waits to be woken, or one that keeps its shard busy.
+        enum Role {
+            Park(futures::channel::oneshot::Receiver<()>),
+            Block(mpsc::Receiver<()>),
+        }
+        let blocked_for = Duration::from_secs(2);
+        let mut settings = conf(1);
+        settings.command_capacity = 1;
+        let (running, runs) = mpsc::channel();
+        let serve = move |_stream: TcpStream, role: Role| {
+            let running = running.clone();
+            async move {
+                running.send(()).unwrap();
+                match role {
+                    Role::Park(woken) => drop(woken.await),
+                    Role::Block(release) => drop(release.recv_timeout(blocked_for)),
+                }
+            }
+        };
+        let (shards, _stopped) = CompioShards::start(&settings, serve).unwrap();
+
+        // One at a time: the command queue holds a single connection.
+        let mut clients = Vec::new();
+        let mut wakers = Vec::new();
+        for _ in 0..8 {
+            let (wake, woken) = futures::channel::oneshot::channel();
+            clients.push(attach(&shards, Role::Park(woken)));
+            runs.recv_timeout(WAIT).unwrap();
+            wakers.push(wake);
+        }
+        let (release, blocked) = mpsc::channel();
+        clients.push(attach(&shards, Role::Block(blocked)));
+        runs.recv_timeout(WAIT).unwrap();
+
+        let started = Instant::now();
+        for wake in wakers {
+            wake.send(()).unwrap();
+        }
+        let waited = started.elapsed();
+        release.send(()).unwrap();
+        assert!(waited < blocked_for / 2, "waking waited {waited:?}");
     }
 
     #[test]
