@@ -157,6 +157,7 @@ pub fn run(verify: bool) -> CommonResult<()> {
             conf.worker.block_checksum_verify = verify;
             conf.worker.block_checksum_allow_missing = !verify;
             conf.worker.network_backend = NetworkBackend::Compio;
+            conf.worker.io_stage_metrics_enabled = verify;
             conf.worker.compio.ring_capacity = 256;
             // Asks for file-backed read payloads on Tokio, which a shard does not use.
             conf.worker.enable_send_file = true;
@@ -245,6 +246,15 @@ pub fn run(verify: bool) -> CommonResult<()> {
         );
         // The writes above were served on Tokio, from socket to disk.
         assert_eq!(after.forwarded, 0, "a shard received a write");
+
+        // Only the run that enables stage metrics exports them.
+        let text = Worker::get_metrics()?.text_output()?;
+        let handled = r#"rpc_stage_duration_us_count{backend="compio",stage="handler"}"#;
+        assert_eq!(text.contains(handled), verify);
+        // Writes are served by the Tokio connection handler, not through a shard.
+        let on_tokio = r#"rpc_stage_duration_us_count{backend="tokio",stage="handler"}"#;
+        assert_eq!(text.contains(on_tokio), verify, "where the writes ran");
+        assert_eq!(text.contains("compio_shard_read_bytes"), verify);
 
         if verify {
             let path = Path::from_str("/compio_corrupt.data")?;

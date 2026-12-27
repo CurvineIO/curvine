@@ -308,6 +308,7 @@ impl ClusterConf {
         conf.pipe_pool_idle_time = self.worker.pipe_pool_idle_time;
 
         conf.enable_send_file = self.worker.enable_send_file;
+        conf.io_stage_metrics_enabled = self.worker.io_stage_metrics_enabled;
 
         conf.network_backend = self.worker.network_backend;
         conf.compio = self.worker.compio.clone();

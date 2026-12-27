@@ -33,7 +33,8 @@ use super::compio_shard::{stopping, CompioShards, ShardsStopped};
 use crate::handler::stream_handler::{dispatch, limit_response};
 use crate::handler::MessageHandler;
 use crate::message::{Builder, Message};
-use crate::server::ServerConf;
+use crate::server::io_metrics::{RequestMetrics, ShardMetrics, StageTimer};
+use crate::server::{NetworkBackend, ServerConf};
 use bytes::BytesMut;
 use compio::buf::BufResult;
 use compio::io::AsyncRead;
@@ -71,6 +72,7 @@ struct ConnectionSettings {
     read_bytes: usize,
     /// See [`STALL_LIMIT`].
     stall_limit: Duration,
+    stage_metrics: bool,
 }
 
 /// Start the shards that serve connections for a server configured by `conf`.
@@ -86,6 +88,7 @@ pub(super) fn start<M: MessageHandler>(
         read_ops: conf.compio.max_read_ops_per_shard,
         read_bytes: conf.compio.read_bytes()?,
         stall_limit: STALL_LIMIT,
+        stage_metrics: conf.io_stage_metrics_enabled,
     };
     CompioShards::start(&conf.compio, move |stream, connection: Connection<M>| {
         let (rt, name) = (rt.clone(), name.clone());
@@ -161,7 +164,14 @@ async fn serve_requests<M: MessageHandler>(
     let socket = stream.clone();
     let (mut reader, mut writer) = stream.into_split();
     let reads = ReadAdmission::of_current_shard(settings.read_ops, settings.read_bytes);
-    let io = CompioConnectionIo::new(reads);
+    let thread = std::thread::current();
+    let shard = thread.name().and_then(|name| name.rsplit('-').next());
+    let io = CompioConnectionIo::new(reads).with_metrics(ShardMetrics::new(
+        settings.stage_metrics,
+        shard.unwrap_or("0"),
+    ));
+    let metrics = RequestMetrics::new(settings.stage_metrics, NetworkBackend::Compio);
+    let metrics = metrics.as_ref();
     let mut state = M::CompioState::default();
     while !stop.is_cancelled() {
         let Some(request) = frame
@@ -181,6 +191,7 @@ async fn serve_requests<M: MessageHandler>(
         }
 
         let protocol = request.protocol;
+        let timer = StageTimer::start(metrics.map(|metrics| &metrics.handler));
         let (response, on_shard) = match handler.compio_handle(request, &io, &mut state).await {
             Ok(CompioDispatch::Forward(request)) => (forward(&rt, &handler, request).await?, false),
             Ok(CompioDispatch::Handled(response)) => {
@@ -198,7 +209,10 @@ async fn serve_requests<M: MessageHandler>(
             }
         };
 
+        drop(timer);
+
         let written = if response.not_empty() {
+            let _timer = StageTimer::start(metrics.map(|metrics| &metrics.write));
             let response = limit_response(response, settings.max_frame_size);
             let progress = SendProgress::new();
             let write = frame.write(&mut writer, response, &progress);
@@ -322,6 +336,7 @@ mod tests {
     use crate::message::{Builder, Message, ResponseStatus, PROTOCOL_USIZE};
     use crate::server::compio_shard::allowed_cpus;
     use crate::server::compio_test_util::{ring_runtime, temp_file};
+    use crate::server::io_metrics::{RequestMetrics, ShardMetrics};
     use crate::server::{
         CompioConnectionIo, CompioDispatch, NetworkBackend, RpcServer, ServerConf,
     };
@@ -713,6 +728,7 @@ mod tests {
             read_ops: conf.compio.max_read_ops_per_shard,
             read_bytes: conf.compio.read_bytes().unwrap(),
             stall_limit: STALL_LIMIT,
+            stage_metrics: false,
         };
 
         let result = runtime.block_on(async {
@@ -1576,6 +1592,7 @@ mod tests {
             read_ops: conf.compio.max_read_ops_per_shard,
             read_bytes: BUDGET,
             stall_limit,
+            stage_metrics: false,
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut streams = Vec::new();
@@ -1733,6 +1750,34 @@ mod tests {
         let error = served[0].as_ref().unwrap_err().to_string();
         assert!(error.contains("did not take"), "{error}");
         assert!(served[1].is_ok());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn stage_metrics_follow_a_shard_read() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let path = temp_file(&vec![3; FILE_RANGE.0 as usize + FILE_RANGE.1]);
+        let mut conf = compio_conf();
+        conf.io_stage_metrics_enabled = true;
+        let server = ShardServer::start(conf);
+        let mut client = server.connect();
+        let attach = request(ATTACH, 1, path.to_str().unwrap().as_bytes());
+        assert!(call(&mut client, &attach).is_success());
+        assert!(call(&mut client, &request(READ, 2, b"")).is_success());
+        // Answered in order, so the read's response has been accounted for.
+        assert!(call(&mut client, &request(ECHO, 3, b"")).is_success());
+
+        let metrics = ShardMetrics::new(true, "0").unwrap();
+        assert!(metrics.admission.get_sample_count() >= 1);
+        assert!(metrics.io.get_sample_count() >= 1);
+        assert_eq!(metrics.read_bytes.get(), 0);
+        assert_eq!(metrics.read_ops.get(), 0);
+        assert!(metrics.connections.get() >= 1);
+        let requests = RequestMetrics::new(true, NetworkBackend::Compio).unwrap();
+        assert!(requests.handler.get_sample_count() >= 3);
+        assert!(requests.write.get_sample_count() >= 3);
         std::fs::remove_file(path).unwrap();
     }
 }
