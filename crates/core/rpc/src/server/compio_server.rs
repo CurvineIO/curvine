@@ -106,8 +106,9 @@ async fn serve_connection<M: MessageHandler>(
     match select(requests, select(watchdog, stopped)).await {
         Either::Left((result, _)) => result,
         Either::Right((Either::Right(_), requests)) => {
-            // Ends the wait for a request. A request in hand is left to finish:
-            // shutting the read side down now would break its response.
+            // Ends the wait for a request. A request in hand needs nothing: the
+            // loop stops after its response. Shutting the read side down under
+            // it would only move a large response onto plain sends.
             if !progress.is_receiving() {
                 return requests.await;
             }

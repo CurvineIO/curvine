@@ -544,7 +544,6 @@ mod tests {
         finished.recv_timeout(WAIT).expect("shards did not stop");
     }
 
-    /// Reports the serving thread, then echoes until the peer closes.
     /// Echoes until the peer closes or the shard stops.
     async fn echo(stream: TcpStream, _: ()) {
         let stop = stopping();
