@@ -252,7 +252,7 @@ mod tests {
     use crate::handler::{HandlerService, LimitConf, MessageHandler};
     use crate::message::{Builder, Message, ResponseStatus, PROTOCOL_USIZE};
     use crate::server::compio_shard::allowed_cpus;
-    use crate::server::compio_test_util::ring_runtime;
+    use crate::server::compio_test_util::{ring_runtime, temp_file};
     use crate::server::{
         CompioConnectionIo, CompioDispatch, NetworkBackend, RpcServer, ServerConf,
     };
@@ -959,6 +959,11 @@ mod tests {
     const HOLD_AND_HANG: i8 = 17;
     /// A request with this payload makes `compio_abort_pending` fail.
     const REFUSE_ABORT: &[u8] = b"refuse abort";
+    /// Attaches the file named by the request data to the connection.
+    const ATTACH: i8 = 18;
+    /// Reads `FILE_RANGE` of the attached file.
+    const READ: i8 = 19;
+    const FILE_RANGE: (u64, usize) = (64 * 1024, 128 * 1024);
 
     #[derive(Default)]
     struct ShardProbe {
@@ -1005,7 +1010,7 @@ mod tests {
         fn compio_handle(
             &self,
             msg: Message,
-            _io: &CompioConnectionIo,
+            io: &CompioConnectionIo,
             state: &mut ShardState,
         ) -> impl Future<Output = Result<CompioDispatch, Self::Error>> {
             async move {
@@ -1043,6 +1048,16 @@ mod tests {
                     HOLD_AND_HANG => {
                         state._held = Some(Held(self.0.clone()));
                         std::future::pending().await
+                    }
+                    ATTACH => {
+                        let path = String::from_utf8_lossy(msg.data.as_slice()).into_owned();
+                        io.attach_file(std::fs::File::open(path).unwrap());
+                        msg.success()
+                    }
+                    READ => {
+                        let (offset, len) = FILE_RANGE;
+                        let data = io.read_local_file(offset, len).await?;
+                        msg.success_with_data(None, DataSlice::Buffer(data))
                     }
                     _ => return Ok(CompioDispatch::Forward(msg)),
                 };
@@ -1374,5 +1389,32 @@ mod tests {
         assert_released_once(&probe);
         assert!(probe.completed.lock().unwrap().is_empty());
         assert!(probe.aborted.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_handler_reads_a_file_on_the_shard() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let content: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
+        let path = temp_file(&content);
+        let server = ShardServer::start(compio_conf());
+        let mut client = server.connect();
+
+        let attach = request(ATTACH, 1, path.to_str().unwrap().as_bytes());
+        assert!(call(&mut client, &attach).is_success());
+        let (offset, len) = FILE_RANGE;
+        for req_id in 2..=3 {
+            let response = call(&mut client, &request(READ, req_id, b""));
+            assert!(response.is_success());
+            assert_eq!(response.data.as_slice(), &content[offset as usize..][..len]);
+        }
+
+        // The file belongs to the connection that attached it.
+        let response = call(&mut server.connect(), &request(READ, 4, b""));
+        assert_eq!(response.response_status(), ResponseStatus::Error);
+        assert!(response.to_error_msg().contains("no file is attached"));
+        assert_eq!(server.probe.forwarded.load(Ordering::SeqCst), 0);
+        std::fs::remove_file(path).unwrap();
     }
 }

@@ -1,0 +1,108 @@
+// Copyright 2025 OPPO.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Positional reads of a local file on a Compio shard's ring.
+
+use bytes::BytesMut;
+use compio::buf::{BufResult, IntoInner, IoBuf, IoBufMut};
+use compio::driver::op::{BufResultExt, ReadAt};
+use compio::driver::SharedFd;
+use compio::io::{AsyncReadAt, AsyncReadAtExt};
+use curvine_io::{IOError, IOResult};
+use std::fs::File;
+
+/// A file read at explicit offsets. Its cursor is neither used nor moved, so
+/// the descriptor can be shared with code that reads it elsewhere.
+#[derive(Clone)]
+pub(super) struct CompioLocalFile {
+    fd: SharedFd<File>,
+}
+
+impl CompioLocalFile {
+    pub(super) fn new(file: File) -> Self {
+        Self {
+            fd: SharedFd::new(file),
+        }
+    }
+
+    /// Read exactly `len` bytes starting at `offset`.
+    pub(super) async fn read_exact(&self, offset: u64, len: usize) -> IOResult<BytesMut> {
+        // The slice stops the read at `len` even if the allocation is larger.
+        let buffer = BytesMut::with_capacity(len).slice(..len);
+        let BufResult(result, buffer) = self.read_exact_at(buffer, offset).await;
+        match result {
+            Ok(()) => Ok(buffer.into_inner()),
+            Err(error) => Err(IOError::with_msg(error, "Compio file read")),
+        }
+    }
+}
+
+impl AsyncReadAt for CompioLocalFile {
+    async fn read_at<T: IoBufMut>(&self, buffer: T, pos: u64) -> BufResult<usize, T> {
+        // The driver owns the buffer and the descriptor until the read completes,
+        // also when this future is dropped.
+        let read = ReadAt::new(self.fd.clone(), pos, buffer);
+        let result = compio::runtime::submit(read).await.into_inner();
+        // SAFETY: the kernel initialized the number of bytes it reports.
+        unsafe { result.map_advanced() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CompioLocalFile;
+    use crate::server::compio_test_util::{ring_runtime, temp_file};
+    use std::io::{Read, Seek, SeekFrom};
+
+    #[test]
+    fn positional_reads_do_not_move_the_source_cursor() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let path = temp_file(b"0123456789");
+        let mut source = std::fs::File::open(&path).unwrap();
+        source.seek(SeekFrom::Start(4)).unwrap();
+        let file = CompioLocalFile::new(source.try_clone().unwrap());
+
+        runtime.block_on(async {
+            assert_eq!(&file.read_exact(7, 3).await.unwrap()[..], b"789");
+            assert_eq!(&file.read_exact(0, 10).await.unwrap()[..], b"0123456789");
+            assert!(file.read_exact(10, 0).await.unwrap().is_empty());
+        });
+
+        assert_eq!(source.stream_position().unwrap(), 4);
+        let mut next = [0; 2];
+        source.read_exact(&mut next).unwrap();
+        assert_eq!(&next, b"45");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_read_past_the_end_of_the_file_fails() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let path = temp_file(b"0123456789");
+        let file = CompioLocalFile::new(std::fs::File::open(&path).unwrap());
+
+        runtime.block_on(async {
+            // One starts inside the file and reads short first, one starts outside.
+            for offset in [8, 20] {
+                let error = file.read_exact(offset, 4).await.unwrap_err();
+                assert!(error.to_string().contains("failed to fill"), "{error}");
+            }
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+}
