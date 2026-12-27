@@ -286,9 +286,16 @@ impl ReadHandler {
         let file = try_option_mut!(self.file);
         let context = try_option_mut!(self.context);
 
-        let region = data
-            .and_then(|data| file.finish_read(read, data))
-            .inspect_err(|e| Self::record_read_error(self.metrics, context.dir_id, e))?;
+        let region = match data.and_then(|data| file.finish_read(read, data)) {
+            Ok(region) => region,
+            Err(e) => {
+                Self::record_read_error(self.metrics, context.dir_id, &e);
+                if file.checksum_mismatch() {
+                    self.store.report_corrupt(context.block_id, file.path());
+                }
+                return Err(e.into());
+            }
+        };
 
         self.record_read(region.len(), used_us);
         self.metrics.compio_read_count.inc();

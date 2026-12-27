@@ -17,6 +17,7 @@ use bytes::{Bytes, BytesMut};
 use curvine_core_error::{err_box, try_err};
 use curvine_io::DataSlice;
 use curvine_io::{BlockIO, IOError, IOResult, LocalFile};
+use std::ops::Range;
 
 fn absolute_offset(device_base: i64, block_off: i64) -> IOResult<i64> {
     device_base
@@ -245,6 +246,19 @@ pub struct PositionalRead {
     len: usize,
     device_offset: u64,
     device_len: usize,
+    /// Bytes of `len` that exist on the device; the rest is the sparse tail.
+    physical: usize,
+    source: ReadSource,
+}
+
+#[derive(Debug)]
+enum ReadSource {
+    /// The bytes read are the result.
+    Device,
+    /// Whole checksum chunks are read, to be verified and cut to the range.
+    Chunks { chunks: Range<u64>, start: u64 },
+    /// Already verified; nothing is read.
+    Cached(Bytes),
 }
 
 impl PositionalRead {
@@ -257,7 +271,9 @@ impl PositionalRead {
         self.len
     }
 
-    /// Zero when the whole range is in the sparse tail.
+    /// Zero when nothing has to be read: the range is in the sparse tail, or a
+    /// verified session already holds it. A verified session reads whole
+    /// checksum chunks, so this can exceed `response_len`.
     pub fn device_len(&self) -> usize {
         self.device_len
     }
@@ -442,28 +458,40 @@ impl BlockReadContext {
     }
 
     /// Plan the next read of up to `len` bytes without doing it. The cursor does
-    /// not move until [`Self::finish_read`]. Not for verified sessions.
+    /// not move until [`Self::finish_read`].
     pub fn plan_read(&self, len: i32) -> IOResult<PositionalRead> {
-        if self.checksum.is_some() {
-            return err_box!(
-                "block {} is verified and cannot be read by position",
-                self.device.path()
-            );
-        }
         let read_len = self.next_read_len(len)?;
         let start = self.block_pos.min(self.physical_len);
         let physical = (self.physical_len - start).min(read_len);
+        let mut device_start = start;
+        let mut device_len = physical;
+        let mut source = ReadSource::Device;
+        if self.checksum.is_some() && physical > 0 {
+            let (start, end) = (start as u64, (start + physical) as u64);
+            if let Some(cached) = self.cached(start, end) {
+                device_len = 0;
+                source = ReadSource::Cached(cached);
+            } else {
+                let (chunks, bytes) = self.chunk_span(start, end)?;
+                device_start = bytes.start as i64;
+                device_len = (bytes.end - bytes.start) as i64;
+                source = ReadSource::Chunks { chunks, start };
+            }
+        }
         Ok(PositionalRead {
             block_start: self.block_pos,
             len: read_len as usize,
-            device_offset: absolute_offset(self.device_base, start)? as u64,
-            device_len: physical as usize,
+            device_offset: absolute_offset(self.device_base, device_start)? as u64,
+            device_len: device_len as usize,
+            physical: physical as usize,
+            source,
         })
     }
 
     /// Complete a planned read with the `device_len` bytes read from the file:
-    /// append the sparse tail and move the cursor.
-    pub fn finish_read(&mut self, read: PositionalRead, mut data: BytesMut) -> IOResult<DataSlice> {
+    /// verify them if the session does, append the sparse tail and move the
+    /// cursor.
+    pub fn finish_read(&mut self, read: PositionalRead, data: BytesMut) -> IOResult<DataSlice> {
         if read.block_start != self.block_pos {
             return err_box!(
                 "read of block {} planned at {} finished at {}",
@@ -481,9 +509,103 @@ impl BlockReadContext {
                 self.block_pos
             );
         }
-        data.resize(read.len, 0);
-        self.seek_to(self.block_pos + read.len as i64)?;
-        Ok(DataSlice::buffer(data))
+        let region = match read.source {
+            ReadSource::Device => DataSlice::Buffer(data),
+            ReadSource::Cached(cached) => DataSlice::Bytes(cached),
+            ReadSource::Chunks { chunks, start } => {
+                DataSlice::Bytes(self.verify_chunks(chunks, start, read.physical, data)?)
+            }
+        };
+        let region = if read.len == read.physical {
+            region
+        } else {
+            let mut buf = Self::into_buffer(region)?;
+            buf.resize(read.len, 0);
+            DataSlice::Buffer(buf)
+        };
+
+        // Not `seek_to`: a sequential read keeps the verified cache.
+        let end = self.block_pos + read.len as i64;
+        self.device.seek(absolute_offset(
+            self.device_base,
+            end.min(self.physical_len),
+        )?)?;
+        self.block_pos = end;
+        Ok(region)
+    }
+
+    /// `[start, end)` of the block, if it is already verified.
+    fn cached(&self, start: u64, end: u64) -> Option<Bytes> {
+        let cache = self.verified_cache.as_ref()?;
+        let cache_end = cache.start + cache.data.len() as u64;
+        (start >= cache.start && end <= cache_end).then(|| {
+            cache
+                .data
+                .slice((start - cache.start) as usize..(end - cache.start) as usize)
+        })
+    }
+
+    /// The checksum chunks covering `[start, end)`, and their byte range.
+    fn chunk_span(&self, start: u64, end: u64) -> IOResult<(Range<u64>, Range<u64>)> {
+        let Some(checksum) = self.checksum.as_ref() else {
+            return err_box!("block {} has no checksum attached", self.device.path());
+        };
+        let chunks = checksum.chunks_for_range(start, end - start);
+        let (Some(first), Some(last)) = (
+            checksum.chunk_range(chunks.start),
+            checksum.chunk_range(chunks.end.saturating_sub(1)),
+        ) else {
+            return err_box!(
+                "checksum of block {} does not cover [{}, {})",
+                self.device.path(),
+                start,
+                end
+            );
+        };
+        if i32::try_from(last.end - first.start).is_err() {
+            return err_box!(
+                "checksum chunk size {} too large for a single read",
+                checksum.chunk_size()
+            );
+        }
+        Ok((chunks, first.start..last.end))
+    }
+
+    /// Check `buf`, which holds the whole of `chunks`, and cut out the `len`
+    /// bytes at `start`. What follows them is kept for the next read.
+    fn verify_chunks(
+        &mut self,
+        chunks: Range<u64>,
+        start: u64,
+        len: usize,
+        buf: BytesMut,
+    ) -> IOResult<Bytes> {
+        let Some(checksum) = self.checksum.as_ref() else {
+            return err_box!("block {} has no checksum attached", self.device.path());
+        };
+        let first_start = checksum
+            .chunk_range(chunks.start)
+            .map_or(0, |range| range.start);
+        for index in chunks {
+            let range = checksum.chunk_range(index).unwrap_or(0..0);
+            let lo = (range.start - first_start) as usize;
+            let hi = (range.end - first_start) as usize;
+            if let Err(e) = checksum.verify_chunk(index, &buf[lo..hi]) {
+                // Index and length are valid by construction, so the only
+                // failure left is a CRC mismatch.
+                self.checksum_mismatch = true;
+                return err_box!("block {} {}", self.device.path(), e);
+            }
+        }
+
+        let head = (start - first_start) as usize;
+        let cached = buf.freeze();
+        let wanted = cached.slice(head..head + len);
+        self.verified_cache = (head + len < cached.len()).then(|| VerifiedReadCache {
+            start: start + len as u64,
+            data: Bytes::copy_from_slice(&cached[head + len..]),
+        });
+        Ok(wanted)
     }
 
     pub fn read_region(&mut self, enable_send_file: bool, len: i32) -> IOResult<DataSlice> {
@@ -545,19 +667,9 @@ impl BlockReadContext {
     /// this session. The device is left at `block_pos + len` on every path,
     /// including cache hits.
     fn read_verified(&mut self, len: i64) -> IOResult<DataSlice> {
-        let Some(checksum) = self.checksum.as_ref() else {
-            return err_box!("block {} has no checksum attached", self.device.path());
-        };
         let start = self.block_pos as u64;
         let end = start + len as u64;
-        if let Some(hit) = self.verified_cache.as_ref().and_then(|cache| {
-            let cache_end = cache.start + cache.data.len() as u64;
-            (start >= cache.start && end <= cache_end).then(|| {
-                cache
-                    .data
-                    .slice((start - cache.start) as usize..(end - cache.start) as usize)
-            })
-        }) {
+        if let Some(hit) = self.cached(start, end) {
             // The cached bytes satisfied the read, but the cursor must still
             // describe the next logical byte: read_ahead and the seek-free
             // path rely on `device.pos() == device_base + block_pos`.
@@ -565,27 +677,11 @@ impl BlockReadContext {
                 .seek(absolute_offset(self.device_base, end as i64)?)?;
             return Ok(DataSlice::Bytes(hit));
         }
-        let chunks = checksum.chunks_for_range(start, len as u64);
-        let (Some(first), Some(last)) = (
-            checksum.chunk_range(chunks.start),
-            checksum.chunk_range(chunks.end.saturating_sub(1)),
-        ) else {
-            return err_box!(
-                "checksum of block {} does not cover [{}, {})",
-                self.device.path(),
-                start,
-                end
-            );
-        };
-        let aligned_len = i32::try_from(last.end - first.start).map_err(|_| {
-            IOError::from(format!(
-                "checksum chunk size {} too large for a single read",
-                checksum.chunk_size()
-            ))
-        })?;
+        let (chunks, bytes) = self.chunk_span(start, end)?;
+        let aligned_len = (bytes.end - bytes.start) as i32;
 
         self.device
-            .seek(absolute_offset(self.device_base, first.start as i64)?)?;
+            .seek(absolute_offset(self.device_base, bytes.start as i64)?)?;
         let read = self.device.read_region(false, aligned_len);
         // Restore `device.pos() == device_base + block_pos + len` whether or
         // not the read succeeded, so a later seek-free read stays aligned.
@@ -598,31 +694,12 @@ impl BlockReadContext {
                 aligned_len,
                 buf.len(),
                 self.device.path(),
-                first.start,
-                last.end
+                bytes.start,
+                bytes.end
             );
         }
 
-        for index in chunks {
-            let range = checksum.chunk_range(index).unwrap_or(0..0);
-            let lo = (range.start - first.start) as usize;
-            let hi = (range.end - first.start) as usize;
-            if let Err(e) = checksum.verify_chunk(index, &buf[lo..hi]) {
-                // Index and length are valid by construction, so the only
-                // failure left is a CRC mismatch.
-                self.checksum_mismatch = true;
-                return err_box!("block {} {}", self.device.path(), e);
-            }
-        }
-
-        let head = (start - first.start) as usize;
-        let cached = buf.freeze();
-        let wanted = cached.slice(head..head + len as usize);
-        let tail = (end - first.start) as usize;
-        self.verified_cache = (tail < cached.len()).then(|| VerifiedReadCache {
-            start: end,
-            data: Bytes::copy_from_slice(&cached[tail..]),
-        });
+        let wanted = self.verify_chunks(chunks, start, len as usize, buf)?;
         Ok(DataSlice::Bytes(wanted))
     }
 
@@ -1055,6 +1132,82 @@ mod tests {
         assert_eq!(ctx.device_pos(), 4 + ctx.block_pos());
 
         let _ = remove_file(&path);
+        Ok(())
+    }
+
+    /// One planned read, and how many bytes of the file it needed.
+    fn read_verified_planned(
+        context: &mut BlockReadContext,
+        len: i32,
+    ) -> IOResult<(usize, Vec<u8>)> {
+        use std::os::unix::fs::FileExt;
+        let read = context.plan_read(len)?;
+        let device_len = read.device_len();
+        let mut data = BytesMut::zeroed(device_len);
+        context
+            .local_file()?
+            .unwrap()
+            .read_exact_at(&mut data, read.device_offset())?;
+        let region = context.finish_read(read, data)?;
+        Ok((device_len, slice_bytes(&region).to_vec()))
+    }
+
+    #[test]
+    fn verified_positional_reads_use_whole_chunks_and_the_cache(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let data = b"0123456789abcdefXY";
+        let (path, mut context) = verified_reader(data, data.len() as i64, 1)?;
+
+        // Chunks of 4 bytes: 1..4 needs the first chunk, whose head is dropped.
+        assert_eq!(
+            read_verified_planned(&mut context, 3)?,
+            (4, b"123".to_vec())
+        );
+        // 4..10 needs two chunks and leaves 10..12 verified.
+        assert_eq!(
+            read_verified_planned(&mut context, 6)?,
+            (8, b"456789".to_vec())
+        );
+        assert_eq!(read_verified_planned(&mut context, 2)?, (0, b"ab".to_vec()));
+        // The last chunk is shorter than the others.
+        assert_eq!(
+            read_verified_planned(&mut context, 8)?,
+            (6, b"cdefXY".to_vec())
+        );
+        context.seek_to(9)?;
+        assert_eq!(read_verified_planned(&mut context, 2)?, (4, b"9a".to_vec()));
+        // Both ways of reading share the cursor and the cache.
+        assert_eq!(slice_bytes(&context.read_region(false, 3)?), b"bcd");
+
+        remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn verified_positional_read_pads_sparse_tail() -> Result<(), Box<dyn std::error::Error>> {
+        let (path, mut context) = verified_reader(b"ABCDEF", 12, 3)?;
+
+        assert_eq!(
+            read_verified_planned(&mut context, 7)?,
+            (6, b"DEF\0\0\0\0".to_vec())
+        );
+        assert_eq!(read_verified_planned(&mut context, 5)?, (0, vec![0; 2]));
+
+        remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn verified_positional_read_rejects_flipped_byte() -> Result<(), Box<dyn std::error::Error>> {
+        let (path, mut context) = verified_reader(b"0123456789", 10, 0)?;
+        std::fs::write(&path, b"0123x56789")?;
+
+        assert_eq!(read_verified_planned(&mut context, 4)?.1, b"0123");
+        assert!(read_verified_planned(&mut context, 4).is_err());
+        assert!(context.checksum_mismatch());
+        assert_eq!(context.block_pos(), 4);
+
+        remove_file(path)?;
         Ok(())
     }
 

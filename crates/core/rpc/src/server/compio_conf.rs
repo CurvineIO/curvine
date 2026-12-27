@@ -23,8 +23,9 @@ const MAX_RING_CAPACITY: u32 = 32768;
 /// Each shard preallocates its task queue at `command_capacity`, so an
 /// unbounded value can exhaust memory and abort the process.
 const MAX_COMMAND_CAPACITY: usize = 1 << 16;
-/// The byte budget has to hold the largest block read a client may ask for.
-const MIN_READ_BYTES: u64 = 16 * ByteUnit::MB;
+/// The byte budget has to hold the largest block read a client may ask for,
+/// 16MB, also when verifying it needs the whole checksum chunks around it.
+const MIN_READ_BYTES: u64 = 32 * ByteUnit::MB;
 /// Budget units are taken with a `u32`.
 const MAX_READ_BYTES: u64 = u32::MAX as u64;
 const MAX_READ_OPS: usize = 1 << 16;
@@ -100,7 +101,7 @@ impl CompioConf {
                 Ok(bytes.as_byte() as usize)
             }
             _ => err_box!(
-                "compio.max_read_bytes_per_shard must be a size between 16MB and 4095MB, not {:?}",
+                "compio.max_read_bytes_per_shard must be a size between 32MB and 4095MB, not {:?}",
                 size
             ),
         }
@@ -180,7 +181,7 @@ mod tests {
             };
             assert!(error(&conf).contains("compio.max_read_ops_per_shard"));
         }
-        for bytes in ["", "lots", "0", "15MB", "4GB"] {
+        for bytes in ["", "lots", "0", "31MB", "4GB"] {
             let conf = CompioConf {
                 max_read_bytes_per_shard: bytes.to_string(),
                 ..Default::default()
@@ -191,7 +192,7 @@ mod tests {
             );
         }
         let conf = CompioConf {
-            max_read_bytes_per_shard: "16MB".to_string(),
+            max_read_bytes_per_shard: "32MB".to_string(),
             ..Default::default()
         };
         conf.validate().unwrap();

@@ -292,7 +292,7 @@ jobs:
         env:
           CURVINE_REQUIRE_IO_URING: "1"
         run: |
-          cargo test --locked -p curvine-tests --features compio-net --test compio_read_test --jobs ${{ env.CARGO_BUILD_JOBS }}
+          cargo test --locked -p curvine-tests --features compio-net --test compio_read_test --test compio_verified_read_test --jobs ${{ env.CARGO_BUILD_JOBS }}
 
   # The build gate: every binary in the workspace is linked here (curvine-libsdk
   # is a cdylib, the CLI/gateway/bench bins are not covered by any test target),
