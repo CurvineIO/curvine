@@ -29,7 +29,19 @@ use curvine_model::{CAP_RESIZE_RELEASE_BLOCK, MAX_FILE_BLOCKS};
 use curvine_runtime::runtime::RpcRuntime;
 use curvine_server::master::fs::MasterFilesystem;
 use curvine_tests::Testing;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// `FsContext::metadata_operation_count` is process-wide, so tests that assert
+/// on request deltas must not overlap: another test's `Flush` / `Complete` calls
+/// would otherwise land inside the measured window and fail the assertion while
+/// the writer behaved correctly.
+static RPC_COUNT_LOCK: Mutex<()> = Mutex::new(());
+
+fn rpc_count_guard() -> MutexGuard<'static, ()> {
+    // A panicking test must not wedge the others: the counter window it
+    // protected is over either way.
+    RPC_COUNT_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 const BLOCK_SIZE: i64 = 64 * 1024;
 
@@ -92,6 +104,7 @@ async fn sparse_extend_flush_count(
 
 #[test]
 fn sparse_extend_releases_the_first_block_on_the_resize() -> CommonResult<()> {
+    let _counts = rpc_count_guard();
     let testing = Testing::builder().default().build()?;
     let cluster = testing.start_cluster()?;
     let mut conf = testing.get_active_cluster_conf()?;
@@ -148,6 +161,7 @@ fn sparse_extend_releases_the_first_block_on_the_resize() -> CommonResult<()> {
 /// writer of the same file would extend that block into a hole no worker wrote.
 #[test]
 fn a_rejected_resize_releases_the_untouched_block() -> CommonResult<()> {
+    let _counts = rpc_count_guard();
     let testing = Testing::builder().default().build()?;
     let cluster = testing.start_cluster()?;
     let mut conf = testing.get_active_cluster_conf()?;

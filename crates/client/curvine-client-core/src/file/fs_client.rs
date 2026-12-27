@@ -1314,12 +1314,17 @@ impl FsClient {
                 Ok(msg) => {
                     let rep: FileResizeResponse = msg.parse_header()?;
                     Self::check_release_report(rep.release_applied, release_block_id)?;
+                    let blocks = ProtoUtils::file_blocks_from_pb(rep.file_blocks);
                     Self::check_kept_after_ambiguous(
                         rep.release_applied,
                         release_block_id,
                         last_error.is_some(),
+                        blocks
+                            .block_locs
+                            .iter()
+                            .any(|block| block.block.id == release_block_id),
                     )?;
-                    return Ok(Some(ProtoUtils::file_blocks_from_pb(rep.file_blocks)));
+                    return Ok(Some(blocks));
                 }
                 // A leader refusal or transport failure is not retried on an
                 // unconfirmed peer: the capability above belongs to `leader`.
@@ -1355,17 +1360,20 @@ impl FsClient {
     /// lost.
     ///
     /// On a first attempt "kept" is expected: another writer owns the block, or
-    /// it already holds data. After an ambiguous attempt it is not, because that
-    /// attempt may have reached a master that ignores `release_block_id` and
-    /// extended the untouched block in place. The block is then non-empty
-    /// without any worker data behind it, and reporting success would accept a
-    /// hole nobody wrote.
+    /// it already holds data. After an ambiguous attempt it is only harmless
+    /// when the block is gone from the answer, because then that attempt did
+    /// apply the release and this one merely found the block already absent. If
+    /// the block is still listed, the earlier attempt may have reached a master
+    /// that ignores `release_block_id` and extended the untouched block in
+    /// place: non-empty without any worker data behind it, so reporting success
+    /// would accept a hole nobody wrote.
     fn check_kept_after_ambiguous(
         applied: Option<bool>,
         release_block_id: i64,
         ambiguous: bool,
+        still_listed: bool,
     ) -> FsResult<()> {
-        if ambiguous && applied == Some(false) {
+        if ambiguous && applied == Some(false) && still_listed {
             return Err(FsError::common(format!(
                 "the master kept block {release_block_id} after an attempt whose answer was \
                  lost; the block may have been extended in place without data on any worker, \
@@ -1848,15 +1856,15 @@ impl FsClient {
                 FsError::common("metadata RPC deadline expired before peer send"),
             ));
         }
-        match tokio::time::timeout(
-            remaining,
-            self.context.connector.timeout_rpc::<FsError>(peer_id, msg),
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(error) => Err((true, FsError::from(error))),
-        }
+        // The deadline is enforced inside the connector, not by an outer
+        // `tokio::time::timeout`: cancelling the exchange would skip the
+        // connection-close path and leave the pooled connection holding a
+        // callback for every timed-out request until a reply or the next
+        // teardown.
+        self.context
+            .connector
+            .timeout_rpc_with_timeout::<FsError>(peer_id, msg, remaining)
+            .await
     }
 
     /// Run the client-master handshake once per session before the first
@@ -2265,14 +2273,19 @@ mod tests {
     fn a_kept_release_only_counts_after_an_ambiguous_attempt() {
         // First attempt: "kept" is a deliberate answer (another writer owns the
         // block), and "applied" is the normal success.
-        assert!(FsClient::check_kept_after_ambiguous(Some(false), 11, false).is_ok());
-        assert!(FsClient::check_kept_after_ambiguous(Some(true), 11, false).is_ok());
+        assert!(FsClient::check_kept_after_ambiguous(Some(false), 11, false, true).is_ok());
+        assert!(FsClient::check_kept_after_ambiguous(Some(true), 11, false, false).is_ok());
 
-        // After an attempt whose answer was lost, "kept" may mean the block was
-        // extended in place by a master that ignored the release.
-        assert!(FsClient::check_kept_after_ambiguous(Some(false), 11, true).is_err());
-        assert!(FsClient::check_kept_after_ambiguous(Some(true), 11, true).is_ok());
-        assert!(FsClient::check_kept_after_ambiguous(None, 11, true).is_ok());
+        // After an attempt whose answer was lost, "kept" over a block that is
+        // still listed may mean the block was extended in place by a master
+        // that ignored the release: that is the hole nobody wrote.
+        assert!(FsClient::check_kept_after_ambiguous(Some(false), 11, true, true).is_err());
+        assert!(FsClient::check_kept_after_ambiguous(Some(true), 11, true, true).is_ok());
+        assert!(FsClient::check_kept_after_ambiguous(None, 11, true, true).is_ok());
+
+        // Applied by the lost attempt: the block is gone from the answer, so the
+        // replay's "kept" only reports that it was already absent.
+        assert!(FsClient::check_kept_after_ambiguous(Some(false), 11, true, false).is_ok());
     }
 
     #[test]

@@ -50,6 +50,12 @@ static CLIENT_METRICS: OnceCell<ClientMetrics> = OnceCell::new();
 // keys at 4 KiB each and conservatively pins all reads to the leader on overflow.
 const SESSION_PATH_TRACKER_CAPACITY: usize = 1_024;
 
+// Upper bound on release ids kept for writers that died before they could
+// settle them. One entry per file, cleared as soon as a request that carried
+// the id was answered, so the overflow only guards against a pathological
+// sequence of cancelled resizes.
+const ORPHAN_RELEASE_CAPACITY: usize = 4_096;
+
 // The core feature of the file system is thread-safe, which can be shared between multiple threads through Arc.
 // 1. The cluster configuration file is saved.
 // 2. Create client.
@@ -109,6 +115,12 @@ pub struct FsContext {
     // Interior mutability because the context is shared behind an `Arc` and the
     // mount path is recorded after construction.
     session_mount_point: FastRwLock<Option<String>>,
+    // Release ids taken out of a writer that a cancelled or abandoned buffer
+    // task never settled, keyed by file inode. The id must outlive its writer:
+    // dropping it would leave the untouched block for the next sparse resize to
+    // extend into a hole. A later writer of the same file re-arms the id, so
+    // any master request it carries releases the block.
+    orphan_releases: FastRwLock<HashMap<i64, i64>>,
 }
 
 impl FsContext {
@@ -208,6 +220,7 @@ impl FsContext {
             handshake_started: AtomicBool::new(false),
             session_active: AtomicBool::new(false),
             session_mount_point: FastRwLock::new(None),
+            orphan_releases: FastRwLock::new(HashMap::new()),
         };
         Ok(context)
     }
@@ -271,6 +284,35 @@ impl FsContext {
     /// successful handshake so no component is rejected by default.
     pub fn master_handshake(&self) -> MasterHandshake {
         self.master_contract.read().handshake().clone()
+    }
+
+    /// Remember the release id a request is about to carry.
+    ///
+    /// Recorded before the request leaves, so a writer that is dropped (a data
+    /// timeout aborts the buffer task) leaves the id behind instead of taking
+    /// it. The next writer of the same file adopts it through
+    /// [`Self::take_orphan_release`].
+    pub(crate) fn record_orphan_release(&self, inode: i64, block_id: i64) {
+        let mut releases = self.orphan_releases.write();
+        if releases.len() >= ORPHAN_RELEASE_CAPACITY {
+            // Never let the bookkeeping grow without bound; a dropped id only
+            // costs the protection it would have given an abandoned block.
+            releases.clear();
+        }
+        releases.insert(inode, block_id);
+    }
+
+    /// Adopt the release id a previous writer of `inode` left behind.
+    pub(crate) fn take_orphan_release(&self, inode: i64) -> Option<i64> {
+        self.orphan_releases.write().remove(&inode)
+    }
+
+    /// Forget the record once the request carrying the id was answered.
+    pub(crate) fn clear_orphan_release(&self, inode: i64, block_id: i64) {
+        let mut releases = self.orphan_releases.write();
+        if releases.get(&inode) == Some(&block_id) {
+            releases.remove(&inode);
+        }
     }
 
     pub(crate) fn session_path_tracker(&self) -> &SessionPathTracker {
