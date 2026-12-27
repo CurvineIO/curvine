@@ -294,8 +294,8 @@ fn run_shard<C, S, F>(
             .detach();
         }
 
-        // The sockets are not shut down yet: on io_uring, a large vectored write
-        // fails with EAGAIN once the read side of its socket is shut down.
+        // The sockets are not shut down yet, so each connection can finish the
+        // request it has in hand.
         STOPPING.with(CancellationToken::cancel);
         registry.wait_empty(config.shutdown_grace).await;
         // Completes the pending reads and writes of the connections that are
