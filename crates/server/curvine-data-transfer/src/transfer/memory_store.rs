@@ -51,6 +51,10 @@ struct MemoryTransferState {
     /// the slow call started without racing the scheduler.
     #[cfg(all(test, feature = "transfer-web"))]
     gate_started: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Test-only: fail this many `update_task_report` calls so scheduler tests
+    /// can exercise transient store failures without a real database.
+    #[cfg(test)]
+    fail_next_report_writes: usize,
 }
 
 /// A copy of `t` without its result payload, as `list_task_progress` returns.
@@ -122,6 +126,11 @@ impl MemoryTransferStore {
     #[cfg(test)]
     pub(crate) fn job_count(&self) -> usize {
         self.inner.lock().jobs.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_report_writes(&self, count: usize) {
+        self.inner.lock().fail_next_report_writes = count;
     }
 }
 
@@ -839,7 +848,7 @@ impl TransferStore for MemoryTransferStore {
         owner: &str,
         lease_epoch: u64,
         now_ms: i64,
-        limit: usize,
+        task_ids: &[String],
     ) -> FsResult<Vec<StaleTaskAttempt>> {
         let mut inner = self.inner.lock();
         let Some(job) = inner.jobs.get(job_id) else {
@@ -854,12 +863,16 @@ impl TransferStore for MemoryTransferStore {
         }
 
         let mut stale = Vec::new();
-        for task in inner.tasks.values_mut().filter(|task| {
-            task.job_id == job_id
-                && task.run_id == run_id
-                && task.state == TransferTaskState::Running
-                && task.stale_deadline_at < now_ms
-        }) {
+        for task_id in task_ids {
+            let Some(task) = inner
+                .tasks
+                .get_mut(&(job_id.to_string(), run_id, task_id.clone()))
+            else {
+                continue;
+            };
+            if task.state != TransferTaskState::Running || task.stale_deadline_at >= now_ms {
+                continue;
+            }
             task.result_json.clear();
             task.state = TransferTaskState::Stale;
             task.retry_count = task.retry_count.saturating_add(1);
@@ -867,9 +880,6 @@ impl TransferStore for MemoryTransferStore {
             task.progress.update_time = now_ms;
             task.updated_at = now_ms;
             stale.push(StaleTaskAttempt { task: task.clone() });
-            if stale.len() >= limit {
-                break;
-            }
         }
         Ok(stale)
     }
@@ -1004,6 +1014,13 @@ impl TransferStore for MemoryTransferStore {
 
     fn update_task_report(&self, report: TransferTaskReport) -> FsResult<bool> {
         let mut inner = self.inner.lock();
+        #[cfg(test)]
+        if inner.fail_next_report_writes > 0 {
+            inner.fail_next_report_writes -= 1;
+            return Err(FsError::transfer_store_unavailable(
+                "injected transfer report write failure",
+            ));
+        }
         if !inner
             .jobs
             .get(&report.job_id)
