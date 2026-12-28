@@ -22,5 +22,5 @@ use curvine_core_error::CommonResult;
 
 #[test]
 fn tokio_client_reads_through_compio_worker_with_same_shard_local_file_io() -> CommonResult<()> {
-    compio_read_common::run(false)
+    compio_read_common::run(false, false)
 }
