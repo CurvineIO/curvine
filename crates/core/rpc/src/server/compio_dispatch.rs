@@ -173,7 +173,7 @@ impl CompioConnectionIo {
 
         let metrics = self.metrics.as_ref();
         let waiting = StageTimer::start(metrics.map(|metrics| &metrics.admission));
-        let Some(pipe) = pool.acquire(capacity).await? else {
+        let Some(pipe) = pool.acquire(capacity)? else {
             return Ok(None);
         };
         let bytes = self.take_bytes(len).await?;
