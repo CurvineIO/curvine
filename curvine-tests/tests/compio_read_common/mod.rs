@@ -54,17 +54,20 @@ struct Reads {
     forwarded: i64,
 }
 
+/// A Worker counter. It is a total of this process.
+fn metric(name: &str) -> CommonResult<i64> {
+    let text = Worker::get_metrics()?.text_output()?;
+    let line = text
+        .lines()
+        .find(|line| line.split_whitespace().next() == Some(name));
+    let value = line.and_then(|line| line.split_whitespace().nth(1));
+    let value = value.unwrap_or_else(|| panic!("{name} is not exported"));
+    Ok(value.parse::<f64>().unwrap() as i64)
+}
+
 impl Reads {
     fn now() -> CommonResult<Self> {
-        let text = Worker::get_metrics()?.text_output()?;
-        let value = |name: &str| {
-            let line = text
-                .lines()
-                .find(|line| line.split_whitespace().next() == Some(name));
-            let value = line.and_then(|line| line.split_whitespace().nth(1));
-            value.unwrap_or_else(|| panic!("{name} is not exported")) as &str
-        };
-        let value = |name: &str| value(name).parse::<f64>().unwrap() as i64;
+        let value = |name: &str| metric(name).unwrap();
         Ok(Self {
             all: value("read_count"),
             all_bytes: value("read_bytes"),
@@ -250,10 +253,21 @@ pub fn run(verify: bool) -> CommonResult<()> {
             writer.write(&content).await?;
             writer.complete().await?;
             corrupt_block_file(&cluster.worker_conf[0]);
+            let removed = metric("checksum_invalidated_count")?;
 
             let mut reader = fs.open(&path).await?;
             let error = read_to_end(&mut reader).await.unwrap_err().to_string();
             assert!(error.contains("checksum"), "{error}");
+
+            // A reported block is checked again at a heartbeat, then removed.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while metric("checksum_invalidated_count")? == removed {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the corrupt block was not reported"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
         }
         Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
     })?;
