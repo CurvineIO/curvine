@@ -35,6 +35,11 @@ const MAX_PIPE_BYTES: usize = 1024 * 1024;
 ///
 /// A pipe holds pages: each page of the file takes a slot of its own, however
 /// little of it is used, and the prefix takes another.
+///
+/// The kernel rounds a pipe up to a power of two pages, so it can take almost
+/// twice this: an aligned read of 256KB and its prefix need 65 pages of 4KB and
+/// get 128. That counts against the pipe memory limit of the user, see
+/// `/proc/sys/fs/pipe-user-pages-soft`.
 pub(super) fn splice_capacity(prefix_len: usize, offset: u64, len: usize) -> Option<usize> {
     let page = page_size();
     let skipped = (offset % page as u64) as usize;
@@ -112,35 +117,46 @@ impl SplicePool {
 
     /// An empty pipe of at least `capacity` bytes. Waits while all are in use.
     /// `None` if the kernel gives no such pipe.
+    ///
+    /// Takes the smallest idle pipe that is large enough, so that a small
+    /// request does not leave a large one to grow another pipe.
     pub(super) async fn acquire(self: &Rc<Self>, capacity: usize) -> IOResult<Option<SpliceLease>> {
         let slot = self.slots.clone().acquire_owned().await;
         let slot = slot.map_err(|_| IOError::create("the splice pool is closed"))?;
 
         let idle = {
             let mut idle = self.idle.borrow_mut();
-            let fits = idle.iter().rposition(|pipe| pipe.capacity >= capacity);
-            match fits {
+            let smallest_fit = idle
+                .iter()
+                .enumerate()
+                .filter(|(_, pipe)| pipe.capacity >= capacity)
+                .min_by_key(|(_, pipe)| pipe.capacity)
+                .map(|(index, _)| index);
+            match smallest_fit {
                 Some(index) => Some(idle.swap_remove(index)),
                 None => idle.pop(),
             }
         };
-        let pipe = idle.map_or_else(Pipe::new, Ok).and_then(|mut pipe| {
-            pipe.reserve(capacity)?;
-            Ok(pipe)
-        });
-
-        match pipe {
-            Ok(pipe) => Ok(Some(SpliceLease {
-                pool: self.clone(),
-                pipe: Some(pipe),
-                empty: true,
-                _slot: slot,
-            })),
+        let mut pipe = match idle.map_or_else(Pipe::new, Ok) {
+            Ok(pipe) => pipe,
             Err(error) => {
-                debug!("no splice pipe of {capacity} bytes: {error}");
-                Ok(None)
+                debug!("no splice pipe: {error}");
+                return Ok(None);
             }
+        };
+        if let Err(error) = pipe.reserve(capacity) {
+            debug!("no splice pipe of {capacity} bytes: {error}");
+            // Still empty, and large enough for a smaller request.
+            self.idle.borrow_mut().push(pipe);
+            return Ok(None);
         }
+
+        Ok(Some(SpliceLease {
+            pool: self.clone(),
+            pipe: Some(pipe),
+            empty: true,
+            _slot: slot,
+        }))
     }
 }
 
@@ -243,6 +259,57 @@ mod tests {
             let lease = pool.acquire(1).await.unwrap().unwrap();
             drop(lease);
             assert_eq!(pool.idle.borrow().len(), 1);
+        });
+    }
+
+    #[test]
+    fn a_pipe_the_kernel_will_not_grow_is_kept() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let pool = Rc::new(SplicePool::new(1));
+
+        runtime.block_on(async {
+            // A new pipe is kept as well.
+            assert!(pool.acquire(usize::MAX).await.unwrap().is_none());
+            assert_eq!(pool.idle.borrow().len(), 1);
+
+            let lease = pool.acquire(1).await.unwrap().unwrap();
+            let first = descriptor(&lease);
+            drop(lease);
+            assert!(pool.acquire(usize::MAX).await.unwrap().is_none());
+
+            let lease = pool.acquire(1).await.unwrap().unwrap();
+            assert_eq!(descriptor(&lease), first, "the pipe was closed");
+        });
+    }
+
+    #[test]
+    fn the_smallest_pipe_that_fits_is_taken() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let pool = Rc::new(SplicePool::new(2));
+        let large = 64 * page_size() * 2;
+
+        runtime.block_on(async {
+            for large_returned_last in [true, false] {
+                let small = pool.acquire(1).await.unwrap().unwrap();
+                let big = pool.acquire(large).await.unwrap().unwrap();
+                let (small_fd, big_fd) = (descriptor(&small), descriptor(&big));
+                if large_returned_last {
+                    drop(small);
+                    drop(big);
+                } else {
+                    drop(big);
+                    drop(small);
+                }
+
+                let lease = pool.acquire(1).await.unwrap().unwrap();
+                assert_eq!(descriptor(&lease), small_fd);
+                let other = pool.acquire(large).await.unwrap().unwrap();
+                assert_eq!(descriptor(&other), big_fd);
+            }
         });
     }
 }
