@@ -270,6 +270,22 @@ impl FsClient {
         self.conf().client.alloc_first_block_on_create && self.context.exclude_workers().is_empty()
     }
 
+    /// Whether this open should ask the master to pre-allocate the first block.
+    ///
+    /// The block can only be given back if its release id can be tracked: an id
+    /// the session cannot record is lost with a cancelled writer, and the
+    /// untouched block would be extended into a hole by the next sparse resize.
+    /// Without a pre-allocated block there is nothing to lose, so a write skips
+    /// that optimisation while the registry is full instead of taking the block
+    /// without a way to return it.
+    fn pre_alloc_first_block(&self, alloc_first_block: bool, flags: OpenFlags) -> bool {
+        alloc_first_block
+            && self.can_alloc_first_block()
+            && !flags.read_only()
+            && (flags.create() || flags.truncate())
+            && self.context.has_release_capacity()
+    }
+
     async fn create_file0(
         &self,
         path: &Path,
@@ -318,10 +334,7 @@ impl FsClient {
         flags: OpenFlags,
         alloc_first_block: bool,
     ) -> FsResult<(FileBlocks, Option<LocatedBlock>)> {
-        let alloc = alloc_first_block
-            && self.can_alloc_first_block()
-            && !flags.read_only()
-            && (flags.create() || flags.truncate());
+        let alloc = self.pre_alloc_first_block(alloc_first_block, flags);
         self.open_file0(path, opts, flags, alloc).await
     }
 
@@ -939,6 +952,35 @@ impl FsClient {
         self.rpc(RpcCode::GetCvMetadataSnapshotPage, header).await
     }
 
+    /// [`Self::get_filesystem_info`] bounded by `deadline`.
+    ///
+    /// The handshake inside a resize has to fit into that request's budget, so
+    /// the deadline reaches the connector instead of being enforced by dropping
+    /// the future.
+    async fn get_filesystem_info_until(&self, deadline: Instant) -> FsResult<FilesystemInfo> {
+        let (header, mut guard) = self.get_filesystem_info_request();
+        let (bytes, responder) = self
+            .raw_rpc_bytes_with_peer_until(RpcCode::GetFilesystemInfo, header, deadline)
+            .await?;
+        guard.commit();
+        let rep = GetFilesystemInfoResponse::decode(bytes.as_ref())
+            .map_err(|err| FsError::common(format!("decode filesystem info: {err}")))?;
+        self.context.set_master_contract(MasterContract::new(
+            Some(responder),
+            MasterHandshake::from_response(&rep),
+        ));
+        let info = ProtoUtils::filesystem_info_from_pb(rep);
+        self.context.set_live_workers(&info.live_workers);
+        Ok(info)
+    }
+
+    /// [`Self::handshake`] bounded by `deadline`.
+    async fn handshake_until(&self, deadline: Instant) -> FsResult<MasterHandshake> {
+        let _ = self.get_filesystem_info_until(deadline).await?;
+        self.context.mark_handshake_started();
+        Ok(self.master_handshake())
+    }
+
     pub async fn get_filesystem_info(&self) -> FsResult<FilesystemInfo> {
         // Attach this client's component_info only on the first
         // GetFilesystemInfo per session (the handshake). GetFilesystemInfo
@@ -1411,6 +1453,12 @@ impl FsClient {
                     // keeps it and this late failure does not cost the cluster
                     // another round of probes.
                     self.context.connector.clear_leader_if(leader);
+                    if !split_attempts {
+                        // Retries are disabled, so there is no second round to
+                        // fund: report the send's own error instead of spending
+                        // another attempt on a fresh leader.
+                        return Err(error);
+                    }
                     debug!("resize with release to leader {leader} failed: {error}");
                     last_error = Some(error);
                 }
@@ -1528,10 +1576,10 @@ impl FsClient {
         if deadline.saturating_duration_since(Instant::now()).is_zero() {
             return None;
         }
-        // Bounded by the connector, not by dropping the future: a cancelled
-        // attempt answers nothing and tears nothing down, so its callback would
-        // stay in the call map. The deadline decides whether to ask at all.
-        self.handshake().await.ok()?;
+        // Bounded by the remaining budget, and inside the connector so an
+        // expiry evicts the connection instead of dropping an unanswered
+        // attempt into the call map.
+        self.handshake_until(deadline).await.ok()?;
 
         // The destination after the handshake, not the one before it: the
         // handshake itself may have moved leadership, and only the peer whose
@@ -1740,6 +1788,27 @@ impl FsClient {
     ) -> FsResult<(BytesMut, u64)> {
         let msg = MessageBuilder::new_rpc(code).proto_header(header).build();
         let (msg, peer) = self.connector.rpc_with_peer::<FsError>(msg).await?;
+        Self::decode_raw_peer_reply(msg, peer)
+    }
+
+    async fn raw_rpc_bytes_with_peer_until(
+        &self,
+        code: RpcCode,
+        header: impl PMessage,
+        deadline: Instant,
+    ) -> FsResult<(BytesMut, u64)> {
+        let msg = MessageBuilder::new_rpc(code).proto_header(header).build();
+        let (msg, peer) = self
+            .connector
+            .rpc_with_peer_within::<FsError>(
+                msg,
+                deadline.saturating_duration_since(Instant::now()),
+            )
+            .await?;
+        Self::decode_raw_peer_reply(msg, peer)
+    }
+
+    fn decode_raw_peer_reply(msg: Message, peer: u64) -> FsResult<(BytesMut, u64)> {
         let bytes = match msg.header {
             None => BytesMut::new(),
             Some(v) => v,
@@ -1874,10 +1943,15 @@ impl FsClient {
         let probe = MessageBuilder::new_rpc(RpcCode::GetFilesystemInfo)
             .proto_header(GetFilesystemInfoRequest::default())
             .build();
-        // The connector's own timeout ends the attempt and evicts the
-        // connection; cancelling the future here would leave its callback in
-        // the call map with no reply and no teardown.
-        self.connector.rpc::<FsError>(probe).await?;
+        // Bounded by the caller's deadline, and inside the connector so an
+        // expiry closes and evicts the connection; cancelling the future here
+        // would leave its callback in the call map with no reply and no
+        // teardown. Without the deadline the probe would spend the connector's
+        // whole retry budget and eat the rounds the caller reserved for a
+        // replacement leader.
+        self.connector
+            .rpc_within::<FsError>(probe, deadline.saturating_duration_since(Instant::now()))
+            .await?;
         self.context
             .connector
             .leader_id()
@@ -2029,6 +2103,7 @@ fn follower_read_message(msg: &Message) -> Option<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file::fs_context::ORPHAN_RELEASE_CAPACITY;
     use curvine_config::ClusterConf;
     use curvine_core_error::CommonErrorExt;
     use curvine_net::net::{ConnState, InetAddr, NetUtils, NodeAddr};
@@ -2365,6 +2440,27 @@ mod tests {
         // Applied by the lost attempt: the block is gone from the answer, so the
         // replay's "kept" only reports that it was already absent.
         assert!(FsClient::check_kept_after_ambiguous(Some(false), 11, true, false).is_ok());
+    }
+
+    #[test]
+    fn a_full_release_registry_stops_new_pre_allocations() {
+        // `alloc_first_block_on_create` defaults to true, so only the registry
+        // decides here.
+        let context = mutation_test_context(false);
+        let client = FsClient::new(context.clone());
+        let flags = OpenFlags::new_write_only().set_create(true);
+        assert!(client.pre_alloc_first_block(true, flags));
+
+        // Every file the session can track already owes a release. A block
+        // handed out now could not be tracked, and a cancelled writer would
+        // leave it to be extended into a hole, so the write skips the
+        // pre-allocation instead of taking a block it cannot give back.
+        for inode in 0..ORPHAN_RELEASE_CAPACITY as i64 {
+            assert!(context.record_orphan_release(inode, 1));
+        }
+        assert!(!client.pre_alloc_first_block(true, flags));
+        // A read-only open never asks for one either.
+        assert!(!client.pre_alloc_first_block(true, OpenFlags::new_read_only()));
     }
 
     #[test]

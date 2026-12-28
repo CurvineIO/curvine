@@ -2143,9 +2143,20 @@ impl MasterFilesystem {
         if map.len() >= PRE_ALLOC_PRUNE_THRESHOLD && self.pre_alloc_prune_due(map.len()) {
             let ttl = self.conf.worker_lost_interval_ms();
             let now = LocalTime::mills();
-            map.retain(|_, v| now.saturating_sub(v.alloc_ms) < ttl);
+            map.retain(|_, entry| !Self::pre_alloc_is_stale(entry, now, ttl));
         }
         map.insert(block_id, entry);
+    }
+
+    /// Whether the registry prune may drop this entry.
+    ///
+    /// A handed-off block keeps its entry: without it, a release falls back to
+    /// the writer list, and handles of one session share its client name, so the
+    /// fallback would read as a single writer and let the creator release a block
+    /// another handle is still filling. Such an entry is retired when the block
+    /// commits, not by age.
+    fn pre_alloc_is_stale(entry: &PreAllocBlock, now: u64, ttl: u64) -> bool {
+        !entry.transferred && now.saturating_sub(entry.alloc_ms) >= ttl
     }
 
     /// Whether the registry prune may run now.
@@ -9300,6 +9311,31 @@ mod tests {
     }
 
     #[test]
+    fn the_registry_prune_keeps_a_handed_off_block() {
+        let ttl = 60_000;
+        let now = 10 * ttl;
+        let entry = |transferred, alloc_ms| PreAllocBlock {
+            stamps: vec![],
+            alloc_ms,
+            transferred,
+        };
+
+        assert!(
+            MasterFilesystem::pre_alloc_is_stale(&entry(false, 0), now, ttl),
+            "an expired reservation whose creator is gone can be dropped"
+        );
+        assert!(
+            !MasterFilesystem::pre_alloc_is_stale(&entry(true, 0), now, ttl),
+            "a handed-off block keeps the marker that protects it"
+        );
+        assert!(!MasterFilesystem::pre_alloc_is_stale(
+            &entry(false, now),
+            now,
+            ttl
+        ));
+    }
+
+    #[test]
     fn a_forced_prune_waits_for_growth_above_the_threshold() {
         let fs = test_fs("pre-alloc-prune-growth");
         let above = PRE_ALLOC_PRUNE_THRESHOLD * 4;
@@ -11460,9 +11496,12 @@ mod tests {
         );
     }
 
-    // A completed file retires the registrations it still lists, so markers of
-    // writers that closed without committing cannot pile up until the registry
-    // prune walks the whole map.
+    // A completion retires the registrations of blocks it commits, but an
+    // uncommitted block that was handed to another writer keeps its entry: the
+    // writer list is empty here, and because handles of one session share its
+    // client name an empty list is no proof that the block is unowned. Such an
+    // entry is retired when the block commits, and stays out of reach of the
+    // age-based prune until then.
     #[test]
     fn completing_a_file_keeps_a_handed_off_block_tracked() {
         let fs = first_block_fs("first-block-complete-retires");

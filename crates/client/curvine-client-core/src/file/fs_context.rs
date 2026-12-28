@@ -347,6 +347,37 @@ impl FsContext {
             .and_then(|pending| pending.first().copied())
     }
 
+    /// The release `inode` owes for the block a resize is most likely to
+    /// extend, without claiming it.
+    ///
+    /// A file can owe several releases at once, and only one of them can ride on
+    /// a request. The one that matters is the block the extension would reuse in
+    /// place: `hint` is the tail the caller sees, and the newest allocation is
+    /// the next best guess, because an overwrite keeps the inode and allocates a
+    /// replacement block. Releasing an id for a block that is already gone is
+    /// harmless — the master answers that there is nothing to release — whereas
+    /// extending a block whose release was not carried leaves a hole.
+    pub(crate) fn orphan_release_preferring(&self, inode: i64, hint: Option<i64>) -> Option<i64> {
+        let releases = self.orphan_releases.read();
+        let pending = releases.get(&inode)?;
+        if let Some(hint) = hint.filter(|id| pending.contains(id)) {
+            return Some(hint);
+        }
+        pending.iter().copied().max()
+    }
+
+    /// Whether the session could still track the release of one more block.
+    ///
+    /// Checked before the master pre-allocates a block: an id that cannot be
+    /// tracked is lost with a cancelled writer, and the untouched block would be
+    /// extended into a hole by the next sparse resize. Without a pre-allocated
+    /// block there is nothing to lose, so the write simply skips that
+    /// optimisation while the registry is full.
+    pub(crate) fn has_release_capacity(&self) -> bool {
+        let releases = self.orphan_releases.read();
+        releases.values().map(Vec::len).sum::<usize>() < ORPHAN_RELEASE_CAPACITY
+    }
+
     /// Every release `inode` still owes, in recording order.
     pub(crate) fn orphan_releases_for(&self, inode: i64) -> Vec<i64> {
         self.orphan_releases

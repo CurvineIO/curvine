@@ -268,8 +268,10 @@ impl CurvineFileSystem {
         // one of the file's links, a move to the trash keeps the file alive,
         // and a recursive delete covers descendants this call never names. The
         // records are inode-keyed, so the ones whose file is really gone are
-        // dropped when a settlement finds it missing or when the sweep for a
-        // full registry ages them out.
+        // dropped when a settlement finds the inode missing; nothing is expired
+        // by age, because a block stays releasable on the master far longer than
+        // any client-side limit and dropping the id would leave it to be
+        // extended into a hole.
         self.fs_client
             .delete_with_opts(path, recursive, skip_trash)
             .await

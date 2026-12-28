@@ -351,11 +351,12 @@ impl FsWriterBase {
     fn adopt_release(&mut self) -> Option<i64> {
         if self.pending_release.is_none() {
             let inode = self.file_blocks.status.id;
+            let tail = self.file_blocks.last_block().map(|block| block.id);
             let block_id = self
                 .first_block
                 .as_ref()
                 .map(|v| v.block.id)
-                .or_else(|| self.fs_context.orphan_release_for(inode))?;
+                .or_else(|| self.fs_context.orphan_release_preferring(inode, tail))?;
 
             if !self.fs_context.record_orphan_release(inode, block_id) {
                 // Carrying the release is still the safe move: failing here
@@ -377,10 +378,13 @@ impl FsWriterBase {
         self.pending_release
     }
 
-    /// Whether a resize has to deal with an untouched pre-allocated block,
-    /// adopting the one a cancelled writer left behind.
-    fn has_pending_release(&mut self) -> bool {
-        self.adopt_release().is_some() || self.first_block.is_some()
+    /// Whether a resize has to deal with an untouched pre-allocated block.
+    ///
+    /// This is not a predicate: asking adopts the release (taking `first_block`
+    /// and keeping a session copy of the id), because the id has to be recorded
+    /// before the request that carries it can be cancelled.
+    fn adopt_pending_release(&mut self) -> bool {
+        self.adopt_release().is_some()
     }
 
     /// The master answered the request that carried the pending release.
@@ -399,7 +403,7 @@ impl FsWriterBase {
     /// hole. CompleteFile carries the release id in every master version, so
     /// this is the fallback that needs no capability.
     async fn settle_pending_release(&mut self) -> FsResult<()> {
-        if !self.has_pending_release() {
+        if !self.adopt_pending_release() {
             return Ok(());
         }
 
@@ -830,7 +834,7 @@ impl FsWriterBase {
         let publish_data = self.cur_writer.is_some()
             || !self.cache_writers.is_empty()
             || self.file_blocks.has_commit_blocks();
-        let has_release = self.has_pending_release();
+        let has_release = self.adopt_pending_release();
         let release_on_resize = opts.truncate && has_release;
         if should_flush_before_resize(publish_data, has_release, release_on_resize) {
             self.flush().await?;
@@ -876,7 +880,7 @@ impl FsWriterBase {
             }
         }
 
-        if self.has_pending_release() {
+        if self.adopt_pending_release() {
             self.flush().await?;
         }
         self.fs_client
@@ -969,13 +973,40 @@ mod tests {
         // resize without a flush first.
         assert!(context.record_orphan_release(inode, block_id));
         let mut writer = empty_file_writer(context.clone(), inode);
-        assert!(writer.has_pending_release());
+        assert!(writer.adopt_pending_release());
         assert_eq!(writer.pending_release, Some(block_id));
 
         // A stale answer may not clear a newer obligation for the same file.
         assert!(context.record_orphan_release(inode, block_id + 1));
         writer.confirm_release();
         assert_eq!(context.orphan_release_for(inode), Some(block_id + 1));
+    }
+
+    #[test]
+    fn a_resize_carries_the_release_of_the_block_it_would_extend() {
+        let context = orphan_release_context();
+        let inode = 23;
+        // An overwrite keeps the inode: the older handle still owes the block it
+        // never wrote (41), and the replacement allocation (42) is what the file
+        // ends with now.
+        assert!(context.record_orphan_release(inode, 41));
+        assert!(context.record_orphan_release(inode, 42));
+
+        // A writer that opened earlier and owns no pre-allocation of its own has
+        // to carry the release of the tail the resize would extend in place;
+        // carrying the older id would leave 42 untouched for the extension, i.e.
+        // a hole nobody wrote.
+        let mut writer = empty_file_writer(context.clone(), inode);
+        assert_eq!(writer.release_block_for_request(), Some(42));
+
+        // What it does not carry stays owed, so a later open still settles it.
+        assert_eq!(context.orphan_releases_for(inode), vec![41, 42]);
+        writer.confirm_release();
+        assert_eq!(
+            context.orphan_releases_for(inode),
+            vec![41],
+            "the id the request carried is the only one answered"
+        );
     }
 
     #[test]
@@ -995,7 +1026,7 @@ mod tests {
 
         // No slot for this file, but the write goes on: failing here would drop
         // the writer and take the only release id of the block with it.
-        assert!(writer.has_pending_release());
+        assert!(writer.adopt_pending_release());
         assert_eq!(writer.pending_release, Some(11));
         assert_eq!(
             context.orphan_release_for(10_000),
