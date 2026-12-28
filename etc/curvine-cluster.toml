@@ -253,6 +253,9 @@ dir_reserved = "0"
 # enable_read_ahead set.
 # network_backend = "tokio"
 # Record data-plane stage latencies and, on compio, shard read pressure.
+# The handler and write stages cover different work on each backend: with
+# enable_send_file, tokio reads the file in write, compio in handler. Compare
+# them on a read-only load, by the mean handler time plus the mean write time.
 # io_stage_metrics_enabled = false
 # Optional follower worker-state mirroring. The byte budget must accommodate
 # the full block inventory plus per-peer Start messages and queue descriptors;
