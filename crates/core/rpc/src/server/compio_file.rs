@@ -38,6 +38,12 @@ impl CompioLocalFile {
 
     /// Read exactly `len` bytes starting at `offset`.
     pub(super) async fn read_exact(&self, offset: u64, len: usize) -> IOResult<BytesMut> {
+        // The kernel's offset is signed, and -1 means "read at the cursor".
+        if i64::try_from(offset).is_err() {
+            return Err(IOError::create(format!(
+                "Compio file read: offset {offset} is out of range"
+            )));
+        }
         // The slice stops the read at `len` even if the allocation is larger.
         let buffer = BytesMut::with_capacity(len).slice(..len);
         let BufResult(result, buffer) = self.read_exact_at(buffer, offset).await;
@@ -85,6 +91,28 @@ mod tests {
         let mut next = [0; 2];
         source.read_exact(&mut next).unwrap();
         assert_eq!(&next, b"45");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn an_offset_the_kernel_cannot_seek_to_is_rejected() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let path = temp_file(b"0123456789");
+        let mut source = std::fs::File::open(&path).unwrap();
+        source.seek(SeekFrom::Start(4)).unwrap();
+        let file = CompioLocalFile::new(source.try_clone().unwrap());
+
+        runtime.block_on(async {
+            // To the kernel, `u64::MAX` means "read at the cursor".
+            for offset in [i64::MAX as u64 + 1, u64::MAX] {
+                let error = file.read_exact(offset, 3).await.unwrap_err();
+                assert!(error.to_string().contains("out of range"), "{error}");
+            }
+        });
+
+        assert_eq!(source.stream_position().unwrap(), 4);
         std::fs::remove_file(path).unwrap();
     }
 
