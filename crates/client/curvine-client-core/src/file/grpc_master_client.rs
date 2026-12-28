@@ -344,6 +344,9 @@ impl GrpcMasterClient {
             RpcCode::Link => call!(link, LinkRequest),
             RpcCode::ResizeFile => call!(resize_file, FileResizeRequest),
             RpcCode::AssignWorker => call!(assign_worker, AssignWorkerRequest),
+            RpcCode::RequestReplacementWorker => {
+                call!(request_replacement_worker, RequestReplacementWorkerRequest)
+            }
             RpcCode::GetLock => call!(get_lock, GetLockRequest),
             RpcCode::SetLock => call!(set_lock, SetLockRequest),
             RpcCode::Mount => call!(mount, MountRequest),

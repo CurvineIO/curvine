@@ -51,6 +51,7 @@ service MasterService {
   rpc Link(LinkRequest) returns (LinkResponse);
   rpc ResizeFile(FileResizeRequest) returns (FileResizeResponse);
   rpc AssignWorker(AssignWorkerRequest) returns (AssignWorkerResponse);
+  rpc RequestReplacementWorker(RequestReplacementWorkerRequest) returns (RequestReplacementWorkerResponse);
   rpc GetLock(GetLockRequest) returns (GetLockResponse);
   rpc SetLock(SetLockRequest) returns (SetLockResponse);
   rpc Mount(MountRequest) returns (MountResponse);

@@ -2012,6 +2012,12 @@ mod tests {
             AssignWorkerRequest,
             AssignWorkerResponse
         ),
+        (
+            request_replacement_worker,
+            RequestReplacementWorker,
+            RequestReplacementWorkerRequest,
+            RequestReplacementWorkerResponse
+        ),
         (get_lock, GetLock, GetLockRequest, GetLockResponse),
         (set_lock, SetLock, SetLockRequest, SetLockResponse),
         (mount, Mount, MountRequest, MountResponse),

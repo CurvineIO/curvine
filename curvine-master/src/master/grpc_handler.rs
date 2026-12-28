@@ -421,6 +421,14 @@ impl GrpcService for MasterGrpcHandler {
         self.dispatch(RpcCode::AssignWorker, request).await
     }
 
+    async fn request_replacement_worker(
+        &self,
+        request: Request<RequestReplacementWorkerRequest>,
+    ) -> Result<Response<RequestReplacementWorkerResponse>, Status> {
+        self.dispatch(RpcCode::RequestReplacementWorker, request)
+            .await
+    }
+
     async fn get_lock(
         &self,
         request: Request<GetLockRequest>,
