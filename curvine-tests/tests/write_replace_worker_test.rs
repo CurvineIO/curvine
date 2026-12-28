@@ -82,6 +82,11 @@ fn write_with_refused_open(workers: u16, attempts: u32) -> CommonResult<Outcome>
             // The master's upper bound is exclusive.
             conf.master.max_replication = 4;
             conf.client.write_replace_worker_attempts = attempts;
+            // The assertions are about the replica set the write itself
+            // commits. With repair on, CompleteFile reports a degraded block
+            // as under-replicated and the master copies it back to three
+            // replicas in the background, racing get_block_locations.
+            conf.master.block_replication_enabled = false;
         })
         .build()?;
     let _cluster = testing.start_cluster()?;
