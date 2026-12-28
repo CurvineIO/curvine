@@ -9165,6 +9165,36 @@ mod tests {
     }
 
     #[test]
+    fn replace_block_workers_excludes_failed_ids_already_replaced() {
+        let (fs, located, block_size) = replacement_fixture("replace-keeps-out", &[1, 2, 3, 4]);
+        let ids: Vec<u32> = located.locs.iter().map(|w| w.worker_id).collect();
+        let spare = *[1, 2, 3, 4].iter().find(|id| !ids.contains(id)).unwrap();
+        let replace = |failed: Vec<u32>| {
+            fs.replace_block_workers(
+                "/replace.log",
+                None,
+                located.block.id,
+                failed,
+                ClientAddress::default(),
+                vec![],
+            )
+        };
+
+        let first = replace(vec![ids[1]]).unwrap();
+        let first_ids: Vec<u32> = first.locs.iter().map(|w| w.worker_id).collect();
+        assert_eq!(first_ids, vec![ids[0], ids[2], spare]);
+
+        // The spare fails too. The client lists every failure for the block,
+        // since its breaker may still allow ids[1] (#2967). ids[1] is no
+        // longer a replica, but listing it keeps it out: no worker is left.
+        let err = replace(vec![ids[1], spare]).unwrap_err();
+        assert!(matches!(err, FsError::NoAvailableWorker(_)), "{err:?}");
+        assert_eq!(pending_loc_ids(&fs), first_ids);
+        assert_eq!(scheduled(&fs, ids[1]), 0);
+        assert_eq!(scheduled(&fs, spare), block_size);
+    }
+
+    #[test]
     fn replace_block_workers_adds_no_worker_beyond_the_replication_factor() {
         let (fs, located, block_size) = replacement_fixture("replace-cap", &[1, 2, 3, 4, 5]);
         let ids: Vec<u32> = located.locs.iter().map(|w| w.worker_id).collect();
