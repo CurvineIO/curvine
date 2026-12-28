@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::block::BlockWriter;
+use crate::block::{BlockWriter, ReplicaReplacer};
 use crate::file::{FsClient, FsContext};
 use curvine_core_error::{err_box, try_option, try_option_mut};
 use curvine_error::FsError;
@@ -20,7 +20,8 @@ use curvine_error::FsResult;
 use curvine_fs_api::Path;
 use curvine_io::DataSlice;
 use curvine_model::{
-    CommitBlock, FileAllocOpts, FileBlocks, FileStatus, LocatedBlock, SetAttrOpts, WriteFileBlocks,
+    CommitBlock, ExtendedBlock, FileAllocOpts, FileBlocks, FileStatus, LocatedBlock, SetAttrOpts,
+    WriteFileBlocks,
 };
 use curvine_runtime::common::FastHashSet;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
@@ -93,6 +94,21 @@ where
     }
 
     Ok(())
+}
+
+/// Requests replacement replicas for a fresh block from the master (#2966).
+struct MasterReplacer<'a> {
+    client: &'a FsClient,
+    path: &'a Path,
+    inode_id: i64,
+}
+
+impl ReplicaReplacer for MasterReplacer<'_> {
+    async fn replace(&self, block: &ExtendedBlock, failed: &[u32]) -> FsResult<LocatedBlock> {
+        self.client
+            .request_replacement_worker(self.path, Some(self.inode_id), block.id, failed.to_vec())
+            .await
+    }
 }
 
 pub struct FsWriterBase {
@@ -533,13 +549,7 @@ impl FsWriterBase {
                         // CreateFile/OpenFile, skipping the AddBlock RPC.
                         let lb = try_option!(self.first_block.take());
                         self.file_blocks.add_block(lb.clone())?;
-                        let writer = BlockWriter::new(
-                            self.fs_context.clone(),
-                            lb,
-                            0,
-                            self.file_blocks.status.block_size,
-                        )
-                        .await?;
+                        let writer = self.open_fresh_writer(lb).await?;
 
                         self.cur_writer.replace(writer);
                     }
@@ -567,13 +577,7 @@ impl FsWriterBase {
                             }
                         };
                         self.file_blocks.add_block(lb.clone())?;
-                        let writer = BlockWriter::new(
-                            self.fs_context.clone(),
-                            lb.clone(),
-                            0,
-                            self.file_blocks.status.block_size,
-                        )
-                        .await?;
+                        let writer = self.open_fresh_writer(lb).await?;
 
                         self.cur_writer.replace(writer);
                     }
@@ -582,6 +586,28 @@ impl FsWriterBase {
         }
 
         Ok(try_option_mut!(self.cur_writer))
+    }
+
+    /// Opens a writer on a block the master just allocated. Replicas that
+    /// fail to open are replaced through the master before any byte is
+    /// written (#2966), and the cached block locations follow the replicas
+    /// the writer actually opened.
+    async fn open_fresh_writer(&mut self, lb: LocatedBlock) -> FsResult<BlockWriter> {
+        let replacer = MasterReplacer {
+            client: &self.fs_client,
+            path: &self.path,
+            inode_id: self.file_blocks.status.id,
+        };
+        let writer = BlockWriter::open_with_replacer(
+            self.fs_context.clone(),
+            lb,
+            0,
+            self.file_blocks.status.block_size,
+            Some(&replacer),
+        )
+        .await?;
+        self.file_blocks.update_locate(writer.located_block())?;
+        Ok(writer)
     }
 
     // Implement seek support for random writes
