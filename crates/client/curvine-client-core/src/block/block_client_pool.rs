@@ -25,6 +25,8 @@ use std::sync::Arc;
 /// What a pooled connection carries. An idle connection is only reused for the
 /// same thing, so its first request tells a worker what all the later ones on
 /// it will be, and the worker can choose how to serve the connection.
+// TODO: Merge the two uses once Workers serve block writes on Compio shards.
+// Until then, a write followed by a read opens a second connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum BlockUse {
     Read,
