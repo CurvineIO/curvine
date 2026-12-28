@@ -1577,6 +1577,27 @@ mod tests {
     }
 
     #[test]
+    fn a_sent_response_returns_its_budget_while_the_connection_stays_open() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let path = temp_file(&vec![1; BUDGET]);
+        let mut conf = compio_conf();
+        conf.compio.max_read_bytes_per_shard = "16MB".to_string();
+        let server = ShardServer::start(conf);
+        let (mut first, mut second) = (server.connect(), server.connect());
+
+        // Each read takes the whole budget, and the first connection stays idle.
+        for client in [&mut first, &mut second] {
+            let attach = request(ATTACH, 1, path.to_str().unwrap().as_bytes());
+            assert!(call(client, &attach).is_success());
+            let response = call(client, &request(READ_BUDGET, 2, b""));
+            assert_eq!(response.data_len(), BUDGET);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn a_peer_that_does_not_take_its_response_is_closed_and_frees_the_budget() {
         if ring_runtime().is_none() {
             return;
