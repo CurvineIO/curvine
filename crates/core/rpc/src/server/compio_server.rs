@@ -30,13 +30,14 @@ use super::compio_admission::ReadAdmission;
 use super::compio_dispatch::{CompioConnectionIo, CompioDispatch};
 use super::compio_frame::{CompioReadProgress, CompioRpcFrame, ReceiveTimeoutKind, SendProgress};
 use super::compio_shard::{shard_id, stopping, CompioShards, ShardsStopped};
+use super::compio_splice::{idle_bytes_per_shard, CompioSpliceResponse, SplicePool};
 use crate::handler::stream_handler::{dispatch, frame_size, limit_response};
 use crate::handler::MessageHandler;
 use crate::message::{Builder, Message};
 use crate::server::io_metrics::{RequestMetrics, ShardMetrics, StageTimer};
 use crate::server::{NetworkBackend, ServerConf};
-use bytes::BytesMut;
 use compio::buf::BufResult;
+use compio::driver::ToSharedFd;
 use compio::io::AsyncRead;
 use compio::net::TcpStream;
 use curvine_io::{IOError, IOResult};
@@ -72,7 +73,18 @@ struct ConnectionSettings {
     read_bytes: usize,
     /// See [`STALL_LIMIT`].
     stall_limit: Duration,
+    /// Pipes a shard may splice through at once. 0 leaves splice off.
+    splice_pipes: usize,
+    /// Capacity of the pipes a shard keeps while they are not in use.
+    idle_pipe_bytes: usize,
     stage_metrics: bool,
+}
+
+/// What a request is answered with.
+enum Reply {
+    Message(Message),
+    /// Already in a pipe, on its way to the socket.
+    Spliced(CompioSpliceResponse),
 }
 
 /// Start the shards that serve connections for a server configured by `conf`.
@@ -88,6 +100,9 @@ pub(super) fn start<M: MessageHandler>(
         read_ops: conf.compio.max_read_ops_per_shard,
         read_bytes: conf.compio.read_bytes()?,
         stall_limit: STALL_LIMIT,
+        // Off until there is a setting for it.
+        splice_pipes: 0,
+        idle_pipe_bytes: idle_bytes_per_shard(conf.compio.shard_count()),
         stage_metrics: conf.io_stage_metrics_enabled,
     };
     CompioShards::start(&conf.compio, move |stream, connection: Connection<M>| {
@@ -164,7 +179,15 @@ async fn serve_requests<M: MessageHandler>(
     let socket = stream.clone();
     let (mut reader, mut writer) = stream.into_split();
     let reads = ReadAdmission::of_current_shard(settings.read_ops, settings.read_bytes);
+    let splice = (settings.splice_pipes > 0).then(|| {
+        SplicePool::of_current_shard(
+            settings.splice_pipes,
+            settings.idle_pipe_bytes,
+            settings.max_frame_size,
+        )
+    });
     let io = CompioConnectionIo::new(reads)
+        .with_splice(splice)
         .with_metrics(ShardMetrics::new(settings.stage_metrics, shard_id()));
     let metrics = RequestMetrics::new(settings.stage_metrics, NetworkBackend::Compio);
     let metrics = metrics.as_ref();
@@ -188,34 +211,49 @@ async fn serve_requests<M: MessageHandler>(
 
         let protocol = request.protocol;
         let timer = StageTimer::start(metrics.map(|metrics| &metrics.handler));
-        let (response, on_shard) = match handler.compio_handle(request, &io, &mut state).await {
-            Ok(CompioDispatch::Forward(request)) => (forward(&rt, &handler, request).await?, false),
+        let (reply, on_shard) = match handler.compio_handle(request, &io, &mut state).await {
+            Ok(CompioDispatch::Forward(request)) => (
+                Reply::Message(forward(&rt, &handler, request).await?),
+                false,
+            ),
             Ok(CompioDispatch::Handled(response)) => {
                 let fits = frame_size(&response) <= settings.max_frame_size;
                 if !fits {
                     let error = IOError::create("response is over the frame limit");
                     handler.compio_abort_pending(&error, &mut state)?;
                 }
-                (response, fits)
+                (Reply::Message(response), fits)
             }
+            // Its frame was checked against the limit when it was staged.
+            Ok(CompioDispatch::Splice(response)) => (Reply::Spliced(response), true),
             Err(e) => {
                 debug!("handler request {} error: {}", protocol.req_id, e);
                 handler.compio_abort_pending(&IOError::create(e.to_string()), &mut state)?;
-                (Builder::protocol(protocol).build().error_ext(&e), false)
+                let response = Builder::protocol(protocol).build().error_ext(&e);
+                (Reply::Message(response), false)
             }
         };
 
         drop(timer);
 
-        let written = if response.not_empty() {
-            let _timer = StageTimer::start(metrics.map(|metrics| &metrics.write));
-            let response = limit_response(response, settings.max_frame_size);
-            let progress = SendProgress::new();
-            let write = frame.write(&mut writer, response, &progress);
-            let overdue = overdue_send(&progress, &io, settings);
-            write_unless(write, overdue, &socket).await
-        } else {
-            Ok(())
+        let written = match reply {
+            Reply::Message(response) if response.not_empty() => {
+                let _timer = StageTimer::start(metrics.map(|metrics| &metrics.write));
+                let response = limit_response(response, settings.max_frame_size);
+                let progress = SendProgress::new();
+                let write = frame.write(&mut writer, response, &progress);
+                let write = async { write.await.0 };
+                let overdue = overdue_send(&progress, &io, settings);
+                write_unless(write, overdue, &socket).await
+            }
+            Reply::Message(_) => Ok(()),
+            Reply::Spliced(response) => {
+                let _timer = StageTimer::start(metrics.map(|metrics| &metrics.write));
+                let progress = SendProgress::new();
+                let send = response.send(socket.to_shared_fd(), &progress);
+                let overdue = overdue_send(&progress, &io, settings);
+                write_unless(send, overdue, &socket).await
+            }
         };
         io.release_reads();
         if on_shard {
@@ -246,13 +284,13 @@ async fn discard_input<R: AsyncRead>(reader: &mut R) {
 
 /// Write a response, unless `overdue` resolves first.
 async fn write_unless(
-    write: impl Future<Output = (IOResult<()>, Option<BytesMut>)>,
+    write: impl Future<Output = IOResult<()>>,
     overdue: impl Future<Output = IOError>,
     socket: &TcpStream,
 ) -> IOResult<()> {
     futures::pin_mut!(write, overdue);
     match select(write, overdue).await {
-        Either::Left(((written, _), _)) => written,
+        Either::Left((written, _)) => written,
         Either::Right((error, write)) => {
             // Ends the write. It is awaited, so the kernel is done with the
             // buffers before they are released.
@@ -330,8 +368,8 @@ async fn expired_receive(
 #[cfg(test)]
 mod tests {
     use super::{
-        overdue_send, serve_requests, CompioReadProgress, ConnectionSettings, SendProgress,
-        STALL_LIMIT,
+        idle_bytes_per_shard, overdue_send, serve_requests, CompioReadProgress, ConnectionSettings,
+        SendProgress, SplicePool, STALL_LIMIT,
     };
     use crate::handler::{HandlerService, LimitConf, MessageHandler};
     use crate::message::{Builder, Message, ResponseStatus, HEAD_SIZE, PROTOCOL_USIZE};
@@ -820,6 +858,8 @@ mod tests {
             read_ops: conf.compio.max_read_ops_per_shard,
             read_bytes: conf.compio.read_bytes().unwrap(),
             stall_limit: STALL_LIMIT,
+            splice_pipes: 0,
+            idle_pipe_bytes: 0,
             stage_metrics: false,
         };
 
@@ -1180,6 +1220,10 @@ mod tests {
         refuse_abort: bool,
     }
 
+    /// Splices as many bytes of the attached file as the request's data says,
+    /// from offset 1.
+    const SPLICE: i8 = 21;
+
     struct ShardHandler(Arc<ShardProbe>);
 
     impl MessageHandler for ShardHandler {
@@ -1247,6 +1291,12 @@ mod tests {
                     READ_BUDGET => {
                         let data = io.read_local_file(0, BUDGET / 2, BUDGET).await?;
                         msg.success_with_data(None, DataSlice::Buffer(data))
+                    }
+                    SPLICE => {
+                        let len = String::from_utf8_lossy(msg.data.as_slice());
+                        let len = len.parse().unwrap();
+                        let staged = io.splice_local_file(&msg.success(), 1, len).await?;
+                        return Ok(CompioDispatch::Splice(staged.expect("spliced")));
                     }
                     _ => return Ok(CompioDispatch::Forward(msg)),
                 };
@@ -1692,10 +1742,11 @@ mod tests {
 
     /// Serve one connection of the shard handler for each of `clients` on this
     /// thread, while the clients run on threads of their own. The connections
-    /// share a budget of one `READ_BUDGET`, and their socket buffers are small,
-    /// so responses go out in pieces. Returns how serving each of them ended.
+    /// share a budget of `read_bytes`, and their socket buffers are small, so
+    /// responses go out in pieces. Returns how serving each of them ended.
     fn serve_clients(
         probe: &Arc<ShardProbe>,
+        read_bytes: usize,
         timeout: Duration,
         stall_limit: Duration,
         clients: Vec<Box<dyn FnOnce(TcpStream) + Send>>,
@@ -1708,8 +1759,10 @@ mod tests {
             timeout,
             close_idle: false,
             read_ops: conf.compio.max_read_ops_per_shard,
-            read_bytes: BUDGET,
+            read_bytes,
             stall_limit,
+            splice_pipes: 2,
+            idle_pipe_bytes: idle_bytes_per_shard(1),
             stage_metrics: false,
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1749,10 +1802,10 @@ mod tests {
         served.expect("serving did not end")
     }
 
-    /// Take up to `len` bytes, at most 256KB every 20ms: 16MB in 1.3s or more.
+    /// Take up to `len` bytes in 64 pieces, one every 20ms: in 1.3s or more.
     /// Returns how many there were.
     fn take_slowly(stream: &mut TcpStream, len: usize) -> usize {
-        let mut piece = vec![0; 256 * 1024];
+        let mut piece = vec![0; len.div_ceil(64)];
         let mut taken = 0;
         while taken < len {
             let wanted = piece.len().min(len - taken);
@@ -1806,7 +1859,7 @@ mod tests {
             assert!(started.elapsed() > SHORT_TIMEOUT * 3, "it was not slow");
         });
 
-        let served = serve_clients(&probe, SHORT_TIMEOUT, STALL_LIMIT, vec![slow]);
+        let served = serve_clients(&probe, BUDGET, SHORT_TIMEOUT, STALL_LIMIT, vec![slow]);
 
         served.into_iter().for_each(|served| served.unwrap());
         std::fs::remove_file(path).unwrap();
@@ -1831,7 +1884,7 @@ mod tests {
         // Nobody waits: it may pause for much longer than the stall limit.
         let probe = Arc::new(ShardProbe::default());
         let paused = stalled(path.clone(), SHORT_TIMEOUT * 3, true);
-        let served = serve_clients(&probe, WAIT, SHORT_TIMEOUT, vec![paused]);
+        let served = serve_clients(&probe, BUDGET, WAIT, SHORT_TIMEOUT, vec![paused]);
         served.into_iter().for_each(|served| served.unwrap());
 
         // A new thread has a shard budget of its own.
@@ -1839,7 +1892,13 @@ mod tests {
         let waiting = waiting_client(path.clone(), WAIT / 4);
         let served = thread::spawn(move || {
             let probe = Arc::new(ShardProbe::default());
-            serve_clients(&probe, WAIT, SHORT_TIMEOUT, vec![in_the_way, waiting])
+            serve_clients(
+                &probe,
+                BUDGET,
+                WAIT,
+                SHORT_TIMEOUT,
+                vec![in_the_way, waiting],
+            )
         });
         let served = served.join().unwrap();
         let error = served[0].as_ref().unwrap_err().to_string();
@@ -1863,6 +1922,8 @@ mod tests {
             read_bytes: 4,
             stall_limit: Duration::from_millis(800),
             stage_metrics: false,
+            splice_pipes: 0,
+            idle_pipe_bytes: 0,
         };
         // How long a send lasts when another read waits for its budget after `idle`.
         let overdue_after = |idle: Duration| {
@@ -1919,7 +1980,205 @@ mod tests {
             assert!(take_slowly(&mut client, BUDGET_FRAME) < BUDGET_FRAME);
         });
 
-        let served = serve_clients(&probe, SHORT_TIMEOUT * 2, STALL_LIMIT, vec![slow, waiting]);
+        let served = serve_clients(
+            &probe,
+            BUDGET,
+            SHORT_TIMEOUT * 2,
+            STALL_LIMIT,
+            vec![slow, waiting],
+        );
+
+        let error = served[0].as_ref().unwrap_err().to_string();
+        assert!(error.contains("did not take"), "{error}");
+        assert!(served[1].is_ok());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Serve one connection of the shard handler, with splice on, on this
+    /// thread while `client` talks to it on another. Its socket buffers are
+    /// small, so a response goes out in pieces. Returns how serving ended.
+    fn serve_spliced(
+        runtime: &compio::runtime::Runtime,
+        probe: &Arc<ShardProbe>,
+        timeout: Duration,
+        client: impl FnOnce(TcpStream) + Send + 'static,
+    ) -> IOResult<()> {
+        let conf = compio_conf();
+        let rt = Arc::new(conf.create_runtime());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        let server = listener.accept().unwrap().0;
+        SockRef::from(&server).set_send_buffer_size(4096).unwrap();
+        server.set_nonblocking(true).unwrap();
+        let client = thread::spawn(move || client(stream));
+        let settings = ConnectionSettings {
+            max_frame_size: conf.compio.max_frame_size,
+            timeout,
+            close_idle: false,
+            read_ops: conf.compio.max_read_ops_per_shard,
+            read_bytes: conf.compio.read_bytes().unwrap(),
+            stall_limit: STALL_LIMIT,
+            splice_pipes: 2,
+            idle_pipe_bytes: idle_bytes_per_shard(1),
+            stage_metrics: false,
+        };
+
+        let result = runtime.block_on(async {
+            let stream = compio::net::TcpStream::from_std(server).unwrap();
+            let progress = CompioReadProgress::new();
+            let handler = Arc::new(ShardHandler(probe.clone()));
+            let stop = CancellationToken::new();
+            let served = serve_requests(stream, handler, rt, settings, &progress, stop);
+            compio::time::timeout(WAIT, served).await
+        });
+        client.join().unwrap();
+        result.expect("serving did not end")
+    }
+
+    /// As much as one pipe takes.
+    const SPLICE_LEN: usize = 1000 * 1024;
+
+    fn spliced_file() -> (std::path::PathBuf, Vec<u8>) {
+        let content: Vec<u8> = (0..SPLICE_LEN + 1).map(|i| (i % 251) as u8).collect();
+        (temp_file(&content), content)
+    }
+
+    fn splice_request(req_id: i64) -> Message {
+        request(SPLICE, req_id, SPLICE_LEN.to_string().as_bytes())
+    }
+
+    #[test]
+    fn splice_response_round_trips_exact_external_payload() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let (path, content) = spliced_file();
+        let probe = Arc::new(ShardProbe::default());
+        let attach = request(ATTACH, 1, path.to_str().unwrap().as_bytes());
+
+        let served = serve_spliced(&runtime, &probe, WAIT, move |mut client| {
+            assert!(call(&mut client, &attach).is_success());
+            for req_id in 2..4 {
+                send(&mut client, &splice_request(req_id));
+                // Lets the server fill the socket and wait for room.
+                thread::sleep(Duration::from_millis(100));
+                let response = receive(&mut client);
+                assert_eq!(response.req_id(), req_id);
+                assert_eq!(response.data.as_slice(), &content[1..]);
+            }
+            // The stream is still in step.
+            assert!(call(&mut client, &request(ECHO, 4, b"")).is_success());
+        });
+
+        served.unwrap();
+        // The echo was forwarded, so the shard owes it no completion.
+        assert_eq!(*probe.completed.lock().unwrap(), [true, true, true]);
+        let pool = SplicePool::of_current_shard(2, 0, 0);
+        assert_eq!(pool.idle_pipes(), 1, "the drained pipe is kept");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_half_closed_peer_gets_its_whole_spliced_response() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let (path, content) = spliced_file();
+        let probe = Arc::new(ShardProbe::default());
+        let attach = request(ATTACH, 1, path.to_str().unwrap().as_bytes());
+
+        let served = serve_spliced(&runtime, &probe, WAIT, move |mut client| {
+            assert!(call(&mut client, &attach).is_success());
+            send(&mut client, &splice_request(2));
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            thread::sleep(Duration::from_millis(100));
+            assert_eq!(receive(&mut client).data.as_slice(), &content[1..]);
+            assert_closed(&mut client);
+        });
+
+        served.unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn stalled_socket_cancellation_awaits_operation_before_releasing_pipe() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let (path, _) = spliced_file();
+        let probe = Arc::new(ShardProbe::default());
+        let attach = request(ATTACH, 1, path.to_str().unwrap().as_bytes());
+
+        let served = serve_spliced(&runtime, &probe, SHORT_TIMEOUT, move |mut client| {
+            assert!(call(&mut client, &attach).is_success());
+            send(&mut client, &splice_request(2));
+            // Takes nothing until the server has given up.
+            thread::sleep(SHORT_TIMEOUT * 3);
+        });
+
+        let error = served.unwrap_err();
+        assert!(error.to_string().contains("did not take"), "{error}");
+        assert_eq!(*probe.completed.lock().unwrap(), [true, false]);
+        let pool = SplicePool::of_current_shard(2, 0, 0);
+        assert_eq!(pool.idle_pipes(), 0, "a pipe with bytes left is discarded");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// The bytes of a spliced response, which has no header.
+    const SPLICE_FRAME: usize = PROTOCOL_USIZE + SPLICE_LEN;
+
+    #[test]
+    fn a_slow_peer_gets_a_spliced_response_that_takes_longer_than_the_timeout() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let (path, _) = spliced_file();
+        let probe = Arc::new(ShardProbe::default());
+        let file = path.clone();
+        let slow = Box::new(move |mut client: TcpStream| {
+            attach_file(&mut client, &file);
+            send(&mut client, &splice_request(2));
+            let started = Instant::now();
+            assert_eq!(take_slowly(&mut client, SPLICE_FRAME), SPLICE_FRAME);
+            assert!(started.elapsed() > SHORT_TIMEOUT * 3, "it was not slow");
+        });
+
+        let served = serve_clients(&probe, BUDGET, SHORT_TIMEOUT, STALL_LIMIT, vec![slow]);
+
+        served.into_iter().for_each(|served| served.unwrap());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_stalled_spliced_response_is_given_up_early_if_reads_wait_for_its_budget() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let (path, _) = spliced_file();
+        let probe = Arc::new(ShardProbe::default());
+        let file = path.clone();
+        let stalled = Box::new(move |mut client: TcpStream| {
+            attach_file(&mut client, &file);
+            send(&mut client, &splice_request(2));
+            thread::sleep(WAIT / 4);
+            assert!(take_slowly(&mut client, SPLICE_FRAME) < SPLICE_FRAME);
+        });
+        let file = path.clone();
+        let waiting = Box::new(move |mut client: TcpStream| {
+            attach_file(&mut client, &file);
+            thread::sleep(Duration::from_millis(150));
+            let started = Instant::now();
+            let response = call(&mut client, &splice_request(2));
+            assert_eq!(response.data_len(), SPLICE_LEN);
+            let waited = started.elapsed();
+            assert!(waited > Duration::from_millis(100), "did not wait");
+            assert!(waited < WAIT / 4, "waited for {waited:?}");
+        });
+
+        // The budget holds one such response.
+        let clients: Vec<Box<dyn FnOnce(TcpStream) + Send>> = vec![stalled, waiting];
+        let served = serve_clients(&probe, SPLICE_LEN, WAIT, SHORT_TIMEOUT, clients);
 
         let error = served[0].as_ref().unwrap_err().to_string();
         assert!(error.contains("did not take"), "{error}");
