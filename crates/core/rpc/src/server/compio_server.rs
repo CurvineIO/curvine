@@ -1955,7 +1955,9 @@ mod tests {
         assert!(metrics.connections.get() >= 1);
         let requests = RequestMetrics::new(true, NetworkBackend::Compio).unwrap();
         assert!(requests.handler.get_sample_count() >= 3);
-        assert!(requests.write.get_sample_count() >= 3);
+        // A write is recorded just after it, so only those before the last
+        // response are sure to be: the attach and the read.
+        assert!(requests.write.get_sample_count() >= 2);
         std::fs::remove_file(path).unwrap();
     }
 }
