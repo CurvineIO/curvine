@@ -46,7 +46,7 @@ func TestNewDriverDefersNodeAndPVInitialization(t *testing.T) {
 	}
 
 	var nodeCalls, pvCalls int
-	d.nodeFactory = func(_ context.Context, nodeID string) (NodeServer, error) {
+	d.embeddedNodeFactory = func(_ context.Context, nodeID string) (NodeServer, error) {
 		nodeCalls++
 		return &nodeService{nodeID: nodeID}, nil
 	}
@@ -120,7 +120,7 @@ func TestNodeInitializationFailureIsRetryable(t *testing.T) {
 	d := NewDriver("unix:///tmp/curvine-lifecycle-retry.sock", "node-retry")
 	attempts := 0
 	fail := true
-	d.nodeFactory = func(_ context.Context, nodeID string) (NodeServer, error) {
+	d.embeddedNodeFactory = func(_ context.Context, nodeID string) (NodeServer, error) {
 		attempts++
 		if fail {
 			return nil, errors.New("kube api unavailable")
@@ -160,7 +160,7 @@ func TestConcurrentNodeInitializationRunsOnce(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var startOnce sync.Once
-	d.nodeFactory = func(_ context.Context, nodeID string) (NodeServer, error) {
+	d.embeddedNodeFactory = func(_ context.Context, nodeID string) (NodeServer, error) {
 		atomic.AddInt32(&calls, 1)
 		startOnce.Do(func() { close(started) })
 		<-release
@@ -208,7 +208,7 @@ func TestNodeInitializationUsesBoundedContext(t *testing.T) {
 
 	var deadline time.Time
 	var hasDeadline bool
-	d.nodeFactory = func(ctx context.Context, nodeID string) (NodeServer, error) {
+	d.embeddedNodeFactory = func(ctx context.Context, nodeID string) (NodeServer, error) {
 		deadline, hasDeadline = ctx.Deadline()
 		return &nodeService{nodeID: nodeID}, nil
 	}
@@ -246,7 +246,7 @@ func TestNodeInitializationTimeoutIsRetryable(t *testing.T) {
 		NodeServer: &nodeService{nodeID: "node-init-timeout"},
 		stopCh:     lateStop,
 	}
-	d.nodeFactory = func(ctx context.Context, nodeID string) (NodeServer, error) {
+	d.embeddedNodeFactory = func(ctx context.Context, nodeID string) (NodeServer, error) {
 		if attempts.Add(1) == 1 {
 			// Ignore ctx to simulate an API call that is slow to honour cancellation.
 			<-release
@@ -287,7 +287,7 @@ func TestDriverStopStopsNodeServer(t *testing.T) {
 		NodeServer: &nodeService{nodeID: "node-stop"},
 		stopCh:     stopCh,
 	}
-	d.nodeFactory = func(context.Context, string) (NodeServer, error) {
+	d.embeddedNodeFactory = func(context.Context, string) (NodeServer, error) {
 		return server, nil
 	}
 	if _, err := d.NodeGetInfo(context.Background(), &csipb.NodeGetInfoRequest{}); err != nil {
@@ -314,7 +314,7 @@ func TestDriverStopStopsLateInitializedNodeServer(t *testing.T) {
 		NodeServer: &nodeService{nodeID: "node-stop-late"},
 		stopCh:     stopCh,
 	}
-	d.nodeFactory = func(context.Context, string) (NodeServer, error) {
+	d.embeddedNodeFactory = func(context.Context, string) (NodeServer, error) {
 		attempts.Add(1)
 		startOnce.Do(func() { close(started) })
 		<-release
@@ -364,7 +364,7 @@ func TestNodeInitializationWaiterHonorsCallerContext(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var startOnce sync.Once
-	d.nodeFactory = func(ctx context.Context, nodeID string) (NodeServer, error) {
+	d.embeddedNodeFactory = func(ctx context.Context, nodeID string) (NodeServer, error) {
 		attempts.Add(1)
 		startOnce.Do(func() { close(started) })
 		<-release
@@ -515,5 +515,69 @@ func TestUnaryInterceptorRecoversPanic(t *testing.T) {
 	})
 	if resp != nil || err != sentinel {
 		t.Fatalf("error passthrough = (%v, %v), want (nil, %v)", resp, err, sentinel)
+	}
+}
+
+func TestNewDriverDefaultsToEmbeddedMode(t *testing.T) {
+	t.Setenv("MOUNT_MODE", "")
+	d := NewDriver("unix:///tmp/curvine-default-embedded.sock", "node-default")
+	if d.mountMode != mountModeEmbedded {
+		t.Fatalf("default mountMode = %q, want %q", d.mountMode, mountModeEmbedded)
+	}
+
+	var embeddedCalls, standaloneCalls atomic.Int32
+	d.mountMode = ""
+	d.embeddedNodeFactory = func(context.Context, string) (NodeServer, error) {
+		embeddedCalls.Add(1)
+		return nil, errors.New("embedded factory probe")
+	}
+	d.standaloneNodeFactory = func(context.Context, string) (NodeServer, error) {
+		standaloneCalls.Add(1)
+		return &nodeServiceStandalone{nodeID: "unexpected-standalone"}, nil
+	}
+	_, err := d.getNodeServer(context.Background())
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("empty driver mode fallback code=%v err=%v, want Unavailable", status.Code(err), err)
+	}
+	if !strings.Contains(err.Error(), "embedded factory probe") {
+		t.Fatalf("empty driver mode fallback err=%v, want embedded factory probe", err)
+	}
+	if got := embeddedCalls.Load(); got != 1 {
+		t.Fatalf("embedded factory calls = %d, want 1", got)
+	}
+	if got := standaloneCalls.Load(); got != 0 {
+		t.Fatalf("standalone factory calls = %d, want 0", got)
+	}
+}
+
+func TestExplicitStandaloneModeStillSelectsStandalone(t *testing.T) {
+	t.Setenv("MOUNT_MODE", mountModeStandalone)
+	t.Setenv(EnvStandaloneServiceAccount, "curvine-csi-node-sa")
+	d := NewDriver("unix:///tmp/curvine-explicit-standalone.sock", "node-standalone")
+	if d.mountMode != mountModeStandalone {
+		t.Fatalf("mountMode = %q, want %q", d.mountMode, mountModeStandalone)
+	}
+
+	var embeddedCalls, standaloneCalls atomic.Int32
+	d.embeddedNodeFactory = func(context.Context, string) (NodeServer, error) {
+		embeddedCalls.Add(1)
+		return nil, errors.New("embedded factory must not run in standalone mode")
+	}
+	d.standaloneNodeFactory = func(_ context.Context, nodeID string) (NodeServer, error) {
+		standaloneCalls.Add(1)
+		return &nodeServiceStandalone{nodeID: nodeID}, nil
+	}
+	server, err := d.getNodeServer(context.Background())
+	if err != nil {
+		t.Fatalf("getNodeServer: %v", err)
+	}
+	if got := standaloneCalls.Load(); got != 1 {
+		t.Fatalf("standalone factory calls = %d, want 1", got)
+	}
+	if got := embeddedCalls.Load(); got != 0 {
+		t.Fatalf("embedded factory calls = %d, want 0", got)
+	}
+	if _, ok := server.(*nodeServiceStandalone); !ok {
+		t.Fatalf("node server type = %T, want *nodeServiceStandalone", server)
 	}
 }

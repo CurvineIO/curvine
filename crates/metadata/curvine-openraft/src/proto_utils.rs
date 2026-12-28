@@ -158,11 +158,18 @@ impl ProtoUtils {
             .map(|config| config.node_ids.into_iter().collect())
             .collect();
 
-        let nodes: BTreeMap<u64, LabNode> = proto
-            .nodes
-            .into_iter()
-            .map(|node| (node.node_id, LabNode::new(node.hostname, node.port)))
-            .collect();
+        let mut nodes: BTreeMap<u64, LabNode> = BTreeMap::new();
+        for node in proto.nodes {
+            let node_id = node.node_id;
+            if nodes
+                .insert(node_id, LabNode::new(node.hostname, node.port))
+                .is_some()
+            {
+                return Err(LabError::invalid(format!(
+                    "duplicate node id {node_id} in membership"
+                )));
+            }
+        }
 
         MembershipOf::<Config>::new(configs, nodes)
             .map_err(|e| LabError::invalid(format!("invalid membership: {}", e)))
@@ -371,6 +378,11 @@ impl ProtoUtils {
         let error = proto
             .error
             .ok_or_else(|| LabError::invalid("append entries rejection has no error"))?;
+        if error.conflict.is_some() && error.higher_vote.is_some() {
+            return Err(LabError::invalid(
+                "append entries rejection has both conflict and higher_vote",
+            ));
+        }
         if let Some(log_id) = error.conflict {
             return Ok(Err(StreamAppendError::Conflict(Self::log_id_from_proto(
                 log_id,
@@ -792,5 +804,50 @@ mod tests {
             .unwrap();
             assert_eq!(back, case);
         }
+    }
+
+    #[test]
+    fn membership_from_proto_rejects_duplicate_node_ids() {
+        let proto = MembershipProto {
+            configs: vec![MembershipConfig {
+                node_ids: vec![1, 2],
+            }],
+            nodes: vec![
+                MembershipNode {
+                    node_id: 1,
+                    hostname: "peer-1".to_string(),
+                    port: 9000,
+                },
+                MembershipNode {
+                    node_id: 1,
+                    hostname: "peer-2".to_string(),
+                    port: 9001,
+                },
+                MembershipNode {
+                    node_id: 2,
+                    hostname: "peer-3".to_string(),
+                    port: 9002,
+                },
+            ],
+        };
+
+        let err = ProtoUtils::membership_from_proto(proto)
+            .expect_err("duplicate node ids must be rejected")
+            .to_string();
+        assert!(err.contains("duplicate node id 1"), "{err}");
+    }
+
+    #[test]
+    fn append_entries_response_rejects_conflict_with_higher_vote() {
+        let mut proto = ProtoUtils::append_entries_response_to_proto(&Err(
+            StreamAppendError::Conflict(log_id(3, 4)),
+        ));
+        proto.error.as_mut().unwrap().higher_vote = Some(ProtoUtils::vote_to_proto(&vote(5)));
+
+        let err = ProtoUtils::append_entries_response_from_proto(proto)
+            .expect_err("conflict and higher_vote together must be rejected")
+            .to_string();
+        assert!(err.contains("conflict"), "{err}");
+        assert!(err.contains("higher_vote"), "{err}");
     }
 }

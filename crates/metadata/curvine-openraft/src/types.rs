@@ -15,7 +15,7 @@
 use std::fmt;
 use std::path::Path;
 
-use crate::{LabError, LabResult, LogId};
+use crate::{LabError, LabResult, LogId, RaftUtils};
 use curvine_core_error::err_ext;
 use curvine_runtime::common::{ByteUnit, FileUtils};
 use openraft_core::type_config::alias::SnapshotMetaOf;
@@ -109,18 +109,14 @@ impl SnapshotFileInfo {
                 "snapshot manifest contains an empty file path"
             ));
         }
-        let path = Path::new(dir).join(&self.path);
+        let path = RaftUtils::snapshot_file_path(dir, &self.path)?;
         let meta = FileUtils::metadata(&path).map_err(|e| {
-            LabError::other(format!(
-                "snapshot file {} is not readable: {}",
-                path.display(),
-                e
-            ))
+            LabError::other(format!("snapshot file {} is not readable: {}", path, e))
         })?;
         if meta.len() != self.len {
             return err_ext!(LabError::invalid(format!(
                 "snapshot file {} length changed: recorded {}, actual {}",
-                path.display(),
+                path,
                 self.len,
                 meta.len()
             )));
@@ -128,16 +124,13 @@ impl SnapshotFileInfo {
         let mtime = FileUtils::mtime(&meta).map_err(|e| {
             LabError::other(format!(
                 "snapshot file {} mtime is not readable: {}",
-                path.display(),
-                e
+                path, e
             ))
         })?;
         if mtime != self.mtime {
             return err_ext!(LabError::invalid(format!(
                 "snapshot file {} mtime changed: recorded {}, actual {}",
-                path.display(),
-                self.mtime,
-                mtime
+                path, self.mtime, mtime
             )));
         }
         Ok(())
@@ -390,5 +383,52 @@ mod tests {
             err.contains("not a directory"),
             "the error must name the cause: {err}"
         );
+    }
+
+    #[test]
+    fn check_ready_rejects_snapshot_paths_outside_the_checkpoint_directory() {
+        let dir = curvine_runtime::common::Utils::test_sub_dir(format!(
+            "openraft-ready-path-{}",
+            curvine_runtime::common::Utils::rand_id()
+        ));
+        let outside_name = format!(
+            "openraft-outside-{}.bin",
+            curvine_runtime::common::Utils::rand_id()
+        );
+        let outside = Path::new(&dir).join("..").join(&outside_name);
+        std::fs::write(&outside, b"outside").unwrap();
+        let meta = FileUtils::metadata(&outside).unwrap();
+        let mtime = FileUtils::mtime(&meta).unwrap();
+        let len = meta.len();
+
+        let relative = format!("../{outside_name}");
+        let absolute = std::fs::canonicalize(&outside)
+            .unwrap()
+            .display()
+            .to_string();
+        for path in [relative, absolute] {
+            let list = SnapshotFileList {
+                dir: dir.clone(),
+                files: vec![SnapshotFileInfo {
+                    path: path.clone(),
+                    mtime,
+                    len,
+                }],
+            };
+            let err = list
+                .check_ready()
+                .expect_err("manifest paths must stay under the checkpoint directory");
+            assert_eq!(
+                err.io_kind(),
+                std::io::ErrorKind::InvalidData,
+                "invalid manifest paths must be rejected as InvalidData: {err}"
+            );
+            let msg = err.to_string();
+            assert!(msg.contains("must be relative"), "{msg}");
+            assert!(
+                msg.contains(&path),
+                "the error must name the rejected path: {msg}"
+            );
+        }
     }
 }

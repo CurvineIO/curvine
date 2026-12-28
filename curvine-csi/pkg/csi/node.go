@@ -70,7 +70,10 @@ type nodeService struct {
 	targetLocks [targetLockStripeCount]ctxMutex
 	volumeLocks [targetLockStripeCount]sync.Mutex
 
-	stopOnce sync.Once
+	reconciler       *mountReconciler
+	reconcilerCancel context.CancelFunc
+	reconcilerDone   chan struct{}
+	stopOnce         sync.Once
 }
 
 const targetLockStripeCount = 256
@@ -166,6 +169,41 @@ func (n *nodeService) lockMountLifecycle(ctx context.Context, mntPath, clusterID
 		unlockCrossProcess()
 		unlockLocal()
 	}, nil
+}
+
+// tryLockMountLifecycle reports whether the mount lifecycle is currently free
+// without waiting for an active operation. It is used by background
+// reconciliation so cleanup skips rather than blocking a request path.
+func (n *nodeService) tryLockMountLifecycle(ctx context.Context, mntPath, clusterID string) (func(), bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	key := mountLifecycleKey(mntPath, clusterID)
+	n.mountLocksMu.Lock()
+	if n.mountLocks == nil {
+		n.mountLocks = make(map[string]*sync.Mutex)
+	}
+	mu := n.mountLocks[key]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		n.mountLocks[key] = mu
+	}
+	n.mountLocksMu.Unlock()
+	if !mu.TryLock() {
+		return nil, false, nil
+	}
+	unlockCrossProcess, acquired, err := tryAcquireCrossProcessLock(ctx, "lifecycle", key)
+	if err != nil || !acquired {
+		mu.Unlock()
+		return nil, false, err
+	}
+	return func() {
+		unlockCrossProcess()
+		mu.Unlock()
+	}, true, nil
 }
 
 func lockStripe(key string) int {
@@ -507,14 +545,17 @@ func (n *nodeService) ensureStageVolumeWithResume(ctx context.Context, info *Mou
 
 // stageVolumeLocked ensures the shared FUSE mount is live and records the
 // volume's stage reference. Callers must hold the per-mount lifecycle lock.
-// It returns the ownership token captured for the staged reference.
-func (n *nodeService) stageVolumeLocked(ctx context.Context, requestID, volumeID, masterAddrs, fsPathToMount string, fuseParams map[string]string, mntPath, clusterID, stagingPath string) (uint64, error) {
+// It reports whether this call added a new stage reference and returns the
+// ownership token for that reference. On failure after ownership was written,
+// it still returns the added flag and token so an implicit Publish caller can
+// roll back what it created; explicit Stage keeps its persisted ownership.
+func (n *nodeService) stageVolumeLocked(ctx context.Context, requestID, volumeID, masterAddrs, fsPathToMount string, fuseParams map[string]string, mntPath, clusterID, stagingPath string, claim bool) (bool, uint64, error) {
 	if IsStaticVolumeID(volumeID) {
 		validateCtx, cancel := context.WithTimeout(ctx, fuseValidateTimeout())
 		defer cancel()
 		if err := ValidateFuseParameters(validateCtx, masterAddrs, fsPathToMount, fuseParams); err != nil {
 			klog.Errorf("RequestID: %s, validate-config failed for static PV: %v", requestID, err)
-			return 0, StatusFromValidateConfigError(err)
+			return false, 0, StatusFromValidateConfigError(err)
 		}
 	}
 
@@ -523,15 +564,15 @@ func (n *nodeService) stageVolumeLocked(ctx context.Context, requestID, volumeID
 	// resolved by a later Unstage, which would leave the daemon behind. If a
 	// failed last-reference rollback left a teardown claim, finish that teardown
 	// first so the retried Stage can restage safely.
-	_, token, _, err := n.ensureStageVolumeWithResume(ctx, &MountInfo{
+	added, token, _, err := n.ensureStageVolumeWithResume(ctx, &MountInfo{
 		MntPath:     mntPath,
 		FSPath:      fsPathToMount,
 		MasterAddrs: masterAddrs,
 		ClusterID:   clusterID,
-	}, volumeID, true)
+	}, volumeID, claim)
 	if err != nil {
 		klog.Errorf("RequestID: %s, Failed to record stage volume reference: %v", requestID, err)
-		return 0, status.Errorf(codes.Unavailable, "Failed to record stage volume reference: %v", err)
+		return false, 0, status.Errorf(codes.Unavailable, "Failed to record stage volume reference: %v", err)
 	}
 	n.bumpMountEpoch(mntPath, clusterID)
 
@@ -544,7 +585,7 @@ func (n *nodeService) stageVolumeLocked(ctx context.Context, requestID, volumeID
 		requestID, clusterID, fsPathToMount, mntPath)
 	if err := n.fuseManager.StartFuseProcess(ctx, mntPath, clusterID, masterAddrs, fsPathToMount, fuseParams, stageOwnership{volumeID: volumeID, token: token}); err != nil {
 		klog.Errorf("RequestID: %s, Failed to start FUSE process: %v", requestID, err)
-		return 0, status.Errorf(codes.Unavailable, "Failed to start FUSE process: %v", err)
+		return added, token, status.Errorf(codes.Unavailable, "Failed to start FUSE process: %v", err)
 	}
 
 	// The implicit Publish-to-Stage path passes the FUSE root as stagingPath;
@@ -553,10 +594,10 @@ func (n *nodeService) stageVolumeLocked(ctx context.Context, requestID, volumeID
 	if stagingPath != mntPath {
 		if err := n.mkdirAllPath(stagingPath, 0750); err != nil {
 			klog.Errorf("RequestID: %s, Failed to create staging directory at %s: %v", requestID, stagingPath, err)
-			return 0, status.Errorf(codes.Internal, "Failed to create staging directory at %s: %v", stagingPath, err)
+			return added, token, status.Errorf(codes.Internal, "Failed to create staging directory at %s: %v", stagingPath, err)
 		}
 	}
-	return token, nil
+	return added, token, nil
 }
 
 func newNodeService(ctx context.Context, nodeID string) (*nodeService, error) {
@@ -587,17 +628,43 @@ func newNodeService(ctx context.Context, nodeID string) (*nodeService, error) {
 	// Initialize FUSE manager
 	fuseManager := NewFuseManager(mountState)
 
-	return &nodeService{
+	service := &nodeService{
 		nodeID:      nodeID,
 		fuseManager: fuseManager,
 		mountState:  mountState,
 		k8sClient:   k8sClient,
-	}, nil
+	}
+	service.reconciler = newMountReconciler(mountState, fuseManager, service.tryLockMountLifecycle)
+	service.startReconciler()
+	return service, nil
+}
+
+func (n *nodeService) startReconciler() {
+	if n.reconciler == nil || n.reconcilerCancel != nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	n.reconcilerCancel = cancel
+	n.reconcilerDone = make(chan struct{})
+	go func(done chan struct{}) {
+		defer close(done)
+		n.reconciler.Run(ctx)
+	}(n.reconcilerDone)
+}
+
+func (n *nodeService) stopReconciler() {
+	if n.reconcilerCancel != nil {
+		n.reconcilerCancel()
+	}
+	if n.reconcilerDone != nil {
+		<-n.reconcilerDone
+	}
 }
 
 // Stop shuts down background loops owned by the node service.
 func (n *nodeService) Stop() {
 	n.stopOnce.Do(func() {
+		n.stopReconciler()
 		if n.fuseManager != nil {
 			n.fuseManager.StopBackground()
 		}
@@ -712,7 +779,7 @@ func (n *nodeService) NodeStageVolume(ctx context.Context, request *csi.NodeStag
 		return nil, status.Errorf(codes.Unavailable, "Failed to lock mount lifecycle: %v", err)
 	}
 	defer unlock()
-	if _, err := n.stageVolumeLocked(ctx, requestID, volumeID, masterAddrs, fsPathToMount, fuseParams, mntPath, clusterID, stagingTargetPath); err != nil {
+	if _, _, err := n.stageVolumeLocked(ctx, requestID, volumeID, masterAddrs, fsPathToMount, fuseParams, mntPath, clusterID, stagingTargetPath, true); err != nil {
 		return nil, err
 	}
 
@@ -889,6 +956,23 @@ func (n *nodeService) attachPinnedMountRoot(state *publishMountState, mntPath st
 // lock. Callers must hold the per-volume lock and the per-mount lifecycle
 // lock.
 func (n *nodeService) ensurePublishMountLocked(ctx context.Context, requestID, volumeID, masterAddrs, fsPath string, fuseParams map[string]string, mntPath, clusterID, curvinePath string) (publishMountState, error) {
+	state := publishMountState{rootFd: -1}
+	recordPendingStage := func(added bool, token uint64) {
+		if added {
+			state.pendingStageAdded = true
+			state.pendingStageToken = token
+			return
+		}
+		if token == 0 {
+			return
+		}
+		// A different token means another Stage claimed the reference after an
+		// earlier attempt added it; this Publish no longer owns that reference.
+		if state.pendingStageAdded && state.pendingStageToken != token {
+			state.pendingStageAdded = false
+		}
+		state.pendingStageToken = token
+	}
 	for attempt := 0; attempt < 3; attempt++ {
 		// Ensure the shared mount point is live before publishing. State alone is
 		// not evidence: after a FUSE connection abort the persisted PID can be
@@ -899,41 +983,37 @@ func (n *nodeService) ensurePublishMountLocked(ctx context.Context, requestID, v
 		ready, err := n.fuseManager.MountReady(mntPath, clusterID)
 		if err != nil {
 			klog.Errorf("RequestID: %s, Failed to verify FUSE mount: %v", requestID, err)
-			return publishMountState{}, status.Errorf(codes.Unavailable, "Failed to verify FUSE mount: %v", err)
+			return state, status.Errorf(codes.Unavailable, "Failed to verify FUSE mount: %v", err)
 		}
 		if !ready {
 			klog.Infof("RequestID: %s, FUSE mount is not live, staging volume", requestID)
 			klog.Infof("RequestID: %s, Calling NodeStageVolume from NodePublishVolume", requestID)
-			token, err := n.stageVolumeLocked(ctx, requestID, volumeID, masterAddrs, fsPath, fuseParams, mntPath, clusterID, mntPath)
+			added, token, err := n.stageVolumeLocked(ctx, requestID, volumeID, masterAddrs, fsPath, fuseParams, mntPath, clusterID, mntPath, false)
+			recordPendingStage(added, token)
 			if err != nil {
 				klog.Errorf("RequestID: %s, Failed to stage volume: %v", requestID, err)
-				return publishMountState{}, err
+				return state, err
 			}
 			ready, err = n.fuseManager.MountReady(mntPath, clusterID)
 			if err != nil || !ready {
 				klog.Errorf("RequestID: %s, FUSE mount %s is not ready after staging: ready=%v err=%v",
 					requestID, mntPath, ready, err)
-				return publishMountState{}, status.Errorf(codes.Unavailable, "FUSE mount not ready after staging")
+				return state, status.Errorf(codes.Unavailable, "FUSE mount not ready after staging")
 			}
 			klog.Infof("RequestID: %s, NodeStageVolume completed successfully", requestID)
-			state := publishMountState{
-				epoch:                n.getMountEpoch(mntPath, clusterID),
-				connectionGeneration: n.mountConnectionGeneration(mntPath, clusterID),
-				runtimeGeneration:    n.mountRuntimeGeneration(mntPath, clusterID),
-				pendingStageToken:    token,
-				rootFd:               -1,
-			}
+			state.epoch = n.getMountEpoch(mntPath, clusterID)
+			state.connectionGeneration = n.mountConnectionGeneration(mntPath, clusterID)
+			state.runtimeGeneration = n.mountRuntimeGeneration(mntPath, clusterID)
 			if err := n.attachPinnedMountRoot(&state, mntPath); err != nil {
-				return publishMountState{}, err
+				return state, err
 			}
 			return state, nil
 		}
 
 		// Pin the verified mount root while the lifecycle lock still holds the
 		// ready mount, so delayed sub-path work cannot reopen a reused pathname.
-		state := publishMountState{rootFd: -1}
 		if err := n.attachPinnedMountRoot(&state, mntPath); err != nil {
-			return publishMountState{}, err
+			return state, err
 		}
 
 		// Record pending ownership even when the shared mount is already live.
@@ -949,8 +1029,9 @@ func (n *nodeService) ensurePublishMountLocked(ctx context.Context, requestID, v
 		if err != nil {
 			state.closePinnedRoot()
 			klog.Errorf("RequestID: %s, Failed to record stage volume reference: %v", requestID, err)
-			return publishMountState{}, status.Errorf(codes.Unavailable, "Failed to record stage volume reference: %v", err)
+			return state, status.Errorf(codes.Unavailable, "Failed to record stage volume reference: %v", err)
 		}
+		recordPendingStage(added, token)
 		if resumed {
 			state.closePinnedRoot()
 			continue
@@ -958,11 +1039,9 @@ func (n *nodeService) ensurePublishMountLocked(ctx context.Context, requestID, v
 		state.epoch = n.getMountEpoch(mntPath, clusterID)
 		state.connectionGeneration = n.mountConnectionGeneration(mntPath, clusterID)
 		state.runtimeGeneration = n.mountRuntimeGeneration(mntPath, clusterID)
-		state.pendingStageAdded = added
-		state.pendingStageToken = token
 		return state, nil
 	}
-	return publishMountState{}, status.Errorf(codes.Unavailable, "FUSE mount %s remained in teardown", mntPath)
+	return state, status.Errorf(codes.Unavailable, "FUSE mount %s remained in teardown", mntPath)
 }
 
 // NodePublishVolume mounts the volume on the node.
@@ -1089,6 +1168,10 @@ func (n *nodeService) NodePublishVolume(ctx context.Context, request *csi.NodePu
 	unlock()
 	volumeUnlock()
 	if err != nil {
+		publishState.closePinnedRoot()
+		if publishState.pendingStageAdded {
+			n.releasePendingStageOwnership(requestID, volumeID, mntPath, clusterID, publishState.pendingStageToken)
+		}
 		return nil, err
 	}
 	defer publishState.closePinnedRoot()

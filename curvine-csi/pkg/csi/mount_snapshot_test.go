@@ -144,6 +144,57 @@ func TestCopyMountInfoCopiesStageOwnership(t *testing.T) {
 	}
 }
 
+func TestMountInfoSnapshotEqualityCoversSafetyFields(t *testing.T) {
+	base := func() *MountInfo {
+		return &MountInfo{
+			MntPath:                "/mnt/a",
+			FSPath:                 "/data",
+			MasterAddrs:            "m1:8995",
+			ClusterID:              "c1",
+			FusePID:                10,
+			RefCount:               1,
+			Volumes:                []string{"vol-a"},
+			StageVolumes:           []string{"staged-a"},
+			TeardownClaim:          "claim-1",
+			TeardownClaimOwner:     "node-1",
+			TeardownClaimExpiresAt: 123,
+			StageOwnership:         map[string]uint64{"vol-a": 5},
+			runtimeGeneration:      9,
+		}
+	}
+	if !mountInfoEqual(base(), base()) {
+		t.Fatal("identical mounts reported unequal")
+	}
+	mutations := []struct {
+		name   string
+		mutate func(*MountInfo)
+	}{
+		{"teardown claim", func(m *MountInfo) { m.TeardownClaim = "claim-2" }},
+		{"teardown owner", func(m *MountInfo) { m.TeardownClaimOwner = "node-2" }},
+		{"teardown expiry", func(m *MountInfo) { m.TeardownClaimExpiresAt++ }},
+		{"stage ownership", func(m *MountInfo) { m.StageOwnership["vol-a"] = 6 }},
+		{"extra stage ownership", func(m *MountInfo) { m.StageOwnership["vol-b"] = 6 }},
+		{"runtime generation", func(m *MountInfo) { m.runtimeGeneration++ }},
+		{"volumes", func(m *MountInfo) { m.Volumes = []string{"vol-b"} }},
+		{"stage volumes", func(m *MountInfo) { m.StageVolumes = []string{"staged-b"} }},
+	}
+	for _, tc := range mutations {
+		t.Run(tc.name, func(t *testing.T) {
+			changed := base()
+			tc.mutate(changed)
+			if mountInfoEqual(base(), changed) {
+				t.Fatalf("mountInfoEqual ignored %s change", tc.name)
+			}
+		})
+	}
+	if mountInfoEqual(base(), nil) || mountInfoEqual(nil, base()) {
+		t.Fatal("nil comparison should not be equal")
+	}
+	if !mountInfoEqual(nil, nil) {
+		t.Fatal("nil mounts should be equal")
+	}
+}
+
 func TestHealthCheckerStopIsIdempotentAndWaits(t *testing.T) {
 	hc := NewHealthChecker(&FuseManager{})
 	hc.checkInterval = time.Millisecond
@@ -207,4 +258,38 @@ func TestFuseManagerStopBackground(t *testing.T) {
 	}
 	// A seam FuseManager without a health checker must also be safe to stop.
 	newSeamFuseManager(nil).StopBackground()
+}
+
+func TestFuseProcessIdentityFromCmdline(t *testing.T) {
+	names := map[string]struct{}{"curvine-fuse": {}}
+	mntPath, clusterID, ok := cmdlineFuseProcessIdentity(
+		[]string{"/usr/local/bin/curvine-fuse", "--master-addrs=m1:8995,m2:8995", "--mnt-path", "/mnt/x"},
+		names,
+	)
+	if !ok || mntPath != "/mnt/x" {
+		t.Fatalf("identity = (%q, %q, %v), want /mnt/x", mntPath, clusterID, ok)
+	}
+	if want := GenerateClusterID("m1:8995,m2:8995"); clusterID != want {
+		t.Fatalf("clusterID = %q, want %q", clusterID, want)
+	}
+	if _, _, ok := cmdlineFuseProcessIdentity(
+		[]string{"/usr/local/bin/curvine-fuse", "--master-addrs", "m1:8995"}, names,
+	); ok {
+		t.Fatal("cmdline without --mnt-path accepted")
+	}
+}
+
+func TestReconcilerSnapshotComparisonMaps(t *testing.T) {
+	left := []*MountInfo{{MntPath: "/mnt/a", ClusterID: "c1", StageOwnership: map[string]uint64{"v": 1}}}
+	right := []*MountInfo{{MntPath: "/mnt/a", ClusterID: "c1", StageOwnership: map[string]uint64{"v": 1}}}
+	if !mountSnapshotsEqual(left, right) {
+		t.Fatal("identical snapshots unequal")
+	}
+	right[0].StageOwnership["v"] = 2
+	if mountSnapshotsEqual(left, right) {
+		t.Fatal("snapshots with different stage ownership equal")
+	}
+	if got := differingMountSnapshotKeys(left, right); len(got) != 1 || got[0] != "/mnt/a@c1" {
+		t.Fatalf("differing keys = %v", got)
+	}
 }
