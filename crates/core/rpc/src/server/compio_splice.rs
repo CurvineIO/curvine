@@ -14,14 +14,24 @@
 
 //! The pipes a Compio shard stages a response in, so that file bytes go from the
 //! page cache to the socket without a copy through user space.
+//!
+//! A staged response has the file's bytes in the pipe before it is sent. A
+//! linked response has only its prefix there: the file splice and the socket
+//! splice are submitted as one `IOSQE_IO_LINK` pair when it is sent. What that
+//! first socket splice does not take follows as a staged response does.
 
+use super::compio_dispatch::InFlight;
 use super::compio_file::CompioLocalFile;
 use super::compio_frame::SendProgress;
+use super::io_metrics::StageTimer;
 use crate::message::{Message, PROTOCOL_USIZE};
 use bytes::BytesMut;
-use compio::driver::op::{Interest, PollOnce};
+use compio::driver::op::{Interest, PollOnce, Splice, SpliceFlags};
 use compio::driver::SharedFd;
+use compio::runtime::CancelToken;
+use compio::BufResult;
 use curvine_io::{IOError, IOResult};
+use curvine_metrics::Histogram;
 use log::debug;
 use std::cell::{OnceCell, RefCell};
 use std::fs::File;
@@ -144,12 +154,26 @@ pub(super) fn can_fall_back(error: &io::Error) -> bool {
     )
 }
 
+/// The file range of a linked response, read into the pipe while the pipe is
+/// sent.
+pub(super) struct LinkedRange {
+    pub(super) file: CompioLocalFile,
+    pub(super) offset: u64,
+    pub(super) len: usize,
+    /// One of the shard's reads in flight, held until the pair completes.
+    pub(super) operation: OwnedSemaphorePermit,
+    /// Records how long the pair takes.
+    pub(super) io_time: Option<Histogram>,
+    pub(super) in_flight: Option<InFlight>,
+}
+
 /// A response staged in a pipe, ready to be sent. Dropping it unsent discards
 /// the pipe.
 pub struct CompioSpliceResponse {
     lease: SpliceLease,
     /// Bytes of the frame still in the pipe.
     remaining: usize,
+    link: Option<LinkedRange>,
 }
 
 impl CompioSpliceResponse {
@@ -182,6 +206,21 @@ impl CompioSpliceResponse {
         Ok(Self {
             lease,
             remaining: prefix.len() + len,
+            link: None,
+        })
+    }
+
+    /// Put only `prefix` into the pipe. `range` follows it when it is sent.
+    pub(super) fn stage_linked(
+        mut lease: SpliceLease,
+        prefix: &[u8],
+        range: LinkedRange,
+    ) -> io::Result<Self> {
+        (&*lease.writer()).write_all(prefix)?;
+        Ok(Self {
+            lease,
+            remaining: prefix.len(),
+            link: Some(range),
         })
     }
 
@@ -189,6 +228,19 @@ impl CompioSpliceResponse {
     /// is used again only if all of it went. After an error, or if this future
     /// is dropped before it completes, the stream must be discarded.
     pub(super) async fn send<S: AsFd + 'static>(
+        mut self,
+        socket: SharedFd<S>,
+        progress: &SendProgress,
+    ) -> IOResult<()> {
+        if let Some(range) = self.link.take() {
+            return self.send_linked(range, socket, progress).await;
+        }
+        self.send_rest(socket, progress).await
+    }
+
+    /// Move what is left of the frame from the pipe to `socket`, waiting for
+    /// room as often as it takes.
+    async fn send_rest<S: AsFd + 'static>(
         mut self,
         socket: SharedFd<S>,
         progress: &SendProgress,
@@ -212,6 +264,67 @@ impl CompioSpliceResponse {
         }
         self.lease.drained();
         Ok(())
+    }
+
+    /// Submit file → pipe and pipe → socket as one linked pair. The socket
+    /// splice does not wait for room, so what it leaves in the pipe, all of the
+    /// frame at most, is sent after it, without reading the file again.
+    ///
+    /// The kernel cancels the second splice if the first does not move all of
+    /// its range. The response fails then, and nothing of it is sent.
+    async fn send_linked<S: AsFd + 'static>(
+        mut self,
+        range: LinkedRange,
+        socket: SharedFd<S>,
+        progress: &SendProgress,
+    ) -> IOResult<()> {
+        let frame = self.remaining + range.len;
+        let pipe = self.lease.writer();
+        let read = range.file.splice_op(pipe, range.offset, range.len);
+        let read = read.map_err(|error| IOError::with_msg(error, "Compio linked file splice"))?;
+        let send = Splice::new(
+            self.lease.reader(),
+            -1,
+            socket.clone(),
+            -1,
+            frame,
+            SpliceFlags::NONBLOCK,
+        );
+
+        let reading = StageTimer::start(range.io_time.as_ref());
+        // The driver keeps the descriptors open until both splices end, also if
+        // this future is dropped, which cancels them.
+        progress.reading_file();
+        let (pair, _) = compio::runtime::submit_linked(read, send, &CancelToken::new())
+            .map_err(|error| IOError::with_msg(error, "submit Compio linked splice"))?;
+        let (BufResult(read, _), BufResult(sent, _)) = pair.await;
+        drop((reading, range.operation, range.in_flight));
+        progress.file_read();
+
+        let read = read.map_err(|error| IOError::with_msg(error, "Compio linked file splice"))?;
+        if read != range.len {
+            return Err(IOError::create(format!(
+                "Compio linked file splice moved {read} of {} bytes",
+                range.len
+            )));
+        }
+        self.remaining = match sent {
+            Ok(0) => {
+                let error = io::ErrorKind::WriteZero.into();
+                return Err(IOError::with_msg(error, "Compio linked socket splice"));
+            }
+            Ok(sent) => frame - sent,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                frame
+            }
+            Err(error) => return Err(IOError::with_msg(error, "Compio linked socket splice")),
+        };
+        self.send_rest(socket, progress).await
     }
 }
 
@@ -385,14 +498,18 @@ mod tests {
     use crate::message::{Builder, Message, PROTOCOL_USIZE};
     use crate::server::compio_admission::ReadAdmission;
     use crate::server::compio_file::CompioLocalFile;
+    use crate::server::compio_frame::SendProgress;
     use crate::server::compio_test_util::{ring_runtime, temp_file};
     use crate::server::CompioConnectionIo;
     use bytes::BytesMut;
-    use curvine_io::DataSlice;
+    use compio::driver::SharedFd;
+    use curvine_io::{DataSlice, IOResult};
+    use socket2::SockRef;
     use std::fs::File;
     use std::future::Future;
-    use std::io::{self, Read};
+    use std::io::{self, Read, Write};
     use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
     use std::path::Path;
     use std::rc::Rc;
     use std::time::Duration;
@@ -770,5 +887,233 @@ mod tests {
         const MB: usize = 1024 * 1024;
         let limits = [1, 4, 8, 16].map(idle_bytes_per_shard);
         assert_eq!(limits, [8 * MB, 8 * MB, 4 * MB, 2 * MB]);
+    }
+
+    /// A connected pair of stream sockets. The sending end does not block, and
+    /// takes about `send_buffer` bytes while its peer reads nothing.
+    fn socket_pair(send_buffer: usize) -> (UnixStream, UnixStream) {
+        let (socket, peer) = UnixStream::pair().unwrap();
+        SockRef::from(&socket)
+            .set_send_buffer_size(send_buffer)
+            .unwrap();
+        socket.set_nonblocking(true).unwrap();
+        (socket, peer)
+    }
+
+    /// Room for a frame of 256KB, also where `net.core.wmem_max` is the default.
+    const ROOMY: usize = 1024 * 1024;
+
+    async fn send_linked(
+        io: &CompioConnectionIo,
+        socket: UnixStream,
+        offset: u64,
+        len: usize,
+    ) -> IOResult<()> {
+        let staged = io.link_local_file(&response(), offset, len).await?;
+        let staged = staged.expect("linked");
+        let sent = staged
+            .send(SharedFd::new(socket), &SendProgress::new())
+            .await;
+        io.release_reads();
+        sent
+    }
+
+    /// Everything `peer` gets before the other end is closed.
+    fn received(mut peer: UnixStream) -> Vec<u8> {
+        peer.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut bytes = Vec::new();
+        peer.read_to_end(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn frame(content: &[u8], offset: usize, len: usize) -> Vec<u8> {
+        let prefix = splice_prefix(&response(), len, FRAME).unwrap().unwrap();
+        [&prefix[..], &content[offset..offset + len]].concat()
+    }
+
+    fn pattern_file(len: usize) -> (std::path::PathBuf, Vec<u8>) {
+        let content: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        (temp_file(&content), content)
+    }
+
+    #[test]
+    fn linked_splice_round_trips_exact_frames_for_target_sizes() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let (path, content) = pattern_file(300 * 1024);
+        let (pool, reads) = (pool(1), reads(1 << 20));
+        let io = connection(&reads, &pool, &path);
+
+        runtime.block_on(async {
+            for len in [1, 4096, 16 * 1024, 64 * 1024, 128 * 1024, 256 * 1024] {
+                let (socket, peer) = socket_pair(ROOMY);
+                send_linked(&io, socket, 1234, len).await.unwrap();
+                assert_eq!(received(peer), frame(&content, 1234, len), "{len}");
+                assert_eq!(pool.idle_pipes(), 1, "the drained pipe is kept");
+            }
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn linked_splice_short_first_cqe_is_terminal_without_socket_bytes() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let (path, _) = pattern_file(10);
+        let (pool, reads) = (pool(1), reads(1024));
+        let io = connection(&reads, &pool, &path);
+
+        runtime.block_on(async {
+            let (socket, peer) = socket_pair(ROOMY);
+            let error = send_linked(&io, socket, 4, 16).await.unwrap_err();
+            assert!(error.to_string().contains("moved 6 of 16"), "{error}");
+            assert!(received(peer).is_empty(), "frame bytes reached the socket");
+            assert_eq!(pool.idle_pipes(), 0, "the prefix stayed in the pipe");
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn linked_splice_eof_is_terminal_and_retires_resources() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let (path, content) = pattern_file(10);
+        let (pool, reads) = (pool(1), reads(1024));
+        let io = connection(&reads, &pool, &path);
+        // Readable, and cannot be spliced.
+        let unsupported = connection(&reads, &pool, Path::new("/proc/self/maps"));
+
+        runtime.block_on(async {
+            for (io, offset, error) in [
+                (&io, 10, "moved 0 of 4"),
+                (&unsupported, 0, "linked file splice"),
+            ] {
+                let (socket, peer) = socket_pair(ROOMY);
+                let failed = send_linked(io, socket, offset, 4).await.unwrap_err();
+                assert!(failed.to_string().contains(error), "{failed}");
+                assert!(received(peer).is_empty(), "frame bytes reached the socket");
+                assert_eq!(pool.idle_pipes(), 0);
+            }
+            // The slot, the read in flight and the budget are free again.
+            let (socket, peer) = socket_pair(ROOMY);
+            send_linked(&io, socket, 0, 10).await.unwrap();
+            assert_eq!(received(peer), frame(&content, 0, 10));
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Read what `peer` gets until the other end is closed, on a thread that
+    /// starts late, so that the sender has to wait for room.
+    fn receive_late(peer: UnixStream) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            received(peer)
+        })
+    }
+
+    #[test]
+    fn linked_splice_into_a_full_socket_sends_the_frame_once_there_is_room() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let (path, content) = pattern_file(64 * 1024);
+        let (pool, reads) = (pool(1), reads(1 << 20));
+        let io = connection(&reads, &pool, &path);
+
+        runtime.block_on(async {
+            let (socket, peer) = socket_pair(4096);
+            let mut filled = 0;
+            loop {
+                match (&socket).write(&[0; 4096]) {
+                    Ok(written) => filled += written,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(error) => panic!("{error}"),
+                }
+            }
+
+            let peer = receive_late(peer);
+            send_linked(&io, socket, 0, 64 * 1024).await.unwrap();
+
+            let bytes = peer.join().unwrap();
+            assert_eq!(bytes[filled..], frame(&content, 0, 64 * 1024));
+            assert_eq!(pool.idle_pipes(), 1, "the drained pipe is kept");
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn linked_splice_sends_the_rest_of_a_frame_the_socket_could_not_take() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let len = 1000 * 1024;
+        let (path, content) = pattern_file(len);
+        let (pool, reads) = (pool(1), reads(FRAME));
+        let io = connection(&reads, &pool, &path);
+
+        runtime.block_on(async {
+            let (socket, peer) = socket_pair(4096);
+            let peer = receive_late(peer);
+
+            send_linked(&io, socket, 0, len).await.unwrap();
+
+            assert_eq!(peer.join().unwrap(), frame(&content, 0, len));
+            assert_eq!(pool.idle_pipes(), 1, "the drained pipe is kept");
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn linked_splice_to_a_closed_socket_discards_the_pipe() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let (path, _) = pattern_file(64 * 1024);
+        let (pool, reads) = (pool(1), reads(1 << 20));
+        let io = connection(&reads, &pool, &path);
+
+        runtime.block_on(async {
+            let (socket, peer) = socket_pair(ROOMY);
+            drop(peer);
+
+            let error = send_linked(&io, socket, 0, 64 * 1024).await.unwrap_err();
+
+            assert!(error.to_string().contains("socket splice"), "{error}");
+            assert_eq!(pool.idle_pipes(), 0, "a pipe with bytes left is discarded");
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn linked_splice_dropped_in_flight_releases_the_slot_and_discards_the_pipe() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let (path, content) = pattern_file(64 * 1024);
+        let (pool, reads) = (pool(1), reads(1 << 20));
+        let io = connection(&reads, &pool, &path);
+
+        runtime.block_on(async {
+            let (socket, _peer) = socket_pair(ROOMY);
+            {
+                let staged = io.link_local_file(&response(), 0, 64 * 1024).await;
+                let progress = SendProgress::new();
+                let staged = staged.unwrap().expect("linked");
+                let send = staged.send(SharedFd::new(socket), &progress);
+                // Submitted by the first poll, and dropped before it completes.
+                assert!(futures::poll!(std::pin::pin!(send)).is_pending());
+            }
+            io.release_reads();
+            assert_eq!(pool.idle_pipes(), 0);
+
+            let (socket, peer) = socket_pair(ROOMY);
+            send_linked(&io, socket, 0, 64 * 1024).await.unwrap();
+            assert_eq!(received(peer), frame(&content, 0, 64 * 1024));
+        });
+        std::fs::remove_file(path).unwrap();
     }
 }
