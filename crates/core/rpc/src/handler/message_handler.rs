@@ -88,8 +88,9 @@ pub trait MessageHandler: Send + Sync + 'static {
         async { Ok(CompioDispatch::Forward(msg)) }
     }
 
-    /// Called once for each `CompioDispatch::Handled` response, after it has
-    /// been written or has failed to write. An error closes the connection.
+    /// Called once for each `CompioDispatch::Handled` or `CompioDispatch::Splice`
+    /// response, after it has been written or has failed to write. An error
+    /// closes the connection.
     #[cfg(all(feature = "compio-net", target_os = "linux"))]
     #[allow(unused)]
     fn compio_complete(
