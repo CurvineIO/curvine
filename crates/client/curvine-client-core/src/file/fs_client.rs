@@ -341,12 +341,17 @@ impl FsClient {
             None
         };
 
-        if writable {
-            // Every writable open hands the file's blocks to the opener in the
-            // master, after which a release of an untouched pre-allocated tail
-            // is no longer allowed. Spending what this session still owes here
-            // covers every writable open, including the ones that do not go
+        if writable && !flags.read_only() {
+            // Every open the master treats as writable hands the file's blocks
+            // to the opener, after which a release of an untouched pre-allocated
+            // tail is no longer allowed. Spending what this session still owes
+            // here covers every such open, including the ones that do not go
             // through `open_for_write`.
+            //
+            // The access mode decides, not the presence of status bits: a
+            // request such as `O_RDONLY | O_APPEND` is still read-only in the
+            // master, so settling there would issue a mutating flush on a read
+            // (and fail through a read-only bind view).
             self.settle_orphan_release(path).await?;
         }
         let header = OpenFileRequest {
@@ -1281,31 +1286,32 @@ impl FsClient {
             Err(e) => return Err(e),
         };
 
-        let Some(block_id) = self.context.orphan_release_for(inode) else {
-            return Ok(());
-        };
-
-        match self
-            .flush_file_by_id(path, inode, 0, Vec::new(), Some(block_id))
-            .await
-        {
-            // Cleared only after the answer: a settlement that was cancelled
-            // has to be retried by the next open, and one that already applied
-            // the release makes this a no-op.
-            Ok(()) => {
-                self.context.clear_orphan_release(inode, block_id);
-                Ok(())
+        // One file can owe more than one release: an overwrite that truncated
+        // it keeps its inode, so an older handle may still have a block to give
+        // back while a newer one already pre-allocated the replacement.
+        for block_id in self.context.orphan_releases_for(inode) {
+            match self
+                .flush_file_by_id(path, inode, 0, Vec::new(), Some(block_id))
+                .await
+            {
+                // Cleared only after the answer: a settlement that was cancelled
+                // has to be retried by the next open, and one that already
+                // applied the release makes this a no-op. Only this id is
+                // dropped, so an answer to a stale request cannot clear a newer
+                // obligation for the same file.
+                Ok(()) => self.context.clear_orphan_release(inode, block_id),
+                // The file was removed or replaced between the lookup and the
+                // flush: its blocks are gone with it, so every obligation for it
+                // is over. Reporting the error would leave the records behind
+                // and fail every later writable open of this path.
+                Err(FsError::FileNotFound(_)) => {
+                    self.context.forget_orphan_release(inode);
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
             }
-            // The file was removed or replaced between the lookup and the
-            // flush: its blocks are gone with it, so the obligation is over.
-            // Reporting the error would leave the record behind and fail every
-            // later writable open of this path.
-            Err(FsError::FileNotFound(_)) => {
-                self.context.forget_orphan_release(inode);
-                Ok(())
-            }
-            Err(e) => Err(e),
         }
+        Ok(())
     }
 
     pub async fn resize(&self, path: &Path, alloc_opts: FileAllocOpts) -> FsResult<FileBlocks> {
@@ -1486,11 +1492,18 @@ impl FsClient {
     ) -> Instant {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let attempts_left = RELEASE_LEADER_ATTEMPTS - attempt;
-        if split_attempts && attempts_left > 1 && self.context.connector.peer_snapshot().len() > 1 {
-            Instant::now() + remaining / 2
+        let share = if split_attempts
+            && attempts_left > 1
+            && self.context.connector.peer_snapshot().len() > 1
+        {
+            remaining / 2
         } else {
-            deadline
-        }
+            remaining
+        };
+        // A retry budget larger than one RPC timeout must not stretch a single
+        // exchange: handshake and resize each answer within the timeout the
+        // connector uses, which is what an unarmed request would have waited.
+        Instant::now() + share.min(self.context.connector.rpc_timeout())
     }
 
     /// The peer that confirmed [`CAP_RESIZE_RELEASE_BLOCK`] for itself, which
@@ -1512,14 +1525,13 @@ impl FsClient {
         // Leadership moved since the handshake: ask the new leader for its
         // contract before assuming it drops the block on the resize, bounded by
         // what this request has left.
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        if deadline.saturating_duration_since(Instant::now()).is_zero() {
             return None;
         }
-        tokio::time::timeout(remaining, self.handshake())
-            .await
-            .ok()?
-            .ok()?;
+        // Bounded by the connector, not by dropping the future: a cancelled
+        // attempt answers nothing and tears nothing down, so its callback would
+        // stay in the call map. The deadline decides whether to ask at all.
+        self.handshake().await.ok()?;
 
         // The destination after the handshake, not the one before it: the
         // handshake itself may have moved leadership, and only the peer whose
@@ -1853,8 +1865,7 @@ impl FsClient {
     /// GetFilesystemInfo is excluded from follower routing and is the
     /// leader-only probe used to establish or refresh the cached leader hint.
     async fn probe_leader_until(&self, deadline: Instant) -> FsResult<u64> {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        if deadline.saturating_duration_since(Instant::now()).is_zero() {
             return Err(FsError::common(
                 "metadata RPC deadline expired before leader discovery",
             ));
@@ -1863,9 +1874,10 @@ impl FsClient {
         let probe = MessageBuilder::new_rpc(RpcCode::GetFilesystemInfo)
             .proto_header(GetFilesystemInfoRequest::default())
             .build();
-        tokio::time::timeout(remaining, self.connector.rpc::<FsError>(probe))
-            .await
-            .map_err(FsError::from)??;
+        // The connector's own timeout ends the attempt and evicts the
+        // connection; cancelling the future here would leave its callback in
+        // the call map with no reply and no teardown.
+        self.connector.rpc::<FsError>(probe).await?;
         self.context
             .connector
             .leader_id()
@@ -2360,31 +2372,35 @@ mod tests {
         // The context already holds one master.
         let context = mutation_test_context(false);
         let client = FsClient::new(context.clone());
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let rpc_timeout = client.context.connector.rpc_timeout();
+        // Larger than one RPC timeout but small enough that halving it stays
+        // under the clamp, so the split is observable.
+        let deadline = Instant::now() + rpc_timeout * 3 / 2;
 
-        // One master cannot be replaced, so the attempt may use the whole
-        // budget.
-        assert_eq!(client.release_attempt_deadline(deadline, 0, true), deadline);
+        // A retry budget larger than one RPC timeout must not stretch a single
+        // exchange into a wait for the whole budget: the attempt answers within
+        // the timeout an unarmed request would have waited.
+        let single = client.release_attempt_deadline(deadline, 0, true);
+        assert!(single <= Instant::now() + rpc_timeout);
+        assert!(single < deadline);
 
+        // With another peer available the first round keeps half of what is
+        // left for the round that may find a new leader.
         context
             .connector
             .add_node(peer(2, &InetAddr::new("127.0.0.1", 7082)))
             .unwrap();
         let split = client.release_attempt_deadline(deadline, 0, true);
         assert!(
-            split < deadline,
+            split <= Instant::now() + rpc_timeout * 3 / 4,
             "half of the budget is left for the round that may find another leader"
         );
+        assert!(split < single);
 
-        // The last round gets everything that is left.
-        assert_eq!(client.release_attempt_deadline(deadline, 1, true), deadline);
-
-        // Retries disabled: one attempt, bounded by the RPC timeout, so the
-        // first attempt is not shortened either.
-        assert_eq!(
-            client.release_attempt_deadline(deadline, 0, false),
-            deadline
-        );
+        // Retries disabled: one attempt, still bounded by the RPC timeout.
+        let unsplit = client.release_attempt_deadline(deadline, 0, false);
+        assert!(unsplit <= Instant::now() + rpc_timeout);
+        assert!(unsplit >= split);
     }
 
     #[test]

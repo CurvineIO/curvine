@@ -201,6 +201,7 @@ pub struct MasterFilesystem {
     /// map under the namespace write lock, so it is rate-limited instead of
     /// running on every create once the registry is at the threshold.
     pre_alloc_pruned_at: Arc<AtomicU64>,
+    pre_alloc_pruned_len: Arc<AtomicU64>,
     /// Block IDs committed with fewer replicas than `file.replicas` while the
     /// file is still writable (AddBlock, `only_flush`, or non-final multi-writer
     /// closes). Drained and reported only once `file.is_complete()` becomes true
@@ -246,6 +247,11 @@ struct PreAllocBlock {
 /// release request is applied to a block no registration covers (see
 /// `release_block` in the resize and completion paths).
 const PRE_ALLOC_PRUNE_THRESHOLD: usize = 65536;
+
+/// How much a registry above the forced-scan threshold has to grow before the
+/// next scan. A scan is O(map) while every entry may still be fresh, so paying
+/// one per this many insertions keeps heavy churn bounded and amortised.
+const PRE_ALLOC_PRUNE_GROWTH: usize = PRE_ALLOC_PRUNE_THRESHOLD;
 
 #[derive(Default)]
 pub struct BlockReportResult {
@@ -459,6 +465,7 @@ impl MasterFilesystem {
             pending_drain: Default::default(),
             pre_alloc: Default::default(),
             pre_alloc_pruned_at: Default::default(),
+            pre_alloc_pruned_len: Default::default(),
             deferred_under_replicated: Default::default(),
             new_cache_files: Default::default(),
             purging_inflight: Default::default(),
@@ -503,6 +510,7 @@ impl MasterFilesystem {
             // served by different handles on the same master.
             pre_alloc: js.fs().pre_alloc.clone(),
             pre_alloc_pruned_at: js.fs().pre_alloc_pruned_at.clone(),
+            pre_alloc_pruned_len: js.fs().pre_alloc_pruned_len.clone(),
             deferred_under_replicated: js.fs().deferred_under_replicated.clone(),
             new_cache_files: js.fs().new_cache_files.clone(),
             // Shared like `session_map`: every handle must agree on which
@@ -2145,16 +2153,23 @@ impl MasterFilesystem {
     /// At the threshold every create would otherwise pay a full scan while all
     /// entries are still fresh and nothing can be dropped, so the scan is
     /// limited to once per reservation timeout. A registry far above the
-    /// threshold (heavy churn of uncommitted creates) overrides the limit, so
-    /// its growth stays bounded as well.
+    /// threshold (heavy churn of uncommitted creates) overrides the limit, but
+    /// only once it has grown since the previous scan: while every entry is
+    /// still fresh a scan removes nothing, so scanning on every insert would
+    /// walk a growing map under the namespace write lock for no gain.
     fn pre_alloc_prune_due(&self, len: usize) -> bool {
         let now = LocalTime::mills();
         let last = self.pre_alloc_pruned_at.load(Ordering::Relaxed);
-        let forced = len >= PRE_ALLOC_PRUNE_THRESHOLD * 4;
-        if !forced && now.saturating_sub(last) < self.conf.worker_lost_interval_ms() {
+        let stale = now.saturating_sub(last) >= self.conf.worker_lost_interval_ms();
+        let grown = len.saturating_sub(self.pre_alloc_pruned_len.load(Ordering::Relaxed) as usize)
+            >= PRE_ALLOC_PRUNE_GROWTH;
+        let forced = len >= PRE_ALLOC_PRUNE_THRESHOLD * 4 && grown;
+        if !stale && !forced {
             return false;
         }
         self.pre_alloc_pruned_at.store(now, Ordering::Relaxed);
+        self.pre_alloc_pruned_len
+            .store(len as u64, Ordering::Relaxed);
         true
     }
 
@@ -5015,8 +5030,12 @@ impl MasterFilesystem {
         };
 
         // The block's replica set changed, so its creator may no longer
-        // release it as an unwritten pre-allocation.
-        self.forget_pre_alloc([block_id]);
+        // release it as an unwritten pre-allocation. Keep the registration
+        // rather than dropping it: an absent entry falls back to the writer
+        // list, and callers sharing a client name look like a single writer,
+        // which would let a stale release delete a block this handle has
+        // already started to fill.
+        self.mark_pre_alloc_transferred([block_id]);
         let mut wm = self.worker_manager.write();
         if !stale.is_empty() {
             let settles: Vec<SettleEntry> = stale.iter().map(|id| (block_id, 0, *id)).collect();
@@ -9240,6 +9259,59 @@ mod tests {
             .iter()
             .map(|loc| loc.worker_id)
             .collect()
+    }
+
+    // A replaced replica set hands the block to whoever holds the new replica,
+    // so its creator must lose the release right. The registration has to stay
+    // as "transferred" for that: an absent entry falls back to the writer list,
+    // and callers sharing a client name look like a single writer, which would
+    // let a stale release delete a block this handle is still filling.
+    #[test]
+    fn a_replaced_replica_set_keeps_the_block_from_its_creator_release() {
+        let (fs, located, _) = replacement_fixture("replace-keeps-release", &[1, 2, 3, 4]);
+        let block_id = located.block.id;
+        let failed = located.locs[1].worker_id;
+        // The creator still holds its reservation for the block.
+        let stamps = fs.worker_manager.read().schedule_stamps(&located.locs);
+        fs.register_pre_alloc(
+            block_id,
+            PreAllocBlock {
+                stamps,
+                alloc_ms: LocalTime::mills(),
+                transferred: false,
+            },
+        );
+        assert!(fs.has_pre_alloc(block_id));
+
+        fs.replace_block_workers(
+            "/replace.log",
+            None,
+            block_id,
+            vec![failed],
+            ClientAddress::default(),
+            vec![],
+        )
+        .unwrap();
+
+        assert!(
+            !fs.release_may_apply(block_id, true),
+            "not even the single-writer fallback may release a replaced block"
+        );
+    }
+
+    #[test]
+    fn a_forced_prune_waits_for_growth_above_the_threshold() {
+        let fs = test_fs("pre-alloc-prune-growth");
+        let above = PRE_ALLOC_PRUNE_THRESHOLD * 4;
+
+        // The first scan past the threshold runs.
+        assert!(fs.pre_alloc_prune_due(above));
+        // The scan removed nothing, so scanning again at the same size would
+        // walk the whole map under the namespace write lock for no gain.
+        assert!(!fs.pre_alloc_prune_due(above));
+        assert!(!fs.pre_alloc_prune_due(above + PRE_ALLOC_PRUNE_GROWTH - 1));
+        // Growth pays for the next scan.
+        assert!(fs.pre_alloc_prune_due(above + PRE_ALLOC_PRUNE_GROWTH));
     }
 
     #[test]

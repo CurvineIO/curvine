@@ -18,9 +18,7 @@ use crate::file::{
     classify_worker_error, BreakerConf, FailureClass, FailureTransition, SuccessTransition,
     WorkerBreaker,
 };
-use crate::file::{
-    FsClient, MasterContract, MasterHandshake, SessionPathTracker, WorkerPrecheck,
-};
+use crate::file::{FsClient, MasterContract, MasterHandshake, SessionPathTracker, WorkerPrecheck};
 use crate::ClientMetrics;
 use curvine_config::ClusterConf;
 use curvine_core_error::err_box;
@@ -33,7 +31,7 @@ use curvine_model::{ClientAddress, WorkerAddress, WorkerInfo};
 use curvine_net::net::NetUtils;
 use curvine_proto::{ClientAddressProto, ClientHeartbeatRequest, ClientHeartbeatResponse};
 use curvine_rpc::client::{ClientConf, ClusterConnector};
-use curvine_runtime::common::{LocalTime, TimeSpent, Utils};
+use curvine_runtime::common::{TimeSpent, Utils};
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use curvine_runtime::sync::FastRwLock;
 use log::{debug, info, warn};
@@ -46,13 +44,6 @@ use std::time::{Duration, Instant};
 
 static CLIENT_METRICS: OnceCell<ClientMetrics> = OnceCell::new();
 
-/// A block a writer of this session still owes a release for.
-#[derive(Clone, Copy)]
-struct OrphanRelease {
-    block_id: i64,
-    recorded_at: u64,
-}
-
 // Bound sticky-path state per client session. SessionPathTracker caps retained
 // keys at 4 KiB each and conservatively pins all reads to the leader on overflow.
 const SESSION_PATH_TRACKER_CAPACITY: usize = 1_024;
@@ -62,12 +53,6 @@ const SESSION_PATH_TRACKER_CAPACITY: usize = 1_024;
 // the id was answered, so the overflow only guards against a pathological
 // sequence of cancelled resizes.
 pub(crate) const ORPHAN_RELEASE_CAPACITY: usize = 4_096;
-
-// How long a saved release may hold a slot. A record is normally settled by the
-// next writable open of its file; one whose file was deleted elsewhere is never
-// settled, so it is swept once it is this old. Well beyond the window in which
-// the master still treats the block as a releasable pre-allocation.
-const ORPHAN_RELEASE_MAX_AGE_MS: u64 = 300_000;
 
 // The core feature of the file system is thread-safe, which can be shared between multiple threads through Arc.
 // 1. The cluster configuration file is saved.
@@ -129,11 +114,12 @@ pub struct FsContext {
     // mount path is recorded after construction.
     session_mount_point: FastRwLock<Option<String>>,
     // Release ids taken out of a writer that a cancelled or abandoned buffer
-    // task never settled, keyed by file inode. The id must outlive its writer:
-    // dropping it would leave the untouched block for the next sparse resize to
-    // extend into a hole. A later writer of the same file re-arms the id, so
-    // any master request it carries releases the block.
-    orphan_releases: FastRwLock<HashMap<i64, OrphanRelease>>,
+    // task never settled, keyed by file inode and kept in recording order. The
+    // id must outlive its writer: dropping it would leave the untouched block
+    // for the next sparse resize to extend into a hole. A later writer of the
+    // same file re-arms the oldest id, so any master request it carries
+    // releases the block.
+    orphan_releases: FastRwLock<HashMap<i64, Vec<i64>>>,
 }
 
 impl FsContext {
@@ -308,37 +294,35 @@ impl FsContext {
     /// a hard link or bind-view alias opened instead, and a move to the trash —
     /// all of which change the path a record would have been keyed by.
     ///
+    /// A file keeps every id it still owes, in recording order. One file can
+    /// hold more than one untouched pre-allocation, e.g. an overwrite that
+    /// truncated it while an older handle still had a block to give back, and
+    /// each of those has to be released: keeping only the newest would lose the
+    /// other one, and letting either settle the slot would drop an id that
+    /// still protects a block.
+    ///
     /// Returns `false` when the session already tracks
-    /// [`ORPHAN_RELEASE_CAPACITY`] files and this one is new. The caller still
-    /// carries the id — dropping the request would lose it with the writer —
-    /// but the release can no longer survive a cancelled request.
+    /// [`ORPHAN_RELEASE_CAPACITY`] releases and this one is new. The caller
+    /// still carries the id — dropping the request would lose it with the
+    /// writer — but the release can no longer survive a cancelled request.
     pub fn record_orphan_release(&self, inode: i64, block_id: i64) -> bool {
         let mut releases = self.orphan_releases.write();
-        let entry = OrphanRelease {
-            block_id,
-            recorded_at: LocalTime::mills(),
-        };
-        if let Some(slot) = releases.get_mut(&inode) {
-            // Same file, newer id: no other obligation is touched.
-            *slot = entry;
+        if let Some(pending) = releases.get_mut(&inode) {
+            if !pending.contains(&block_id) {
+                pending.push(block_id);
+            }
             return true;
         }
 
-        if releases.len() >= ORPHAN_RELEASE_CAPACITY {
-            // An obligation for a file that no longer exists can never be
-            // settled: drop the ones nobody came back for so they stop holding
-            // a slot, and keep every fresh one.
-            let now = entry.recorded_at;
-            releases.retain(|_, release| {
-                now.saturating_sub(release.recorded_at) < ORPHAN_RELEASE_MAX_AGE_MS
-            });
-        }
-
-        if releases.len() >= ORPHAN_RELEASE_CAPACITY {
+        let tracked: usize = releases.values().map(Vec::len).sum();
+        if tracked >= ORPHAN_RELEASE_CAPACITY {
+            // Nothing is dropped to make room: an id may still be the only copy
+            // of a release for a file that is alive, and a file nobody reopens
+            // is indistinguishable from one whose record is still needed.
             return false;
         }
 
-        releases.insert(inode, entry);
+        releases.insert(inode, vec![block_id]);
         true
     }
 
@@ -351,7 +335,7 @@ impl FsContext {
         !self.orphan_releases.read().is_empty()
     }
 
-    /// The release `inode` still owes, without claiming it.
+    /// One release `inode` still owes, without claiming it.
     ///
     /// An open that spends the release clears the record only after the master
     /// answered, so a settlement that was cancelled is retried by the next one
@@ -360,17 +344,29 @@ impl FsContext {
         self.orphan_releases
             .read()
             .get(&inode)
-            .map(|release| release.block_id)
+            .and_then(|pending| pending.first().copied())
+    }
+
+    /// Every release `inode` still owes, in recording order.
+    pub(crate) fn orphan_releases_for(&self, inode: i64) -> Vec<i64> {
+        self.orphan_releases
+            .read()
+            .get(&inode)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Forget the record once a request carrying the id was answered.
+    ///
+    /// Only that id is dropped: an answer may be stale, and a file can owe
+    /// another release it recorded afterwards.
     pub(crate) fn clear_orphan_release(&self, inode: i64, block_id: i64) {
         let mut releases = self.orphan_releases.write();
-        if releases
-            .get(&inode)
-            .is_some_and(|release| release.block_id == block_id)
-        {
-            releases.remove(&inode);
+        if let Some(pending) = releases.get_mut(&inode) {
+            pending.retain(|id| *id != block_id);
+            if pending.is_empty() {
+                releases.remove(&inode);
+            }
         }
     }
 
@@ -858,21 +854,21 @@ mod tests {
             assert!(ctx.record_orphan_release(inode, 100 + inode));
         }
 
-        // A file the session already tracks keeps its slot: a newer id for it
-        // does not touch another file's obligation.
+        // A file the session already tracks can add what it owes, and that does
+        // not touch another file's obligation.
         assert!(ctx.record_orphan_release(0, 9_999));
-        assert_eq!(ctx.orphan_release_for(0), Some(9_999));
-        assert!(ctx.record_orphan_release(0, 100));
-        assert_eq!(ctx.orphan_release_for(1), Some(101));
+        assert_eq!(ctx.orphan_releases_for(0), vec![100, 9_999]);
+        assert_eq!(ctx.orphan_releases_for(1), vec![101]);
 
-        // A new file is refused: the ids of the others may each be the only
-        // copy a cancelled writer has left.
+        // A new file is refused, and nothing is swept to make room for it: an
+        // id may still be the only copy of a release for a live file, and a file
+        // nobody reopened cannot be told apart from one whose record is still
+        // needed.
         assert!(!ctx.record_orphan_release(-5, 1));
         assert_eq!(ctx.orphan_release_for(-5), None);
         for inode in 0..ORPHAN_RELEASE_CAPACITY as i64 {
-            assert_eq!(
-                ctx.orphan_release_for(inode),
-                Some(100 + inode),
+            assert!(
+                ctx.orphan_release_for(inode).is_some(),
                 "inode {inode} kept its unsettled release"
             );
         }
@@ -894,6 +890,32 @@ mod tests {
         assert!(ctx.record_orphan_release(7, 42));
         ctx.forget_orphan_release(7);
         assert_eq!(ctx.orphan_release_for(7), None);
+    }
+
+    #[test]
+    fn a_file_keeps_every_release_it_still_owes() {
+        let ctx = context(1_000);
+
+        // An overwrite keeps the inode, so an older handle's untouched block and
+        // the replacement allocation are both owed by the same file. Keeping
+        // only the newest would lose the first one, and its block would be left
+        // for the next sparse resize to extend into a hole.
+        assert!(ctx.record_orphan_release(7, 42));
+        assert!(ctx.record_orphan_release(7, 43));
+        assert_eq!(ctx.orphan_releases_for(7), vec![42, 43]);
+        assert_eq!(
+            ctx.orphan_release_for(7),
+            Some(42),
+            "a writer adopting one id takes the oldest"
+        );
+
+        // Answering the older request clears only its own id.
+        ctx.clear_orphan_release(7, 42);
+        assert_eq!(ctx.orphan_releases_for(7), vec![43]);
+
+        // The same id recorded twice is one obligation.
+        assert!(ctx.record_orphan_release(7, 43));
+        assert_eq!(ctx.orphan_releases_for(7), vec![43]);
     }
 
     #[test]

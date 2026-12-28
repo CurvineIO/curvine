@@ -192,11 +192,13 @@ fn a_write_open_settles_the_release_a_cancelled_writer_left() -> CommonResult<()
         );
         drop(writer);
 
-        // A create-capable open of an unrelated path must not be blocked by a
-        // record that belongs to another file: the lookup is local, so nothing
-        // is asked about a path the master does not know yet.
+        // A create-capable write-open of an unrelated path must not be blocked
+        // by a record that belongs to another file. This has to be the open
+        // that settles (`create_file0` skips it), and the path does not exist
+        // yet, so the settlement's `FileStatus` lookup is what reports it
+        // missing.
         let other = Path::from_str("/resize_release/unrelated.data")?;
-        let mut other_writer = fs.create(&other, true).await?;
+        let mut other_writer = fs.open_for_write(&other, false).await?;
         other_writer.complete().await?;
 
         let mut writer = fs.open_for_write(&path, false).await?;
