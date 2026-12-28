@@ -98,7 +98,8 @@ pub trait HandlerService: Send + Sync + 'static {
     /// Whether a Compio shard serves the connection whose first request is
     /// `first`. Any other connection is served on the Tokio runtime, exactly as
     /// under the Tokio backend. A connection keeps its runtime for the requests
-    /// that follow, whatever they are.
+    /// that follow, whatever they are. A heartbeat counts as a request here, so
+    /// one sent first decides the runtime.
     #[cfg(all(feature = "compio-net", target_os = "linux"))]
     #[allow(unused)]
     fn compio_accepts(&self, first: &Protocol) -> bool {
