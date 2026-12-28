@@ -120,6 +120,11 @@ pub struct FsContext {
     // same file re-arms the oldest id, so any master request it carries
     // releases the block.
     orphan_releases: FastRwLock<HashMap<i64, Vec<i64>>>,
+    // Files whose untouched block a master may have extended in place because
+    // it ignored a release: inode -> the block. Kept until the block is
+    // observed gone or empty again, so a later open cannot silently accept the
+    // hole this one would have left.
+    release_repairs: FastRwLock<HashMap<i64, i64>>,
 }
 
 impl FsContext {
@@ -220,6 +225,7 @@ impl FsContext {
             session_active: AtomicBool::new(false),
             session_mount_point: FastRwLock::new(None),
             orphan_releases: FastRwLock::new(HashMap::new()),
+            release_repairs: FastRwLock::new(HashMap::new()),
         };
         Ok(context)
     }
@@ -404,6 +410,39 @@ impl FsContext {
     /// Forget the record of a file that no longer exists.
     pub(crate) fn forget_orphan_release(&self, inode: i64) {
         self.orphan_releases.write().remove(&inode);
+    }
+
+    /// Remember that `inode` may hold a block a master extended in place.
+    ///
+    /// A release answered without the echo came from a master that ignores the
+    /// field: it extended the untouched block instead of dropping it, so the
+    /// file now reads zeros where no worker wrote. The release itself stays
+    /// pending, and the file keeps this marker until a later open observes that
+    /// the block is gone or empty again — settling the release and moving on
+    /// would hide the hole from everyone else.
+    pub(crate) fn mark_release_repair(&self, inode: i64, block_id: i64) {
+        self.release_repairs
+            .write()
+            .entry(inode)
+            .or_insert(block_id);
+    }
+
+    /// Whether this session must verify a file before writing to it again.
+    pub(crate) fn has_release_repairs(&self) -> bool {
+        !self.release_repairs.read().is_empty()
+    }
+
+    /// The block `inode` may have extended in place, if any.
+    pub(crate) fn release_repair_for(&self, inode: i64) -> Option<i64> {
+        self.release_repairs.read().get(&inode).copied()
+    }
+
+    /// Forget the marker once the block was observed gone or empty.
+    pub(crate) fn clear_release_repair(&self, inode: i64, block_id: i64) {
+        let mut repairs = self.release_repairs.write();
+        if repairs.get(&inode).is_some_and(|id| *id == block_id) {
+            repairs.remove(&inode);
+        }
     }
 
     pub(crate) fn session_path_tracker(&self) -> &SessionPathTracker {

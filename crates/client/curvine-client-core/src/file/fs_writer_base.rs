@@ -868,7 +868,21 @@ impl FsWriterBase {
                         // Settle it the way every master understands before the
                         // error escapes; a block that is already gone makes that
                         // release a no-op.
-                        if let Err(settle) = self.settle_pending_release().await {
+                        //
+                        // Unless the file was just marked for repair: there the
+                        // master ignored the release and extended the block, so a
+                        // flush would confirm the release, clear the record, and
+                        // leave the hole for everyone else to inherit.
+                        if self
+                            .fs_context
+                            .release_repair_for(self.file_blocks.status.id)
+                            .is_some()
+                        {
+                            warn!(
+                                "{} must be repaired before it is written again: {e}",
+                                self.path.path()
+                            );
+                        } else if let Err(settle) = self.settle_pending_release().await {
                             warn!(
                                 "could not release the untouched block before dropping the \
                                  writer: {settle}"

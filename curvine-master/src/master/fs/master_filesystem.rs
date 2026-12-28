@@ -2289,6 +2289,12 @@ impl MasterFilesystem {
 
     fn remove_worker_blocks(&self, delete_res: &DeleteResult) {
         self.prune_deferred_under_replicated(delete_res.blocks.keys().copied());
+        // The blocks left the file, so their registrations cannot protect
+        // anything any more. Retiring them here covers every removal path, and a
+        // `transferred` marker left behind would never be collected: it is
+        // exempt from the age-based prune, so it would accumulate on each
+        // truncating overwrite and make the registry scan walk dead entries.
+        self.forget_pre_alloc(delete_res.blocks.keys().copied());
         let mut worker_manager = self.worker_manager.write();
         worker_manager.remove_blocks(delete_res);
     }
@@ -9348,6 +9354,39 @@ mod tests {
         assert!(!fs.pre_alloc_prune_due(above + PRE_ALLOC_PRUNE_GROWTH - 1));
         // Growth pays for the next scan.
         assert!(fs.pre_alloc_prune_due(above + PRE_ALLOC_PRUNE_GROWTH));
+    }
+
+    // A block that leaves the file cannot be released any more, so its
+    // registration has to go with it. Every removal path ends in
+    // `remove_worker_blocks`, which is where a handed-off entry would otherwise
+    // survive for good: those are exempt from the age-based prune.
+    #[test]
+    fn removing_a_block_retires_its_registration() {
+        let fs = test_fs("remove-block-retires-prealloc");
+        fs.register_pre_alloc(
+            7,
+            PreAllocBlock {
+                stamps: vec![],
+                alloc_ms: 0,
+                transferred: true,
+            },
+        );
+        assert!(fs.pre_alloc.lock().contains_key(&7));
+
+        let mut blocks = HashMap::new();
+        blocks.insert(7i64, Vec::new());
+        fs.remove_worker_blocks(&DeleteResult {
+            inodes: 0,
+            bytes: 0,
+            blocks,
+            trashed: false,
+            purge_pending: false,
+        });
+
+        assert!(
+            !fs.pre_alloc.lock().contains_key(&7),
+            "the registration of a removed block is retired"
+        );
     }
 
     #[test]

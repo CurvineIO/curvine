@@ -1314,7 +1314,7 @@ impl FsClient {
     /// flush: `CompleteFile` carries it in every master version, and `len` never
     /// shrinks the file, so passing zero leaves the length alone.
     async fn settle_orphan_release(&self, path: &Path) -> FsResult<()> {
-        if !self.context.has_orphan_releases() {
+        if !self.context.has_orphan_releases() && !self.context.has_release_repairs() {
             return Ok(());
         }
 
@@ -1327,6 +1327,27 @@ impl FsClient {
             Err(FsError::FileNotFound(_)) => return Ok(()),
             Err(e) => return Err(e),
         };
+
+        // A file whose release was answered by a master that ignored it may hold
+        // a block extended in place. Verify before writing again: opening
+        // normally would hand the hole to the writer as if it were data, and
+        // settling the release first would erase the only trace of it.
+        if let Some(block_id) = self.context.release_repair_for(inode) {
+            let blocks = self.get_block_locations(path).await?;
+            let extended = blocks
+                .block_locs
+                .iter()
+                .any(|block| block.block.id == block_id && block.block.len > 0);
+            if extended {
+                return Err(FsError::common(format!(
+                    "{} needs repair: block {} was extended in place by a master that ignored \
+                     the release, so it reads as zeros no worker wrote",
+                    path.path(),
+                    block_id
+                )));
+            }
+            self.context.clear_release_repair(inode, block_id);
+        }
 
         // One file can owe more than one release: an overwrite that truncated
         // it keeps its inode, so an older handle may still have a block to give
@@ -1428,8 +1449,18 @@ impl FsClient {
             {
                 Ok(msg) => {
                     let rep: FileResizeResponse = msg.parse_header()?;
-                    Self::check_release_report(rep.release_applied, release_block_id)?;
                     let blocks = ProtoUtils::file_blocks_from_pb(rep.file_blocks);
+                    // An answer without the echo came from a master that ignores
+                    // the field, so it extended the untouched block instead of
+                    // dropping it. Mark the file before failing: this write stops
+                    // here, and a later open has to verify the block before it
+                    // writes again.
+                    if let Some(block_id) =
+                        Self::release_repair_block(rep.release_applied, release_block_id, &blocks)
+                    {
+                        self.context.mark_release_repair(inode_id, block_id);
+                    }
+                    Self::check_release_report(rep.release_applied, release_block_id)?;
                     Self::check_kept_after_ambiguous(
                         rep.release_applied,
                         release_block_id,
@@ -1475,6 +1506,28 @@ impl FsClient {
             Some(error) => Err(error),
             None => Ok(None),
         }
+    }
+
+    /// The block a release reply left unaccounted for, when the file may now
+    /// hold an extension nobody wrote.
+    ///
+    /// `None` when the reply echoed the outcome — including a deliberate "kept"
+    /// — and the block id when the answer carries no echo and the block is still
+    /// listed with a length: that is a master which ignored the release and
+    /// extended the untouched tail in place.
+    fn release_repair_block(
+        applied: Option<bool>,
+        release_block_id: i64,
+        blocks: &FileBlocks,
+    ) -> Option<i64> {
+        if applied.is_some() {
+            return None;
+        }
+        blocks
+            .block_locs
+            .iter()
+            .any(|block| block.block.id == release_block_id && block.block.len > 0)
+            .then_some(release_block_id)
     }
 
     /// Reject a "kept" release that answers an attempt whose own answer was
@@ -2421,6 +2474,76 @@ mod tests {
         // owns it): both are answered outcomes.
         assert!(FsClient::check_release_report(Some(true), 11).is_ok());
         assert!(FsClient::check_release_report(Some(false), 11).is_ok());
+    }
+
+    #[test]
+    fn an_unaccounted_release_marks_the_file_for_repair() {
+        let block = |len: i64| {
+            let mut located = LocatedBlock::new(
+                ExtendedBlock::new(11, len, StorageType::Disk, FileType::File),
+                Vec::new(),
+            );
+            located.block.len = len;
+            located
+        };
+        let listed = |block_len: i64| {
+            FileBlocks::new(
+                FileStatus {
+                    id: 5,
+                    ..Default::default()
+                },
+                vec![block(block_len)],
+            )
+        };
+
+        // Echoed either way: the master accounted for the block, so nothing is
+        // left to repair.
+        assert_eq!(
+            FsClient::release_repair_block(Some(true), 11, &listed(0)),
+            None
+        );
+        assert_eq!(
+            FsClient::release_repair_block(Some(false), 11, &listed(64)),
+            None
+        );
+
+        // No echo and the block is still listed with a length: a master that
+        // ignored the release extended the untouched tail in place.
+        assert_eq!(
+            FsClient::release_repair_block(None, 11, &listed(64)),
+            Some(11)
+        );
+        // No echo but the block is gone, or still empty: nothing was extended.
+        assert_eq!(
+            FsClient::release_repair_block(None, 11, &FileBlocks::default()),
+            None
+        );
+        assert_eq!(FsClient::release_repair_block(None, 11, &listed(0)), None);
+    }
+
+    #[test]
+    fn a_release_repair_marker_survives_matching_and_mismatched_clears() {
+        let context = mutation_test_context(false);
+        assert!(!context.has_release_repairs());
+
+        context.mark_release_repair(5, 11);
+        assert!(context.has_release_repairs());
+        assert_eq!(context.release_repair_for(5), Some(11));
+        assert_eq!(context.release_repair_for(6), None);
+
+        // One marker per file is enough, and a stale observation of another
+        // block must not clear it: only seeing this block gone does.
+        context.mark_release_repair(5, 12);
+        assert_eq!(
+            context.release_repair_for(5),
+            Some(11),
+            "the block that was extended in place is the one to verify"
+        );
+        context.clear_release_repair(5, 12);
+        assert_eq!(context.release_repair_for(5), Some(11));
+        context.clear_release_repair(5, 11);
+        assert_eq!(context.release_repair_for(5), None);
+        assert!(!context.has_release_repairs());
     }
 
     #[test]
