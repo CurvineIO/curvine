@@ -819,7 +819,8 @@ mod tests {
         // The request is never read, so the close can arrive as a reset.
         let mut second = server.connect();
         send(&mut second, &request(ECHO, 1, b"x"));
-        match second.read(&mut [0; 1]) {
+        // `read_to_end` retries a read that a signal interrupted.
+        match second.read_to_end(&mut Vec::new()) {
             Ok(read) => assert_eq!(read, 0, "the connection was served"),
             Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset, "{e}"),
         }
