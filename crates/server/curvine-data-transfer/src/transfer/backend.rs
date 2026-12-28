@@ -583,23 +583,23 @@ impl TransferStore for TransferStoreBackend {
         owner: &str,
         lease_epoch: u64,
         now_ms: i64,
-        limit: usize,
+        task_ids: &[String],
     ) -> FsResult<Vec<StaleTaskAttempt>> {
         self.record_store_operation("mark_stale_attempts", || match self {
             Self::Memory(store) => {
-                store.mark_stale_attempts(job_id, run_id, owner, lease_epoch, now_ms, limit)
+                store.mark_stale_attempts(job_id, run_id, owner, lease_epoch, now_ms, task_ids)
             }
             #[cfg(feature = "transfer-store-sqlite")]
             Self::Sqlite(store) => {
-                store.mark_stale_attempts(job_id, run_id, owner, lease_epoch, now_ms, limit)
+                store.mark_stale_attempts(job_id, run_id, owner, lease_epoch, now_ms, task_ids)
             }
             #[cfg(feature = "transfer-store-mysql")]
             Self::Mysql(store) => {
-                store.mark_stale_attempts(job_id, run_id, owner, lease_epoch, now_ms, limit)
+                store.mark_stale_attempts(job_id, run_id, owner, lease_epoch, now_ms, task_ids)
             }
             #[cfg(feature = "transfer-store-postgres")]
             Self::Postgres(store) => {
-                store.mark_stale_attempts(job_id, run_id, owner, lease_epoch, now_ms, limit)
+                store.mark_stale_attempts(job_id, run_id, owner, lease_epoch, now_ms, task_ids)
             }
         })
     }
