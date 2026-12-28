@@ -142,12 +142,13 @@ impl CompioConnectionIo {
     /// `offset`, in a pipe, so that they are sent without a copy through user
     /// space. `response` must carry no data.
     ///
-    /// `None` if this read cannot be spliced: splice is not enabled, no pipe
-    /// can hold it, or the file does not support it. Nothing has been sent or
-    /// is held then, and [`Self::read_local_file`] can serve it.
+    /// `None` if this read cannot be spliced: splice is not enabled, no pipe is
+    /// free or can hold it, or the file does not support it. Nothing has been
+    /// sent or is held then, and [`Self::read_local_file`] can serve it.
     ///
-    /// Waits for a pipe first, then for the shard's limits, as
-    /// [`Self::read_local_file`] does.
+    /// Does not wait for a pipe, but waits for the shard's limits, as
+    /// [`Self::read_local_file`] does. Call it once for a request: a second call
+    /// could wait forever for what the first result holds.
     pub async fn splice_local_file(
         &self,
         response: &Message,
