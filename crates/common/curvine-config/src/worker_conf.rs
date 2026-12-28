@@ -195,6 +195,11 @@ pub struct WorkerConf {
 
     /// Record data-plane stage latencies (`rpc_stage_duration_us`) and, on
     /// compio, shard read pressure. Off by default.
+    ///
+    /// The `handler` and `write` stages cover different work on each backend:
+    /// with `enable_send_file`, Tokio reads the file in `write`, while compio
+    /// reads it in `handler`. To compare them, use a read-only load and add the
+    /// mean `handler` and `write` times.
     pub io_stage_metrics_enabled: bool,
     pub enable_send_file: bool,
 
