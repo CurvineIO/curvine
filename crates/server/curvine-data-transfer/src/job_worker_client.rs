@@ -204,7 +204,9 @@ pub(crate) mod grpc_tests {
     };
     use tonic::{Request, Response, Status};
 
-    type OnQuery = Box<dyn Fn(QueryTransferTaskRequest) -> QueryTransferTaskResponse + Send + Sync>;
+    type OnQuery = Box<
+        dyn Fn(QueryTransferTaskRequest) -> Result<QueryTransferTaskResponse, Status> + Send + Sync,
+    >;
 
     struct FakeWorker {
         on_submit: Box<dyn Fn(SubmitTaskRequest) -> SubmitTaskResponse + Send + Sync>,
@@ -229,7 +231,7 @@ pub(crate) mod grpc_tests {
                 .as_ref()
                 .ok_or_else(|| Status::unimplemented("unused"))?;
             curvine_rpc::grpc::request_id(&request)?;
-            Ok(Response::new(on_query(request.into_inner())))
+            on_query(request.into_inner()).map(Response::new)
         }
         async fn cancel_job(
             &self,
@@ -292,10 +294,13 @@ pub(crate) mod grpc_tests {
         .await
     }
 
-    /// A worker that answers QueryTransferTask with `on_query` and rejects
-    /// task submissions.
+    /// A worker that answers QueryTransferTask with `on_query` (an `Err` is
+    /// returned to the caller as the RPC status) and rejects task submissions.
     pub(crate) async fn start_test_query_worker(
-        on_query: impl Fn(QueryTransferTaskRequest) -> QueryTransferTaskResponse + Send + Sync + 'static,
+        on_query: impl Fn(QueryTransferTaskRequest) -> Result<QueryTransferTaskResponse, Status>
+            + Send
+            + Sync
+            + 'static,
     ) -> (
         u16,
         tokio::sync::oneshot::Sender<()>,

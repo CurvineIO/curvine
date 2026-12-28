@@ -27,8 +27,9 @@ use super::sql_record::{job_record_json, task_record_json, SCHEMA_LOCK_WAIT_SECS
 
 use super::task_result::{task_report_write, TaskReportWrite};
 use crate::transfer::{
-    apply_task_report_progress, FailedTaskScan, TransferPlanBatch, TransferPlannedTasks,
-    TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate, STALE_TASK_ID_BATCH,
+    apply_task_report_progress, FailedTaskScan, StaleTaskDeferral, TransferPlanBatch,
+    TransferPlannedTasks, TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate,
+    STALE_TASK_ID_BATCH,
 };
 
 const SPEC_SCHEMA_VERSION: u64 = 5;
@@ -1151,6 +1152,56 @@ impl TransferStore for MysqlTransferStore {
             job.summary.loaded_files = job.summary.loaded_files.saturating_add(1);
         }
         job.updated_at = report.now_ms;
+        exec_update_job(&mut tx, &job)?;
+        tx.commit().map_err(mysql_err)?;
+        Ok(true)
+    }
+
+    fn defer_stale_task(&self, deferral: StaleTaskDeferral) -> FsResult<bool> {
+        let mut conn = self.conn()?;
+        let mut tx = conn
+            .start_transaction(TxOpts::default())
+            .map_err(mysql_err)?;
+        let mut job = match select_job_by_id_for_update(&mut tx, &deferral.job_id)? {
+            Some(job) if job.run_id == deferral.run_id => job,
+            _ => {
+                tx.commit().map_err(mysql_err)?;
+                return Ok(false);
+            }
+        };
+        let mut task = match select_task_for_update(
+            &mut tx,
+            &deferral.job_id,
+            deferral.run_id,
+            &deferral.task_id,
+        )? {
+            Some(task) => task,
+            None => {
+                tx.commit().map_err(mysql_err)?;
+                return Ok(false);
+            }
+        };
+        if task.attempt_id != deferral.attempt_id
+            || task.worker_id != deferral.worker_id
+            || task.worker_session_id != deferral.worker_session_id
+            || task.state != TransferTaskState::Running
+        {
+            tx.commit().map_err(mysql_err)?;
+            return Ok(false);
+        }
+        let previous_progress = task.progress.clone();
+        task.progress = deferral.progress.clone();
+        task.stale_deadline_at = deferral.stale_deadline_at;
+        task.updated_at = deferral.now_ms;
+        // A deferral keeps the attempt's `last_report_at` and result intact.
+        exec_update_task_with_result(&mut tx, &task, None)?;
+        apply_task_report_progress(
+            &mut job.summary,
+            &previous_progress,
+            &task.progress,
+            deferral.now_ms,
+        );
+        job.updated_at = deferral.now_ms;
         exec_update_job(&mut tx, &job)?;
         tx.commit().map_err(mysql_err)?;
         Ok(true)
