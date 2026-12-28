@@ -41,8 +41,6 @@ mod compio_server;
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
 mod compio_shard;
 
-// Part of it is wired in by the next change, which sends what is staged.
-#[allow(dead_code)]
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
 mod compio_splice;
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
