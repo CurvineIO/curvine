@@ -16,12 +16,13 @@
 
 use bytes::BytesMut;
 use compio::buf::{BufResult, IntoInner, IoBuf, IoBufMut};
-use compio::driver::op::{BufResultExt, ReadAt};
+use compio::driver::op::{BufResultExt, ReadAt, Splice, SpliceFlags};
 use compio::driver::SharedFd;
 use compio::io::{AsyncReadAt, AsyncReadAtExt};
 use curvine_io::{IOError, IOResult};
 use std::cell::Cell;
 use std::fs::File;
+use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
 
 thread_local!(static READS_IN_FLIGHT: Cell<usize> = const { Cell::new(0) });
@@ -89,6 +90,27 @@ impl CompioLocalFile {
             Ok(()) => Ok(buffer.into_inner()),
             Err(error) => Err(IOError::with_msg(error, "Compio file read")),
         }
+    }
+
+    /// Move up to `len` bytes starting at `offset` into a pipe, by reference to
+    /// the page cache. Returns how many were moved, 0 at the end of the file.
+    /// It uses no memory of this process, so `reads_in_flight` leaves it out.
+    pub(super) async fn splice_to(
+        &self,
+        pipe: SharedFd<File>,
+        offset: u64,
+        len: usize,
+    ) -> io::Result<usize> {
+        let offset = i64::try_from(offset).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let splice = Splice::new(
+            self.fd.clone(),
+            offset,
+            pipe,
+            -1,
+            len,
+            SpliceFlags::NONBLOCK,
+        );
+        compio::runtime::submit(splice).await.0
     }
 }
 
