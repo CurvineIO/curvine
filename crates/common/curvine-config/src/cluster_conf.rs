@@ -559,6 +559,7 @@ mod tests {
             max_frame_size: 8 * 1024 * 1024,
             max_read_ops_per_shard: 32,
             max_read_bytes_per_shard: "64MB".to_string(),
+            splice_read: true,
         };
 
         let encoded = toml::to_string(&conf).unwrap();
@@ -568,6 +569,16 @@ mod tests {
         let server = decoded.worker_server_conf();
         assert_eq!(server.network_backend, NetworkBackend::Compio);
         assert_eq!(server.compio, conf.worker.compio);
+    }
+
+    #[test]
+    fn compio_splice_read_is_opt_in_and_independent_from_enable_splice() {
+        let conf = |raw: &str| toml::from_str::<ClusterConf>(raw).unwrap().worker;
+
+        let both = conf("[worker]\nenable_splice = true\n[worker.compio]\nsplice_read = true\n");
+        assert!(both.enable_splice && both.compio.splice_read);
+        let legacy_only = conf("[worker]\nenable_splice = true\n");
+        assert!(legacy_only.enable_splice && !legacy_only.compio.splice_read);
     }
 
     #[test]

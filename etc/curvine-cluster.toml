@@ -329,6 +329,11 @@ log = { level = "info", log_dir = "logs", file_name = "worker.log" }
 # Not counted: with block_checksum_verify, each open block reader can also keep
 # the rest of its last checksum chunk, under 64KB by default.
 # max_read_bytes_per_shard = "256MB" # read buffers held until sent; 32MB to 4095MB
+# Send block reads from the page cache to the socket with splice, without a copy
+# through the Worker. Independent of worker.enable_splice. It costs more CPU than
+# a buffered read for small reads. Verified reads, reads into a sparse tail and
+# reads of about 1MB or more stay buffered.
+# splice_read = false
 
 # Customer service configuration.
 # [job.adaptive_concurrency]
