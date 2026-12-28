@@ -19,8 +19,8 @@ use crate::block::{
 };
 use crate::file::FsContext;
 use curvine_config::ClientConf;
+use curvine_core_error::try_option_ref;
 use curvine_core_error::ErrorExt;
-use curvine_core_error::{try_option_ref, CommonResult};
 use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_fs_api::Path;
@@ -253,7 +253,7 @@ impl BlockClient {
         req_id: i64,
         seq_id: i32,
         header: Option<DataHeaderProto>,
-    ) -> CommonResult<()> {
+    ) -> FsResult<()> {
         self.rpc(Self::data_frame(buf, req_id, seq_id, header))
             .await?;
         Ok(())
@@ -301,7 +301,7 @@ impl BlockClient {
         Ok(())
     }
 
-    pub async fn write_flush(&self, pos: i64, req_id: i64, seq_id: i32) -> CommonResult<()> {
+    pub async fn write_flush(&self, pos: i64, req_id: i64, seq_id: i32) -> FsResult<()> {
         let header = DataHeaderProto {
             offset: pos,
             flush: true,
@@ -518,7 +518,7 @@ impl BlockClient {
         files: &[(&Path, &str)],
         req_id: i64,
         seq_id: i32,
-    ) -> CommonResult<()> {
+    ) -> FsResult<()> {
         let file_data: Vec<_> = files
             .iter()
             .map(|(path, content)| FileWriteData {

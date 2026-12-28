@@ -47,6 +47,7 @@ pub struct NodeCommand {
     /// node list with port (format: hostname:port), comma separated for multiple nodes
     #[arg(
         last = true,
+        value_delimiter = ',',
         required_if_eq("add_decommission", "true"),
         required_if_eq("remove_decommission", "true")
     )]
@@ -154,10 +155,19 @@ impl NodeCommand {
         Ok(())
     }
 
-    // Extract hostnames from node addresses (hostname:port format)
-    fn extract_hostnames(&self, nodes: &[String]) -> Vec<String> {
+    fn normalized_nodes(nodes: &[String]) -> Vec<&str> {
         nodes
             .iter()
+            .flat_map(|node| node.split(','))
+            .map(str::trim)
+            .filter(|node| !node.is_empty())
+            .collect()
+    }
+
+    // Extract hostnames from node addresses (hostname:port format)
+    fn extract_hostnames(&self, nodes: &[String]) -> Vec<String> {
+        Self::normalized_nodes(nodes)
+            .into_iter()
             .map(|node| {
                 // Split by ':' and take the first part (hostname)
                 node.split(':').next().unwrap_or(node).to_string()
@@ -239,14 +249,14 @@ impl NodeCommand {
         }
 
         // Keyed by hostname, so a host requested twice is reported once.
-        let requested: BTreeMap<&str, &String> = requested_nodes
-            .iter()
+        let requested: BTreeMap<&str, &str> = Self::normalized_nodes(requested_nodes)
+            .into_iter()
             .map(|node| (node.split(':').next().unwrap_or(node), node))
             .collect();
         outcome.failed = requested
             .into_iter()
             .filter(|(host, _)| !answered.contains(host))
-            .map(|(_, node)| node.clone())
+            .map(|(_, node)| node.to_string())
             .collect();
 
         outcome
@@ -260,6 +270,9 @@ impl NodeCommand {
     ) -> CommonResult<()> {
         // Extract hostname from hostname:port format
         let worker_hostnames = self.extract_hostnames(&self.nodes);
+        if worker_hostnames.is_empty() {
+            return err_box!("At least one worker node must be specified");
+        }
         let workers = worker_hostnames.join(",");
 
         // Call add-dcm API
@@ -283,6 +296,9 @@ impl NodeCommand {
     ) -> CommonResult<()> {
         // Extract hostname from hostname:port format
         let worker_hostnames = self.extract_hostnames(&self.nodes);
+        if worker_hostnames.is_empty() {
+            return err_box!("At least one worker node must be specified");
+        }
         let workers = worker_hostnames.join(",");
 
         // Call remove-dcm API
@@ -445,6 +461,67 @@ mod tests {
         assert_eq!(outcome.successful, strings(&["host-a:8997"]));
         assert!(outcome.unregistered.is_empty());
         assert_eq!(outcome.failed, strings(&["host-b:8997"]));
+    }
+
+    #[test]
+    fn parses_comma_and_space_separated_nodes() {
+        let comma = NodeCommand::try_parse_from([
+            "node",
+            "--add-decommission",
+            "--",
+            "host-a:8997,host-b:8997",
+        ])
+        .unwrap();
+        assert_eq!(
+            comma.extract_hostnames(&comma.nodes),
+            strings(&["host-a", "host-b"])
+        );
+
+        let comma_space = NodeCommand::try_parse_from([
+            "node",
+            "--remove-decommission",
+            "--",
+            "host-a:8997,",
+            "host-b:8997",
+        ])
+        .unwrap();
+        assert_eq!(
+            comma_space.extract_hostnames(&comma_space.nodes),
+            strings(&["host-a", "host-b"])
+        );
+
+        let space = NodeCommand::try_parse_from([
+            "node",
+            "--add-decommission",
+            "--",
+            "host-a:8997",
+            "host-b:8997",
+        ])
+        .unwrap();
+        assert_eq!(
+            space.extract_hostnames(&space.nodes),
+            strings(&["host-a", "host-b"])
+        );
+    }
+
+    #[test]
+    fn classify_decommission_results_handles_comma_separated_entries() {
+        let partial = NodeCommand::classify_decommission_results(
+            &strings(&["1,host-a:8997,Decommission"]),
+            &strings(&["host-a:8997,host-b:8997"]),
+        );
+        assert_eq!(partial.successful, strings(&["host-a:8997"]));
+        assert_eq!(partial.failed, strings(&["host-b:8997"]));
+
+        let no_ports = NodeCommand::classify_decommission_results(
+            &strings(&["1,host-a:8997,Decommission", "2,host-b:8997,Decommission"]),
+            &strings(&["host-a,host-b"]),
+        );
+        assert_eq!(
+            no_ports.successful,
+            strings(&["host-a:8997", "host-b:8997"])
+        );
+        assert!(no_ports.failed.is_empty());
     }
 
     fn worker_with_component_info(version: &str) -> serde_json::Value {

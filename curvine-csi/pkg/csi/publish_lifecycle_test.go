@@ -1430,6 +1430,108 @@ func TestNodePublishRejectsRestageThatPreservesStageToken(t *testing.T) {
 	}
 }
 
+func TestNodePublishPromotesReadyMountAfterColdProcessAdoption(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv(EnvCSILockDir, root)
+	t.Setenv(EnvFuseStagingBaseDir, root)
+	const (
+		master = "m1:8995"
+		fsPath = "/data"
+	)
+	const (
+		adoptedPID          = 4242
+		persistedGeneration = uint64(1) << 62
+	)
+	clusterID := GenerateClusterID(master)
+	mnt := ComputeFuseMntPath(GenerateMountKeyWithFuseParams(master, fsPath, nil))
+	ownerVolume := GenerateVolumeHandle(master, fsPath, "pvc-owner-cold-adopt")
+	pendingVolume := GenerateVolumeHandle(master, fsPath, "pvc-pending-cold-adopt")
+
+	previous := newTestMountState(t)
+	if err := previous.AddMount(&MountInfo{
+		MntPath:           mnt,
+		ClusterID:         clusterID,
+		FSPath:            fsPath,
+		MasterAddrs:       master,
+		FusePID:           adoptedPID,
+		RefCount:          1,
+		Volumes:           []string{ownerVolume},
+		runtimeGeneration: persistedGeneration,
+	}); err != nil {
+		t.Fatalf("AddMount: %v", err)
+	}
+
+	cold := newTestMountStateFrom(t, previous.client)
+	loaded, ok := cold.GetMount(mnt, clusterID)
+	if !ok || loaded.FusePID != adoptedPID || loaded.runtimeGeneration != persistedGeneration {
+		t.Fatalf("cold-loaded mount = %+v ok=%v, want PID %d generation %d",
+			loaded, ok, adoptedPID, persistedGeneration)
+	}
+
+	fm := newSeamFuseManager(cold)
+	fm.processAliveFn = func(pid int) bool { return pid == adoptedPID }
+	fm.listFuseProcsFn = func(path string) []fuseProcInfo {
+		if path != mnt {
+			return nil
+		}
+		return []fuseProcInfo{{PID: adoptedPID, StartTime: "4242"}}
+	}
+	fm.mountedInTable = func(string) (bool, error) { return true, nil }
+	fm.probeMountRootFn = func(string) error { return nil }
+	fm.spawnFuseFn = func(context.Context, fuseSpawnRequest) (*FuseProcess, error) {
+		return nil, errors.New("cold ready mount must not restage")
+	}
+
+	existingDir := t.TempDir()
+	var bindCalls atomic.Int32
+	n := &nodeService{
+		mountState:  cold,
+		fuseManager: fm,
+		publishOps:  newTestPublishOps(t),
+		statPathFn:  func(string) (os.FileInfo, error) { return os.Stat(existingDir) },
+		targetBindMatchesFn: func(string, string, string, bool) (bool, error) {
+			return false, nil
+		},
+		mountedInTable: func(string) (bool, error) { return false, nil },
+		lazyUnmount:    func(string) error { return nil },
+		mkdirAllFn:     func(path string, perm os.FileMode) error { return os.MkdirAll(path, perm) },
+		bindMountFn: func(context.Context, string, string, bool) error {
+			bindCalls.Add(1)
+			return nil
+		},
+	}
+
+	target := filepath.Join(t.TempDir(), "target")
+	if _, err := n.NodePublishVolume(context.Background(), publishRequest(
+		pendingVolume, target,
+		map[string]string{"master-addrs": master, "fs-path": fsPath, "curvine-path": "/data/pending"},
+	)); err != nil {
+		t.Fatalf("NodePublishVolume after cold adoption: %v", err)
+	}
+
+	adopted, ok := fm.GetFuseProcess(mnt, clusterID)
+	if !ok || adopted.PID != adoptedPID || !adopted.adopted {
+		t.Fatalf("adopted process = %+v ok=%v, want adopted PID %d", adopted, ok, adoptedPID)
+	}
+	if adopted.generation == persistedGeneration {
+		t.Fatalf("adopted process reused persisted generation %d", persistedGeneration)
+	}
+	if got := bindCalls.Load(); got != 1 {
+		t.Fatalf("bind calls = %d, want 1", got)
+	}
+	mount, ok := cold.GetMount(mnt, clusterID)
+	if !ok {
+		t.Fatal("shared mount disappeared after cold-adopt publish")
+	}
+	if mount.runtimeGeneration != persistedGeneration {
+		t.Fatalf("runtime generation = %d, want persisted %d", mount.runtimeGeneration, persistedGeneration)
+	}
+	if mount.RefCount != 2 || !containsVolume(mount.Volumes, ownerVolume) ||
+		!containsVolume(mount.Volumes, pendingVolume) || containsVolume(mount.StageVolumes, pendingVolume) {
+		t.Fatalf("promoted mount state = %+v, want %s and %s published", mount, ownerVolume, pendingVolume)
+	}
+}
+
 func TestNodePublishRollsBackTargetOnBindError(t *testing.T) {
 	const (
 		volume = "vol-bind-error-rollback"
@@ -1871,5 +1973,94 @@ func TestNodePublishImplicitStageCarriesTokenAcrossRestage(t *testing.T) {
 	}
 	if !containsVolume(mount.StageVolumes, volume) || mount.stageOwnershipToken(volume) != tokenAfter {
 		t.Fatalf("restaged reference changed: %+v, want token %d", mount, tokenAfter)
+	}
+}
+
+func TestNodePublishImplicitStageRollsBackOnSpawnFailure(t *testing.T) {
+	const (
+		master = "m1:8995"
+		fsPath = "/data"
+		volume = "opaque-implicit-stage-spawn-failure"
+	)
+	ms := newTestMountState(t)
+	t.Setenv(EnvFuseStagingBaseDir, t.TempDir())
+	useFakeFuseBinary(t)
+	fm := newSeamFuseManager(ms)
+	fm.spawnFuseFn = func(context.Context, fuseSpawnRequest) (*FuseProcess, error) {
+		return nil, errors.New("forced spawn failure")
+	}
+	n := &nodeService{
+		publishOps:  newTestPublishOps(t),
+		mountState:  ms,
+		fuseManager: fm,
+	}
+	mnt := ComputeFuseMntPath(GenerateMountKeyWithFuseParams(master, fsPath, nil))
+	clusterID := GenerateClusterID(master)
+	target := filepath.Join(t.TempDir(), "target")
+
+	_, err := n.NodePublishVolume(context.Background(), publishRequest(
+		volume, target,
+		map[string]string{"master-addrs": master, "fs-path": fsPath, "curvine-path": "/data/pending"},
+	))
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("NodePublishVolume error code = %v, want Unavailable (err=%v)", status.Code(err), err)
+	}
+	if mount, ok := ms.GetMount(mnt, clusterID); ok {
+		t.Fatalf("failed implicit stage publish left mount state behind: %+v", mount)
+	}
+	if process, ok := fm.GetFuseProcess(mnt, clusterID); ok {
+		t.Fatalf("failed implicit stage publish left FUSE process behind: %+v", process)
+	}
+}
+
+func TestNodePublishImplicitStageRollsBackAfterMountNotReady(t *testing.T) {
+	const (
+		master = "m1:8995"
+		fsPath = "/data"
+		volume = "opaque-implicit-stage-post-ready-failure"
+	)
+	ms := newTestMountState(t)
+	t.Setenv(EnvFuseStagingBaseDir, t.TempDir())
+	useFakeFuseBinary(t)
+	clusterID := GenerateClusterID(master)
+	mnt := ComputeFuseMntPath(GenerateMountKeyWithFuseParams(master, fsPath, nil))
+
+	fm := newSeamFuseManager(ms)
+	var spawned atomic.Bool
+	fm.mountedInTable = func(string) (bool, error) { return spawned.Load(), nil }
+	fm.processAliveFn = func(pid int) bool { return spawned.Load() && pid == 222 }
+	fm.spawnFuseFn = func(_ context.Context, req fuseSpawnRequest) (*FuseProcess, error) {
+		spawned.Store(true)
+		return &FuseProcess{
+			MntPath:     req.MntPath,
+			ClusterID:   req.ClusterID,
+			MasterAddrs: req.MasterAddrs,
+			FSPath:      req.FSPath,
+			PID:         222,
+			StartTime:   "222",
+		}, nil
+	}
+	n := &nodeService{
+		publishOps:  newTestPublishOps(t),
+		mountState:  ms,
+		fuseManager: fm,
+		statPathFn: func(string) (os.FileInfo, error) {
+			return nil, errors.New("forced stat failure")
+		},
+	}
+	target := filepath.Join(t.TempDir(), "target")
+
+	_, err := n.NodePublishVolume(context.Background(), publishRequest(
+		volume, target,
+		map[string]string{"master-addrs": master, "fs-path": fsPath, "curvine-path": "/data/pending"},
+	))
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("NodePublishVolume error code = %v, want Unavailable (err=%v)", status.Code(err), err)
+	}
+	if mount, ok := ms.GetMount(mnt, clusterID); ok {
+		t.Fatalf("failed publish left implicit stage ownership behind: %+v", mount)
+	}
+	if process, ok := fm.GetFuseProcess(mnt, clusterID); ok {
+		t.Fatalf("failed publish left FUSE process behind: %+v", process)
 	}
 }

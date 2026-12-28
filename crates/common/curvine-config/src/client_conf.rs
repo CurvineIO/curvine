@@ -223,10 +223,30 @@ pub struct ClientConf {
     #[client_cli]
     pub drop_cache_len_str: String,
 
-    // Worker blacklist survival time, in milliseconds.
+    // How long a worker whose circuit breaker tripped stays excluded from block
+    // allocation, in milliseconds. After it elapses the worker is half-open: it
+    // can be allocated again as a probe, and any counted failure re-opens it.
     #[serde(alias = "failed_worker_ttl")]
     #[client_cli]
     pub failed_worker_ttl_ms: u64,
+
+    // Consecutive transient worker errors (timeouts, resets, unclassified
+    // errors) that trip the worker circuit breaker. Hard errors such as
+    // connection refused or disk full trip it immediately. 0 is treated as 1.
+    #[client_cli]
+    pub failed_worker_transient_threshold: usize,
+
+    // Transient errors further apart than this window, in milliseconds, do not
+    // add up toward `failed_worker_transient_threshold`. 0 disables the decay.
+    #[client_cli]
+    pub failed_worker_failure_window_ms: u64,
+
+    // How many times a writer asks the master for replacement workers when a
+    // replica of a freshly allocated, still empty block fails to open. The
+    // writer degrades to the surviving replicas once the attempts run out.
+    // 0 disables replacement (degrade at once).
+    #[client_cli]
+    pub write_replace_worker_attempts: u32,
 
     // Whether to enable the unified file system
     #[client_cli]
@@ -349,11 +369,18 @@ pub struct ClientConf {
 impl ClientConf {
     pub const LONG_READ_THRESHOLD_LEN: i64 = 256 * 1024;
 
+    /// Upper bound on worker-side OS readahead (`ReadHandler::MAX_READ_AHEAD`).
+    pub const MAX_READ_AHEAD: i64 = 16 * 1024 * 1024;
+
     pub const DEFAULT_FILE_SYSTEM_UMASK: u32 = 0o22;
 
     pub const DEFAULT_FILE_SYSTEM_MODE: u32 = 0o777;
 
     pub const DEFAULT_CLEAN_TASK_INTERVAL_MS: u64 = 60 * 1000;
+
+    pub const DEFAULT_FAILED_WORKER_TRANSIENT_THRESHOLD: usize = 3;
+
+    pub const DEFAULT_FAILED_WORKER_FAILURE_WINDOW_MS: u64 = 60 * 1000;
 
     /// Default client session heartbeat cadence: `master.client_session_timeout`
     /// defaults to 60s, i.e. 5 missed heartbeats before a session expires.
@@ -442,7 +469,9 @@ impl ClientConf {
         self.drop_cache_len = ByteUnit::from_str(&self.drop_cache_len_str)?.as_byte() as i64;
         let read_ahead_len = ByteUnit::from_str(&self.read_ahead_len_str)?.as_byte() as i64;
         self.read_ahead_len = if read_ahead_len <= 0 {
-            (self.read_chunk_num * self.read_chunk_size) as i64
+            self.read_chunk_num
+                .saturating_mul(self.read_chunk_size)
+                .min(Self::MAX_READ_AHEAD as usize) as i64
         } else {
             read_ahead_len
         };
@@ -582,6 +611,9 @@ impl Default for ClientConf {
             drop_cache_len_str: "1MB".to_string(),
 
             failed_worker_ttl_ms: 10 * 60 * 1000,
+            failed_worker_transient_threshold: Self::DEFAULT_FAILED_WORKER_TRANSIENT_THRESHOLD,
+            failed_worker_failure_window_ms: Self::DEFAULT_FAILED_WORKER_FAILURE_WINDOW_MS,
+            write_replace_worker_attempts: 2,
 
             enable_unified_fs: true,
             enable_rust_read_ufs: true,
@@ -757,5 +789,31 @@ mod tests {
             conf.data_timeout(),
             Duration::from_millis(ClientConf::DEFAULT_DATA_TIMEOUT_MS)
         );
+    }
+
+    #[test]
+    fn derived_read_ahead_len_is_clamped_to_max_read_ahead() {
+        let mut conf = ClientConf {
+            read_chunk_size_str: "4MB".to_string(),
+            read_chunk_num: 8,
+            ..Default::default()
+        };
+        conf.init().unwrap();
+        assert_eq!(conf.read_ahead_len, ClientConf::MAX_READ_AHEAD);
+        assert!(conf.enable_read_ahead);
+    }
+
+    #[test]
+    fn derived_read_ahead_len_keeps_smaller_values_and_explicit_overrides() {
+        let mut default_conf = ClientConf::default();
+        default_conf.init().unwrap();
+        assert_eq!(default_conf.read_ahead_len, 1024 * 1024);
+
+        let mut explicit_conf = ClientConf {
+            read_ahead_len_str: "32MB".to_string(),
+            ..Default::default()
+        };
+        explicit_conf.init().unwrap();
+        assert_eq!(explicit_conf.read_ahead_len, 32 * 1024 * 1024);
     }
 }

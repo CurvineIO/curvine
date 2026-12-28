@@ -93,6 +93,10 @@ pub struct FilesystemConf {
 
     #[serde(alias = "failed_worker_ttl")]
     pub failed_worker_ttl_ms: u64,
+    // Unset keeps the ClientConf default (see ClientConf). Optional because the
+    // derived Default would otherwise turn a missing key into 0.
+    pub failed_worker_transient_threshold: Option<usize>,
+    pub failed_worker_failure_window_ms: Option<u64>,
 
     pub enable_unified_fs: bool,
     pub enable_rust_read_ufs: bool,
@@ -284,6 +288,12 @@ impl FilesystemConf {
             default_cache_ttl: self.default_cache_ttl,
 
             failed_worker_ttl_ms: self.failed_worker_ttl_ms,
+            failed_worker_transient_threshold: self
+                .failed_worker_transient_threshold
+                .unwrap_or(ClientConf::DEFAULT_FAILED_WORKER_TRANSIENT_THRESHOLD),
+            failed_worker_failure_window_ms: self
+                .failed_worker_failure_window_ms
+                .unwrap_or(ClientConf::DEFAULT_FAILED_WORKER_FAILURE_WINDOW_MS),
 
             enable_unified_fs: self.enable_unified_fs,
             enable_rust_read_ufs: self.enable_rust_read_ufs,
@@ -356,6 +366,27 @@ mod tests {
 
         conf.skip_trash = true;
         assert!(conf.into_cluster_conf().unwrap().client.skip_trash);
+    }
+
+    #[test]
+    fn failed_worker_breaker_keys_default_to_client_conf_and_can_be_set() {
+        let conf = FilesystemConf::with_master_addrs(["master-0:8995"]).unwrap();
+        let client = conf.clone().into_cluster_conf().unwrap().client;
+        assert_eq!(
+            client.failed_worker_transient_threshold,
+            ClientConf::DEFAULT_FAILED_WORKER_TRANSIENT_THRESHOLD
+        );
+        assert_eq!(
+            client.failed_worker_failure_window_ms,
+            ClientConf::DEFAULT_FAILED_WORKER_FAILURE_WINDOW_MS
+        );
+
+        let mut conf = conf;
+        conf.failed_worker_transient_threshold = Some(5);
+        conf.failed_worker_failure_window_ms = Some(1_000);
+        let client = conf.into_cluster_conf().unwrap().client;
+        assert_eq!(client.failed_worker_transient_threshold, 5);
+        assert_eq!(client.failed_worker_failure_window_ms, 1_000);
     }
 
     #[test]

@@ -15,9 +15,9 @@
 use curvine_error::FsResult;
 use curvine_model::{
     transfer_failure_is_retryable, StaleTaskAttempt, TaskAttemptStart, TransferJobRecord,
-    TransferLease, TransferListFilter, TransferPlanningProgress, TransferStateUpdate,
-    TransferTaskRecord, TransferTaskReport, TransferTaskState, TransferTaskSummary,
-    TransferTenantSummary,
+    TransferLease, TransferListFilter, TransferPlanningProgress, TransferProgress,
+    TransferStateUpdate, TransferTaskRecord, TransferTaskReport, TransferTaskState,
+    TransferTaskSummary, TransferTenantSummary,
 };
 use curvine_runtime::common::LocalTime;
 use std::collections::HashSet;
@@ -30,6 +30,12 @@ pub(crate) const STORE_SCAN_PAGE: usize = 5_000;
 /// retryable rows must not walk its whole failed set in one call; the caller
 /// resumes the scan from the returned cursor on the next tick.
 pub(crate) const RETRY_REQUEUE_SCAN_PAGE: usize = 5_000;
+
+/// Task ids per `IN (...)` batch when marking stale attempts. Keeps the
+/// placeholder list bounded for backends with a bind-parameter limit; Postgres
+/// passes the whole slice as one array parameter (`= any($3)`) and needs no
+/// batching.
+pub(crate) const STALE_TASK_ID_BATCH: usize = 256;
 
 /// Whether a failed task holds partial data, failed for a reason another
 /// attempt can clear, and still has retries left.
@@ -271,6 +277,10 @@ pub trait TransferStore: Send + Sync + 'static {
         limit: usize,
     ) -> FsResult<Vec<TransferTaskRecord>>;
 
+    /// Mark the given attempts stale when they are still Running and their
+    /// stale deadline has passed. The caller passes only the task ids whose
+    /// worker probe confirmed the attempt is no longer alive, so a task that
+    /// merely has not been probed yet is never marked stale by mistake.
     fn mark_stale_attempts(
         &self,
         job_id: &str,
@@ -278,7 +288,7 @@ pub trait TransferStore: Send + Sync + 'static {
         owner: &str,
         lease_epoch: u64,
         now_ms: i64,
-        limit: usize,
+        task_ids: &[String],
     ) -> FsResult<Vec<StaleTaskAttempt>>;
 
     fn list_stale_running_tasks(
@@ -485,6 +495,13 @@ pub trait TransferStore: Send + Sync + 'static {
     /// A report without a result leaves that attempt's stored result unchanged.
     fn update_task_report(&self, report: TransferTaskReport) -> FsResult<bool>;
 
+    /// Defer a stale attempt without treating the write as a worker report:
+    /// update the matching `Running` attempt's progress and stale deadline while
+    /// preserving `last_report_at`, so repeated probe failures stay bounded from
+    /// the last accepted report or successful probe. Returns false when the
+    /// attempt no longer matches a `Running` task.
+    fn defer_stale_task(&self, deferral: StaleTaskDeferral) -> FsResult<bool>;
+
     /// Start the attempts of one dispatch batch; `result[i]` answers `starts[i]`
     /// exactly as `start_task_attempt` would, applied in order. A start that
     /// fails or cannot happen does not keep the others from starting, so the
@@ -520,6 +537,21 @@ pub trait TransferStore: Send + Sync + 'static {
             .map(|report| self.update_task_report(report))
             .collect()
     }
+}
+
+/// A stale-probe deferral: keep the attempt `Running`, refresh its progress
+/// message and stale deadline, and preserve `last_report_at`.
+#[derive(Clone, Debug)]
+pub struct StaleTaskDeferral {
+    pub job_id: String,
+    pub run_id: u64,
+    pub task_id: String,
+    pub attempt_id: u64,
+    pub worker_id: u32,
+    pub worker_session_id: String,
+    pub progress: TransferProgress,
+    pub stale_deadline_at: i64,
+    pub now_ms: i64,
 }
 
 pub struct TransferRequeueUpdate {
