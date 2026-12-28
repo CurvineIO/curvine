@@ -362,6 +362,12 @@ enable_fair_scheduling = false
 # The worker's queued-task heartbeat cadence is `[job] task_report_interval`.
 # Default: 120s.
 # lease_timeout = "120s"
+# Number of stale windows (`task_stale_timeout`) since the last accepted
+# report or successful probe after which repeated probe failures confirm the
+# attempt stale. Effective grace is `(task_probe_max_windows - 1) *
+# task_stale_timeout`; 1 confirms on the first failed probe.
+# Must be greater than 0. Default: 3.
+# task_probe_max_windows = 3
 # Transfer always runs: embedded inside the master by default. Set
 # `mode = "standalone"` plus at least one `endpoints` entry to run it as its own
 # service, which then owns its RPC/Web ports and log file instead of reusing
