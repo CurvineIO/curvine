@@ -210,6 +210,7 @@ impl MasterHandler {
             | RpcCode::Link
             | RpcCode::ResizeFile
             | RpcCode::AssignWorker
+            | RpcCode::RequestReplacementWorker
             | RpcCode::SetLock
             | RpcCode::Mount
             | RpcCode::BindMount
@@ -1654,6 +1655,25 @@ impl MasterHandler {
         ctx.response(rep_header)
     }
 
+    /// Replaces the failed replicas of a fresh, still empty block (#2966).
+    pub fn request_replacement_worker(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
+        let header: RequestReplacementWorkerRequest = ctx.parse_header()?;
+        ctx.set_audit(Some(header.path.to_string()), None);
+
+        let block = self.fs.replace_block_workers(
+            &header.path,
+            header.inode_id,
+            header.block_id,
+            header.failed_workers,
+            ProtoUtils::client_address_from_pb(header.client_address),
+            header.exclude_workers,
+        )?;
+        let rep_header = RequestReplacementWorkerResponse {
+            block: ProtoUtils::located_block_to_pb(block),
+        };
+        ctx.response(rep_header)
+    }
+
     pub fn get_lock(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let header: GetLockRequest = ctx.parse_header()?;
         let lock = ProtoUtils::file_lock_from_pb(header.lock);
@@ -1936,6 +1956,7 @@ impl MessageHandler for MasterHandler {
                 RpcCode::Link => self.link_retry_check(ctx),
                 RpcCode::ResizeFile => self.resize_file(ctx),
                 RpcCode::AssignWorker => self.assign_worker(ctx),
+                RpcCode::RequestReplacementWorker => self.request_replacement_worker(ctx),
                 RpcCode::GetLock => self.get_lock(ctx),
                 RpcCode::SetLock => self.set_lock(ctx),
 
@@ -2969,6 +2990,74 @@ mod tests {
         let master = Master::with_conf(conf).expect("test master must build");
         let handler = master.service().get_message_handler(None);
         (master, handler)
+    }
+
+    #[test]
+    fn request_replacement_worker_returns_the_new_replica_set() {
+        use curvine_model::{ClientAddress, CreateFileOptsBuilder};
+
+        let (_master, handler) = test_rpc_handler(&Utils::rand_str(6));
+        handler
+            .fs
+            .master_monitor
+            .set_role_for_test(curvine_raft::raft::RoleState::Leader);
+        for worker_id in [1, 2, 3, 4] {
+            let mut worker = WorkerInfo::default();
+            worker.address.worker_id = worker_id;
+            worker.capacity = 1 << 40;
+            worker.available = 1 << 40;
+            handler.fs.add_test_worker(worker);
+        }
+        let path = "/handler-replace.log";
+        let opts = CreateFileOptsBuilder::new()
+            .create_parent(true)
+            .replicas(3)
+            .client_name("client-1".to_string())
+            .build();
+        let status = handler
+            .fs
+            .create_with_opts(path, opts, OpenFlags::new_create())
+            .unwrap();
+        let block = handler
+            .fs
+            .add_block(
+                path,
+                Some(status.id),
+                ClientAddress::default(),
+                vec![],
+                vec![],
+                0,
+                None,
+            )
+            .unwrap();
+        let ids: Vec<u32> = block.locs.iter().map(|w| w.worker_id).collect();
+        let failed = ids[0];
+
+        let req = RequestReplacementWorkerRequest {
+            block_id: block.block.id,
+            exclude_workers: vec![],
+            path: path.to_string(),
+            client_address: ProtoUtils::client_address_to_pb(ClientAddress::default()),
+            inode_id: Some(status.id),
+            failed_workers: vec![failed],
+        };
+        let msg = Builder::new_rpc(RpcCode::RequestReplacementWorker as i8)
+            .proto_header(req)
+            .build();
+        let mut ctx = RpcContext::new(&msg);
+        // A replica-set change is a namespace mutation: leader only.
+        assert!(MasterHandler::is_metadata_mutation(
+            &ctx,
+            RpcCode::RequestReplacementWorker
+        ));
+        let response = handler.request_replacement_worker(&mut ctx).unwrap();
+        let decoded: RequestReplacementWorkerResponse = response.parse_header().unwrap();
+        let located = ProtoUtils::located_block_from_pb(decoded.block);
+        let new_ids: Vec<u32> = located.locs.iter().map(|w| w.worker_id).collect();
+        assert_eq!(located.block.id, block.block.id);
+        assert_eq!(new_ids.len(), 3);
+        assert!(!new_ids.contains(&failed));
+        assert_eq!(&new_ids[..2], &ids[1..]);
     }
 
     #[test]
