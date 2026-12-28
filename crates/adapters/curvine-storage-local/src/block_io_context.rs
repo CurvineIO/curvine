@@ -16,7 +16,7 @@ use crate::{BlockChecksum, ChecksumBuilder};
 use bytes::{Bytes, BytesMut};
 use curvine_core_error::{err_box, try_err};
 use curvine_io::DataSlice;
-use curvine_io::{BlockIO, CacheManager, IOError, IOResult, LocalFile, ReadAheadTask};
+use curvine_io::{BlockIO, IOError, IOResult, LocalFile};
 
 fn absolute_offset(device_base: i64, block_off: i64) -> IOResult<i64> {
     device_base
@@ -454,19 +454,6 @@ impl BlockReadContext {
             device_offset: absolute_offset(self.device_base, start)? as u64,
             device_len: physical as usize,
         })
-    }
-
-    /// Start the OS read-ahead that `read_region` would have started.
-    pub fn read_ahead(
-        &self,
-        os_cache: &CacheManager,
-        read: &PositionalRead,
-        last_task: Option<ReadAheadTask>,
-    ) -> Option<ReadAheadTask> {
-        match self.device.as_local() {
-            Some(file) => file.read_ahead_at(os_cache, read.device_offset as i64, last_task),
-            None => last_task,
-        }
     }
 
     /// Complete a planned read with the `device_len` bytes read from the file:
