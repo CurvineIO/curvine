@@ -22,5 +22,5 @@ use curvine_core_error::CommonResult;
 
 #[test]
 fn compio_worker_verifies_checksums_on_the_shard() -> CommonResult<()> {
-    compio_read_common::run(true, true)
+    compio_read_common::run(true, true, false)
 }

@@ -45,6 +45,10 @@ pub struct WorkerMetrics {
     pub(crate) compio_splice_read_count: Counter,
     #[cfg(all(feature = "compio-net", target_os = "linux"))]
     pub(crate) compio_splice_read_fallbacks: Counter,
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    pub(crate) compio_linked_splice_read_count: Counter,
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    pub(crate) compio_linked_splice_read_failures: Counter,
     pub(crate) checksum_invalidated_count: Counter,
     pub(crate) truncated_invalidated_count: Counter,
     pub(crate) replication_bytes_total: Counter,
@@ -134,6 +138,16 @@ impl WorkerMetrics {
             compio_splice_read_fallbacks: m::new_counter(
                 "compio_splice_read_fallbacks",
                 "Reads that could be spliced and were read into a buffer instead",
+            )?,
+            #[cfg(all(feature = "compio-net", target_os = "linux"))]
+            compio_linked_splice_read_count: m::new_counter(
+                "compio_linked_splice_read_count",
+                "Reads sent by a linked pair of splices on a Compio shard",
+            )?,
+            #[cfg(all(feature = "compio-net", target_os = "linux"))]
+            compio_linked_splice_read_failures: m::new_counter(
+                "compio_linked_splice_read_failures",
+                "Linked splice reads that failed to send and closed their connection",
             )?,
             read_error_count: m::new_counter_vec(
                 "read_error_count",

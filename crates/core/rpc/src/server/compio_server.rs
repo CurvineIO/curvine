@@ -77,6 +77,8 @@ struct ConnectionSettings {
     splice_pipes: usize,
     /// Capacity of the pipes a shard keeps while they are not in use.
     idle_pipe_bytes: usize,
+    /// Whether spliced reads are submitted as linked pairs.
+    linked_splice: bool,
     stage_metrics: bool,
 }
 
@@ -106,6 +108,7 @@ pub(super) fn start<M: MessageHandler>(
             0
         },
         idle_pipe_bytes: idle_bytes_per_shard(conf.compio.shard_count()),
+        linked_splice: conf.compio.linked_splice_read,
         stage_metrics: conf.io_stage_metrics_enabled,
     };
     CompioShards::start(&conf.compio, move |stream, connection: Connection<M>| {
@@ -193,6 +196,7 @@ async fn serve_requests<M: MessageHandler>(
     });
     let io = CompioConnectionIo::new(reads)
         .with_splice(splice)
+        .with_linked_splice(settings.linked_splice)
         .with_metrics(ShardMetrics::new(
             settings.stage_metrics,
             shard.unwrap_or("0"),
@@ -791,6 +795,7 @@ mod tests {
             stall_limit: STALL_LIMIT,
             splice_pipes: 0,
             idle_pipe_bytes: 0,
+            linked_splice: false,
             stage_metrics: false,
         };
 
@@ -1676,6 +1681,7 @@ mod tests {
             stall_limit,
             splice_pipes: 2,
             idle_pipe_bytes: idle_bytes_per_shard(1),
+            linked_splice: false,
             stage_metrics: false,
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1876,6 +1882,7 @@ mod tests {
             stall_limit: STALL_LIMIT,
             splice_pipes: 2,
             idle_pipe_bytes: idle_bytes_per_shard(1),
+            linked_splice: false,
             stage_metrics: false,
         };
 
