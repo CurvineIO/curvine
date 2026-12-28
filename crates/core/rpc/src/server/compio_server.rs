@@ -950,6 +950,10 @@ mod tests {
     const LOCAL_FAIL: i8 = 12;
     const LOCAL_BIG: i8 = 13;
     const REFUSE_COMPLETION: i8 = 14;
+    /// Its response does not fit in the socket buffers.
+    const LOCAL_HUGE: i8 = 15;
+    /// A request with this payload makes `compio_abort_pending` fail.
+    const REFUSE_ABORT: &[u8] = b"refuse abort";
 
     #[derive(Default)]
     struct ShardProbe {
@@ -965,6 +969,7 @@ mod tests {
         requests: usize,
         pending: Option<i64>,
         refuse_completion: bool,
+        refuse_abort: bool,
     }
 
     struct ShardHandler(Arc<ShardProbe>);
@@ -988,6 +993,7 @@ mod tests {
             async move {
                 self.0.offered.fetch_add(1, Ordering::SeqCst);
                 state.requests += 1;
+                state.refuse_abort = msg.data.as_slice() == REFUSE_ABORT;
                 let response = match msg.code() {
                     LOCAL => {
                         let thread = thread::current();
@@ -1002,6 +1008,10 @@ mod tests {
                     LOCAL_BIG => {
                         state.pending = Some(msg.req_id());
                         let data = DataSlice::Buffer(BytesMut::zeroed(8 * 1024));
+                        msg.success_with_data(None, data)
+                    }
+                    LOCAL_HUGE => {
+                        let data = DataSlice::Buffer(BytesMut::zeroed(8 * 1024 * 1024));
                         msg.success_with_data(None, data)
                     }
                     REFUSE_COMPLETION => {
@@ -1025,6 +1035,9 @@ mod tests {
         fn compio_abort_pending(&self, error: &IOError, state: &mut ShardState) -> IOResult<()> {
             let aborted = (state.pending.take(), error.to_string());
             self.0.aborted.lock().unwrap().push(aborted);
+            if state.refuse_abort {
+                return Err(IOError::create("abort refused"));
+            }
             Ok(())
         }
     }
@@ -1212,5 +1225,45 @@ mod tests {
         assert!(call(&mut client, &request(REFUSE_COMPLETION, 1, b"")).is_success());
 
         assert_closed(&mut client);
+    }
+
+    #[test]
+    fn a_response_that_cannot_be_sent_is_completed_as_failed() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let server = ShardServer::start(compio_conf());
+        let mut client = server.connect();
+        send(&mut client, &request(LOCAL_HUGE, 1, b""));
+        // The response has started. Closing with the rest unread resets the
+        // connection while it is being written.
+        client.read_exact(&mut [0; 1]).unwrap();
+        drop(client);
+
+        let deadline = Instant::now() + WAIT;
+        while server.probe.completed.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "the request was not completed");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*server.probe.completed.lock().unwrap(), [false]);
+    }
+
+    #[test]
+    fn a_failed_abort_closes_the_connection() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let mut conf = compio_conf();
+        conf.compio.max_frame_size = 4096;
+        let server = ShardServer::start(conf);
+
+        // Aborted because the handler failed, and because its response is too
+        // large. No error response is sent in either case.
+        for code in [LOCAL_FAIL, LOCAL_BIG] {
+            let mut client = server.connect();
+            send(&mut client, &request(code, 1, REFUSE_ABORT));
+            assert_closed(&mut client);
+        }
+        assert_eq!(server.probe.aborted.lock().unwrap().len(), 2);
     }
 }
