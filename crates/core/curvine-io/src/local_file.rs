@@ -321,16 +321,6 @@ impl LocalFile {
         Ok(file)
     }
 
-    /// [`Self::read_ahead`] for a read at `pos` that does not move the cursor.
-    pub fn read_ahead_at(
-        &self,
-        os_cache: &CacheManager,
-        pos: i64,
-        last_task: Option<ReadAheadTask>,
-    ) -> Option<ReadAheadTask> {
-        os_cache.read_ahead(&self.inner, pos, self.len, last_task)
-    }
-
     pub fn read_ahead(
         &mut self,
         os_cache: &CacheManager,

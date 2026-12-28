@@ -270,7 +270,7 @@ impl ReadHandler {
         let read = file
             .plan_read(context.chunk_size)
             .inspect_err(|e| Self::record_read_error(self.metrics, context.dir_id, e))?;
-        self.last_task = file.read_ahead(&self.os_cache, &read, self.last_task.take());
+        // No read-ahead, unlike `read`: shard reads are meant for random access.
         Ok(read)
     }
 
