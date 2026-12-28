@@ -100,8 +100,11 @@ pub(super) fn start<M: MessageHandler>(
         read_ops: conf.compio.max_read_ops_per_shard,
         read_bytes: conf.compio.read_bytes()?,
         stall_limit: STALL_LIMIT,
-        // Off until there is a setting for it.
-        splice_pipes: 0,
+        splice_pipes: if conf.compio.splice_read {
+            conf.compio.max_read_ops_per_shard
+        } else {
+            0
+        },
         idle_pipe_bytes: idle_bytes_per_shard(conf.compio.shard_count()),
         stage_metrics: conf.io_stage_metrics_enabled,
     };
