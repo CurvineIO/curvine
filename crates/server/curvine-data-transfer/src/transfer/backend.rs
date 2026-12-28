@@ -29,8 +29,9 @@ use crate::transfer::MysqlTransferStore;
 #[cfg(feature = "transfer-store-sqlite")]
 use crate::transfer::SqliteTransferStore;
 use crate::transfer::{
-    FailedRequeuePage, FailedTaskScan, MemoryTransferStore, TransferMetrics, TransferPlanBatch,
-    TransferPlannedTasks, TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate,
+    FailedRequeuePage, FailedTaskScan, MemoryTransferStore, StaleTaskDeferral, TransferMetrics,
+    TransferPlanBatch, TransferPlannedTasks, TransferRequeueUpdate, TransferStore,
+    TransferTaskStateUpdate,
 };
 
 pub enum TransferStoreBackend {
@@ -837,6 +838,18 @@ impl TransferStore for TransferStoreBackend {
             Self::Mysql(store) => store.update_task_report(report),
             #[cfg(feature = "transfer-store-postgres")]
             Self::Postgres(store) => store.update_task_report(report),
+        })
+    }
+
+    fn defer_stale_task(&self, deferral: StaleTaskDeferral) -> FsResult<bool> {
+        self.record_store_operation("defer_stale_task", || match self {
+            Self::Memory(store) => store.defer_stale_task(deferral),
+            #[cfg(feature = "transfer-store-sqlite")]
+            Self::Sqlite(store) => store.defer_stale_task(deferral),
+            #[cfg(feature = "transfer-store-mysql")]
+            Self::Mysql(store) => store.defer_stale_task(deferral),
+            #[cfg(feature = "transfer-store-postgres")]
+            Self::Postgres(store) => store.defer_stale_task(deferral),
         })
     }
 

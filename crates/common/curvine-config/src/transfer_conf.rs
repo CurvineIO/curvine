@@ -103,6 +103,13 @@ pub struct TransferConf {
     pub ufs_max_concurrency_per_endpoint: usize,
     #[serde(default = "TransferConf::default_task_max_retries")]
     pub task_max_retries: usize,
+    /// Number of stale windows (`task_stale_timeout`) since the task's last
+    /// accepted report or successful probe after which repeated probe failures
+    /// confirm the attempt stale instead of deferring it again. The effective
+    /// grace is `(task_probe_max_windows - 1) * task_stale_timeout`; `1`
+    /// confirms on the first failed probe. Must be greater than 0.
+    #[serde(default = "TransferConf::default_task_probe_max_windows")]
+    pub task_probe_max_windows: usize,
 
     #[serde(skip)]
     pub task_report_interval: Duration,
@@ -164,6 +171,7 @@ impl TransferConf {
     pub const DEFAULT_MAX_TASKS_PER_TRANSFER: usize = 100_000;
     pub const DEFAULT_UFS_MAX_CONCURRENCY_PER_ENDPOINT: usize = 32;
     pub const DEFAULT_TASK_MAX_RETRIES: usize = 3;
+    pub const DEFAULT_TASK_PROBE_MAX_WINDOWS: usize = 3;
 
     pub fn parsed_enabled_kinds(&self) -> FsResult<Vec<TransferKind>> {
         self.enabled_kinds
@@ -303,6 +311,11 @@ impl TransferConf {
                 "transfer.task_max_retries must be greater than 0",
             ));
         }
+        if self.task_probe_max_windows == 0 {
+            return Err(FsError::common(
+                "transfer.task_probe_max_windows must be greater than 0",
+            ));
+        }
         Ok(())
     }
 
@@ -431,6 +444,10 @@ impl TransferConf {
         Self::DEFAULT_TASK_MAX_RETRIES
     }
 
+    fn default_task_probe_max_windows() -> usize {
+        Self::DEFAULT_TASK_PROBE_MAX_WINDOWS
+    }
+
     fn default_task_report_interval_str() -> String {
         Self::DEFAULT_TASK_REPORT_INTERVAL.to_string()
     }
@@ -538,6 +555,7 @@ impl Default for TransferConf {
             max_tasks_per_transfer: Self::DEFAULT_MAX_TASKS_PER_TRANSFER,
             ufs_max_concurrency_per_endpoint: Self::DEFAULT_UFS_MAX_CONCURRENCY_PER_ENDPOINT,
             task_max_retries: Self::DEFAULT_TASK_MAX_RETRIES,
+            task_probe_max_windows: Self::DEFAULT_TASK_PROBE_MAX_WINDOWS,
             task_report_interval: Duration::default(),
             task_report_interval_str: Self::DEFAULT_TASK_REPORT_INTERVAL.to_string(),
             task_stale_timeout: Duration::default(),
@@ -573,6 +591,25 @@ mod tests {
         let mut conf: TransferConf = toml::from_str("task_max_retries = 0").unwrap();
         let err = conf.init().unwrap_err().to_string();
         assert!(err.contains("task_max_retries"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn task_probe_max_windows_defaults_and_is_configurable() {
+        assert_eq!(TransferConf::default().task_probe_max_windows, 3);
+        let conf: TransferConf = toml::from_str("task_probe_max_windows = 5").unwrap();
+        assert_eq!(conf.task_probe_max_windows, 5);
+        let defaulted: TransferConf = toml::from_str("").unwrap();
+        assert_eq!(defaulted.task_probe_max_windows, 3);
+    }
+
+    #[test]
+    fn task_probe_max_windows_must_be_positive() {
+        let mut conf: TransferConf = toml::from_str("task_probe_max_windows = 0").unwrap();
+        let err = conf.init().unwrap_err().to_string();
+        assert!(
+            err.contains("task_probe_max_windows"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

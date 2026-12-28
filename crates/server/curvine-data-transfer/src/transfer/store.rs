@@ -15,9 +15,9 @@
 use curvine_error::FsResult;
 use curvine_model::{
     transfer_failure_is_retryable, StaleTaskAttempt, TaskAttemptStart, TransferJobRecord,
-    TransferLease, TransferListFilter, TransferPlanningProgress, TransferStateUpdate,
-    TransferTaskRecord, TransferTaskReport, TransferTaskState, TransferTaskSummary,
-    TransferTenantSummary,
+    TransferLease, TransferListFilter, TransferPlanningProgress, TransferProgress,
+    TransferStateUpdate, TransferTaskRecord, TransferTaskReport, TransferTaskState,
+    TransferTaskSummary, TransferTenantSummary,
 };
 use curvine_runtime::common::LocalTime;
 use std::collections::HashSet;
@@ -495,6 +495,13 @@ pub trait TransferStore: Send + Sync + 'static {
     /// A report without a result leaves that attempt's stored result unchanged.
     fn update_task_report(&self, report: TransferTaskReport) -> FsResult<bool>;
 
+    /// Defer a stale attempt without treating the write as a worker report:
+    /// update the matching `Running` attempt's progress and stale deadline while
+    /// preserving `last_report_at`, so repeated probe failures stay bounded from
+    /// the last accepted report or successful probe. Returns false when the
+    /// attempt no longer matches a `Running` task.
+    fn defer_stale_task(&self, deferral: StaleTaskDeferral) -> FsResult<bool>;
+
     /// Start the attempts of one dispatch batch; `result[i]` answers `starts[i]`
     /// exactly as `start_task_attempt` would, applied in order. A start that
     /// fails or cannot happen does not keep the others from starting, so the
@@ -530,6 +537,21 @@ pub trait TransferStore: Send + Sync + 'static {
             .map(|report| self.update_task_report(report))
             .collect()
     }
+}
+
+/// A stale-probe deferral: keep the attempt `Running`, refresh its progress
+/// message and stale deadline, and preserve `last_report_at`.
+#[derive(Clone, Debug)]
+pub struct StaleTaskDeferral {
+    pub job_id: String,
+    pub run_id: u64,
+    pub task_id: String,
+    pub attempt_id: u64,
+    pub worker_id: u32,
+    pub worker_session_id: String,
+    pub progress: TransferProgress,
+    pub stale_deadline_at: i64,
+    pub now_ms: i64,
 }
 
 pub struct TransferRequeueUpdate {

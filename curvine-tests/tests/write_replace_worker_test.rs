@@ -57,6 +57,7 @@ impl Drop for RefuseFirstOpen {
 
 struct Outcome {
     locs: Vec<u32>,
+    /// Workers the client's breaker excludes after the write.
     failed: Vec<u32>,
     /// Increase of `write_replica_replacement` per label during the write.
     replacements: [i64; 3],
@@ -71,6 +72,26 @@ fn replacement_counts() -> [i64; 3] {
 }
 
 fn write_with_refused_open(workers: u16, attempts: u32) -> CommonResult<Outcome> {
+    // The fault rule refuses the open with a generic error, which the worker circuit
+    // breaker (#2967) counts as transient. A threshold of 1 makes that one refusal
+    // exclude the worker, so get_failed_workers() names it.
+    let outcome = write_with_refused_open_at(workers, attempts, Some(1))?;
+    assert_eq!(
+        outcome.failed.len(),
+        1,
+        "exactly one worker refused the open"
+    );
+    Ok(outcome)
+}
+
+/// Writes one block while the first block-write Open is refused, with
+/// `client.failed_worker_transient_threshold` set to `transient_threshold`, or
+/// left at its default for `None`.
+fn write_with_refused_open_at(
+    workers: u16,
+    attempts: u32,
+    transient_threshold: Option<usize>,
+) -> CommonResult<Outcome> {
     let testing = Testing::builder()
         .default()
         .masters(1)
@@ -87,6 +108,9 @@ fn write_with_refused_open(workers: u16, attempts: u32) -> CommonResult<Outcome>
             // as under-replicated and the master copies it back to three
             // replicas in the background, racing get_block_locations.
             conf.master.block_replication_enabled = false;
+            if let Some(threshold) = transient_threshold {
+                conf.client.failed_worker_transient_threshold = threshold;
+            }
         })
         .build()?;
     let _cluster = testing.start_cluster()?;
@@ -107,11 +131,9 @@ fn write_with_refused_open(workers: u16, attempts: u32) -> CommonResult<Outcome>
     assert_eq!(read, data, "the file must read back intact");
 
     assert_eq!(blocks.len(), 1);
-    let failed = fs.fs_context().get_failed_workers();
-    assert_eq!(failed.len(), 1, "exactly one worker refused the open");
     Ok(Outcome {
         locs: blocks.into_iter().next().unwrap(),
-        failed,
+        failed: fs.fs_context().get_failed_workers(),
         replacements: [0, 1, 2].map(|i| after[i] - before[i]),
     })
 }
@@ -184,5 +206,26 @@ fn refused_open_with_replacement_disabled_degrades_to_two_replicas() -> CommonRe
     assert_eq!(outcome.locs.len(), 2, "{:?}", outcome.locs);
     assert!(!outcome.locs.contains(&outcome.failed[0]));
     assert_eq!(outcome.replacements, [0, 0, 0], "{:?}", REPLACEMENT_LABELS);
+    Ok(())
+}
+
+#[test]
+fn refused_open_is_replaced_at_the_default_breaker_threshold() -> CommonResult<()> {
+    let outcome = write_with_refused_open_at(4, 2, None)?;
+    assert_eq!(
+        outcome.locs.len(),
+        3,
+        "a spare worker must replace the refused replica: {:?}",
+        outcome.locs
+    );
+    // One refusal is one transient error, below the default threshold: the
+    // replacement request names the refused worker, but its breaker stays
+    // closed.
+    assert!(
+        outcome.failed.is_empty(),
+        "one transient refusal must not exclude the worker: {:?}",
+        outcome.failed
+    );
+    assert_eq!(outcome.replacements, [1, 0, 0], "{:?}", REPLACEMENT_LABELS);
     Ok(())
 }
