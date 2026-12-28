@@ -33,9 +33,26 @@ use tokio::task::JoinHandle;
 use tonic::{Request, Response, Status};
 
 #[derive(Clone, Default)]
-pub(super) struct ReportRecorder(pub(super) Arc<Mutex<Vec<TransferTaskReportRequest>>>);
+pub(super) struct ReportRecorder(
+    pub(super) Arc<Mutex<Vec<TransferTaskReportRequest>>>,
+    Option<Arc<FirstReportGate>>,
+);
+
+/// Holds the first report response until `release` is notified, so a test can
+/// observe the task manager while a heartbeat is in flight.
+#[derive(Default)]
+pub(super) struct FirstReportGate {
+    pub(super) arrived: tokio::sync::Notify,
+    pub(super) release: tokio::sync::Notify,
+    blocked: AtomicBool,
+}
 
 impl ReportRecorder {
+    pub(super) fn holding_first_report() -> (Self, Arc<FirstReportGate>) {
+        let gate = Arc::new(FirstReportGate::default());
+        (Self(Default::default(), Some(gate.clone())), gate)
+    }
+
     pub(super) async fn start(&self) -> (u16, JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -64,6 +81,12 @@ impl transfer_service_server::TransferService for ReportRecorder {
         // Simulate a rejected report to exercise the worker query fallback.
         let accepted = report.result_ref.is_none();
         self.0.lock().unwrap().push(report);
+        if let Some(gate) = self.1.as_ref() {
+            if !gate.blocked.swap(true, Ordering::AcqRel) {
+                gate.arrived.notify_one();
+                gate.release.notified().await;
+            }
+        }
         Ok(Response::new(TransferTaskReportResponse { accepted }))
     }
 

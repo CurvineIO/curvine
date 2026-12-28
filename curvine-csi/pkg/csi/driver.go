@@ -106,10 +106,12 @@ type Driver struct {
 	nodeID    string
 	mountMode string
 
-	nodeMu          sync.Mutex
-	nodeInit        *nodeInitCall
-	nodeInitTimeout time.Duration
-	nodeFactory     func(context.Context, string) (NodeServer, error)
+	nodeMu                sync.Mutex
+	nodeInit              *nodeInitCall
+	nodeInitTimeout       time.Duration
+	embeddedNodeFactory   func(context.Context, string) (NodeServer, error)
+	standaloneNodeFactory func(context.Context, string) (NodeServer, error)
+	stopped               bool
 
 	controllerMu    sync.Mutex
 	pvClientFactory func() (*PVClient, error)
@@ -123,11 +125,11 @@ func NewDriver(endpoint string, nodeID string) *Driver {
 	klog.Infof("RequestID: %s, Initializing driver: %v version %v commit %v date %v",
 		requestID, DriverName, driverVersion, gitCommit, buildDate)
 
-	// Options: "embedded" (FUSE in CSI container), "standalone" (independent
-	// standalone pod), or "none" (controller-only, node RPCs are disabled)
+	// Options: "embedded" (default, FUSE in CSI container), "standalone"
+	// (independent standalone pod), or "none" (controller-only, node RPCs are disabled)
 	mountMode := os.Getenv("MOUNT_MODE")
 	if mountMode == "" {
-		mountMode = mountModeStandalone
+		mountMode = mountModeEmbedded
 	}
 	switch mountMode {
 	case mountModeStandalone:
@@ -158,6 +160,10 @@ func NewDriver(endpoint string, nodeID string) *Driver {
 // Configuration errors are non-retryable; initialization failures are retryable.
 func (d *Driver) getNodeServer(ctx context.Context) (NodeServer, error) {
 	d.nodeMu.Lock()
+	if d.stopped {
+		d.nodeMu.Unlock()
+		return nil, status.Error(codes.Unavailable, "node service is stopped")
+	}
 	if d.nodeServer != nil {
 		server := d.nodeServer
 		d.nodeMu.Unlock()
@@ -170,11 +176,12 @@ func (d *Driver) getNodeServer(ctx context.Context) (NodeServer, error) {
 
 	mode := d.mountMode
 	if mode == "" {
-		mode = mountModeStandalone
+		mode = mountModeEmbedded
 	}
-	factory := d.nodeFactory
+	var factory func(context.Context, string) (NodeServer, error)
 	switch mode {
 	case mountModeStandalone:
+		factory = d.standaloneNodeFactory
 		if factory == nil {
 			factory = func(ctx context.Context, nodeID string) (NodeServer, error) {
 				klog.Infof(
@@ -185,6 +192,7 @@ func (d *Driver) getNodeServer(ctx context.Context) (NodeServer, error) {
 			}
 		}
 	case mountModeEmbedded:
+		factory = d.embeddedNodeFactory
 		if factory == nil {
 			factory = func(ctx context.Context, nodeID string) (NodeServer, error) {
 				klog.Infof(
@@ -264,13 +272,23 @@ func (d *Driver) runNodeInit(baseCtx context.Context, call *nodeInitCall, factor
 	}
 
 	d.nodeMu.Lock()
-	if err == nil {
+	stopped := d.stopped
+	if err == nil && !stopped {
 		d.nodeServer = server
+	}
+	if stopped && server != nil {
+		err = status.Error(codes.Unavailable, "node service is stopped")
 	}
 	if d.nodeInit == call {
 		d.nodeInit = nil
 	}
 	d.nodeMu.Unlock()
+	if stopped && server != nil {
+		if stopper, ok := server.(interface{ Stop() }); ok {
+			klog.Warningf("Stopping node service that finished after driver stop")
+			stopper.Stop()
+		}
+	}
 	call.server = server
 	call.err = err
 	close(call.done)
@@ -493,8 +511,15 @@ func (d *Driver) Run() error {
 // Stop stops the driver gracefully
 func (d *Driver) Stop() {
 	klog.Infof("Stopping driver...")
+	d.nodeMu.Lock()
+	d.stopped = true
+	node := d.nodeServer
+	d.nodeMu.Unlock()
 	if d.srv != nil {
 		d.srv.GracefulStop()
+	}
+	if stopper, ok := node.(interface{ Stop() }); ok {
+		stopper.Stop()
 	}
 	klog.Infof("Driver stopped")
 }

@@ -102,7 +102,7 @@ pub struct TransferConf {
         default = "TransferConf::default_ufs_max_concurrency_per_endpoint"
     )]
     pub ufs_max_concurrency_per_endpoint: usize,
-    #[serde(skip, default = "TransferConf::default_task_max_retries")]
+    #[serde(default = "TransferConf::default_task_max_retries")]
     pub task_max_retries: usize,
 
     #[serde(skip)]
@@ -297,6 +297,11 @@ impl TransferConf {
         if self.max_tasks_per_transfer == 0 {
             return Err(FsError::common(
                 "transfer.max_tasks_per_transfer must be greater than 0",
+            ));
+        }
+        if self.task_max_retries == 0 {
+            return Err(FsError::common(
+                "transfer.task_max_retries must be greater than 0",
             ));
         }
         Ok(())
@@ -556,6 +561,22 @@ mod tests {
     use super::{TransferConf, TransferKind, TransferMode, TransferStoreType};
     use curvine_runtime::common::DurationUnit;
     use std::time::Duration;
+
+    #[test]
+    fn task_max_retries_defaults_and_is_configurable() {
+        assert_eq!(TransferConf::default().task_max_retries, 3);
+        let conf: TransferConf = toml::from_str("task_max_retries = 7").unwrap();
+        assert_eq!(conf.task_max_retries, 7);
+        let defaulted: TransferConf = toml::from_str("").unwrap();
+        assert_eq!(defaulted.task_max_retries, 3);
+    }
+
+    #[test]
+    fn task_max_retries_must_be_positive() {
+        let mut conf: TransferConf = toml::from_str("task_max_retries = 0").unwrap();
+        let err = conf.init().unwrap_err().to_string();
+        assert!(err.contains("task_max_retries"), "unexpected error: {err}");
+    }
 
     #[test]
     fn default_enables_the_built_in_kinds() {

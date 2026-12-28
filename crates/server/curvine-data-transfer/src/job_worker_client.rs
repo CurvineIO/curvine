@@ -204,8 +204,11 @@ pub(crate) mod grpc_tests {
     };
     use tonic::{Request, Response, Status};
 
+    type OnQuery = Box<dyn Fn(QueryTransferTaskRequest) -> QueryTransferTaskResponse + Send + Sync>;
+
     struct FakeWorker {
         on_submit: Box<dyn Fn(SubmitTaskRequest) -> SubmitTaskResponse + Send + Sync>,
+        on_query: Option<OnQuery>,
     }
 
     #[tonic::async_trait]
@@ -219,9 +222,14 @@ pub(crate) mod grpc_tests {
         }
         async fn query_transfer_task(
             &self,
-            _: Request<QueryTransferTaskRequest>,
+            request: Request<QueryTransferTaskRequest>,
         ) -> Result<Response<QueryTransferTaskResponse>, Status> {
-            Err(Status::unimplemented("unused"))
+            let on_query = self
+                .on_query
+                .as_ref()
+                .ok_or_else(|| Status::unimplemented("unused"))?;
+            curvine_rpc::grpc::request_id(&request)?;
+            Ok(Response::new(on_query(request.into_inner())))
         }
         async fn cancel_job(
             &self,
@@ -277,9 +285,36 @@ pub(crate) mod grpc_tests {
         tokio::sync::oneshot::Sender<()>,
         tokio::task::JoinHandle<()>,
     ) {
-        let worker = FakeWorker {
+        serve_fake_worker(FakeWorker {
             on_submit: Box::new(on_submit),
-        };
+            on_query: None,
+        })
+        .await
+    }
+
+    /// A worker that answers QueryTransferTask with `on_query` and rejects
+    /// task submissions.
+    pub(crate) async fn start_test_query_worker(
+        on_query: impl Fn(QueryTransferTaskRequest) -> QueryTransferTaskResponse + Send + Sync + 'static,
+    ) -> (
+        u16,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        serve_fake_worker(FakeWorker {
+            on_submit: Box::new(|_| panic!("unexpected task submission")),
+            on_query: Some(Box::new(on_query)),
+        })
+        .await
+    }
+
+    async fn serve_fake_worker(
+        worker: FakeWorker,
+    ) -> (
+        u16,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let incoming = futures::stream::unfold(listener, |listener| async move {

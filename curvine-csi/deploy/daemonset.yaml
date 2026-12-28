@@ -16,6 +16,8 @@ spec:
       tolerations:
         - operator: Exists
       priorityClassName: system-node-critical
+      # Match standalone mount pods so node-local master addresses stay reachable.
+      hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
 
       containers:
@@ -38,10 +40,10 @@ spec:
                 fieldRef:
                   fieldPath: metadata.namespace
             # Mount mode configuration
-            # - "standalone": FUSE runs in independent standalone pod (default, recommended)
-            # - "embedded": FUSE runs in CSI container (legacy mode)
+            # - "embedded": FUSE runs in CSI container (default)
+            # - "standalone": FUSE runs in independent mount pod (legacy, frozen)
             - name: MOUNT_MODE
-              value: "standalone"
+              value: "embedded"
             # Standalone pod image (defaults to same CSI image)
             - name: STANDALONE_IMAGE
               value: "ghcr.io/curvineio/curvine-csi:latest"

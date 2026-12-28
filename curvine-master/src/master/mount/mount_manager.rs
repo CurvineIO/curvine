@@ -181,11 +181,14 @@ impl MountManager {
         ufs_path: &str,
         mnt_opt: &MountOptions,
     ) -> FsResult<()> {
-        // The mount table keys on the exact stored string (`mountpath2id`, the
-        // `is_mount_root` delete guard, and the umount lookup all compare it),
-        // so every mount enters storage canonicalized, whatever the caller
-        // sent: the web handler, the RPC handler and the CLI included.
+        // The mount table keys on the exact stored strings (`mountpath2id`,
+        // `ufs2mountid`, the `is_mount_root` delete guard, and the umount
+        // lookup all compare them), so every mount enters storage
+        // canonicalized, whatever the caller sent: the web handler, the RPC
+        // handler and the CLI included. Parsing the UFS URI also lowers the
+        // scheme and collapses slashes so later Path-based lookups hit it.
         let mount_path = normalize_cv_path(mount_path).map_err(FsError::invalid_argument)?;
+        let ufs_path = Path::from_str(ufs_path)?.full_path().to_string();
         // `normalize_cv_path` maps an empty input to `/`; a root mount would
         // shadow every path, and the web API already refuses it.
         if mount_path == "/" {
@@ -195,7 +198,7 @@ impl MountManager {
             Some(id) => id,
             None => self.mount_table.assign_mount_id()?,
         };
-        let mut mount = mnt_opt.clone().to_info(assign_id, &mount_path, ufs_path);
+        let mut mount = mnt_opt.clone().to_info(assign_id, &mount_path, &ufs_path);
         Self::normalize_mount_config(
             &mut mount,
             self.master_fs.conf.s3_allow_env_credentials,
@@ -206,7 +209,7 @@ impl MountManager {
         let mut normalized_options = mnt_opt.clone();
         normalized_options.add_properties = mount.properties;
         self.mount_table
-            .add_mount(assign_id, &mount_path, ufs_path, &normalized_options)
+            .add_mount(assign_id, &mount_path, &ufs_path, &normalized_options)
     }
 
     /// Create a bind view on a source mount root or a directory below it. The
@@ -523,6 +526,10 @@ impl MountManager {
      */
     pub fn get_mount_info(&self, path: &Path) -> FsResult<Option<MountInfo>> {
         self.mount_table.get_mount_info(path)
+    }
+
+    pub fn has_fs_mode_mount(&self) -> bool {
+        self.mount_table.has_fs_mode_mount()
     }
 
     /// Reject a mutating HTTP/API request on a standby or replaying master.

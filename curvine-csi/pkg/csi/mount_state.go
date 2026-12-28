@@ -24,6 +24,8 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -47,10 +49,11 @@ var (
 )
 
 var (
-	errMountTeardownActive    = errors.New("mount teardown in progress")
-	errMountTeardownFenced    = errors.New("mount teardown fenced by another owner")
-	errMountTeardownCompleted = errors.New("mount teardown completed")
-	errStageOwnershipLost     = errors.New("stage ownership was superseded")
+	errMountTeardownActive            = errors.New("mount teardown in progress")
+	errMountTeardownFenced            = errors.New("mount teardown fenced by another owner")
+	errMountTeardownCompleted         = errors.New("mount teardown completed")
+	errStageOwnershipLost             = errors.New("stage ownership was superseded")
+	errMountSecretSnapshotUnavailable = errors.New("mount secret snapshot unavailable")
 )
 
 func nextTeardownClaimToken() string {
@@ -237,6 +240,39 @@ func (ms *MountState) loadFromSecret(ctx context.Context) error {
 	return nil
 }
 
+// readSecretSnapshot returns the persisted mount snapshot for reconciliation.
+// A missing Secret or key is reported as unavailable so callers never treat
+// absence of evidence as proof that a mount is orphaned.
+func (ms *MountState) readSecretSnapshot(ctx context.Context) ([]*MountInfo, error) {
+	if ms == nil || ms.client == nil {
+		return nil, errMountSecretSnapshotUnavailable
+	}
+	secret, err := ms.client.GetSecret(ctx)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, errMountSecretSnapshotUnavailable
+		}
+		return nil, err
+	}
+	raw, ok := secret.Data[SecretDataKeyMounts]
+	if !ok {
+		return nil, errMountSecretSnapshotUnavailable
+	}
+	decoded, err := decodeMounts(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid mount state Secret: %w", err)
+	}
+	mounts := make([]*MountInfo, 0, len(decoded))
+	for _, mount := range decoded {
+		mounts = append(mounts, copyMountInfo(mount))
+	}
+	sort.Slice(mounts, func(i, j int) bool {
+		return getMountKey(mounts[i].MntPath, mounts[i].ClusterID) <
+			getMountKey(mounts[j].MntPath, mounts[j].ClusterID)
+	})
+	return mounts, nil
+}
+
 func decodeMounts(data []byte) (map[string]*MountInfo, error) {
 	mounts := make(map[string]*MountInfo)
 	if len(data) == 0 {
@@ -248,11 +284,40 @@ func decodeMounts(data []byte) (map[string]*MountInfo, error) {
 	if err := json.Unmarshal(data, &mountsData); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal mount state: %v", err)
 	}
-	for _, mount := range mountsData.Mounts {
+	for i, mount := range mountsData.Mounts {
 		if mount == nil {
-			continue
+			return nil, fmt.Errorf("mount[%d] is null", i)
+		}
+		if mount.MntPath == "" || !filepath.IsAbs(mount.MntPath) {
+			return nil, fmt.Errorf("mount[%d] has invalid mnt-path %q", i, mount.MntPath)
+		}
+		if mount.ClusterID == "" {
+			return nil, fmt.Errorf("mount[%d] %s has empty cluster-id", i, mount.MntPath)
+		}
+		if mount.FusePID < 0 {
+			return nil, fmt.Errorf("mount[%d] %s has negative fuse-pid %d", i, mount.MntPath, mount.FusePID)
+		}
+		if mount.RefCount < 0 || mount.RefCount != len(mount.Volumes) {
+			return nil, fmt.Errorf("mount[%d] %s has ref-count %d for %d volume(s)",
+				i, mount.MntPath, mount.RefCount, len(mount.Volumes))
 		}
 		key := getMountKey(mount.MntPath, mount.ClusterID)
+		if _, exists := mounts[key]; exists {
+			return nil, fmt.Errorf("duplicate mount key %s", key)
+		}
+		volumes := make(map[string]bool, len(mount.Volumes)+len(mount.StageVolumes))
+		for _, v := range mount.Volumes {
+			if volumes[v] {
+				return nil, fmt.Errorf("mount %s has duplicate volume %q", key, v)
+			}
+			volumes[v] = true
+		}
+		for _, v := range mount.StageVolumes {
+			if volumes[v] {
+				return nil, fmt.Errorf("mount %s has duplicate or overlapping staged volume %q", key, v)
+			}
+			volumes[v] = true
+		}
 		mounts[key] = mount
 	}
 	return mounts, nil
@@ -845,10 +910,12 @@ func (ms *MountState) CheckTeardownClaim(mntPath, clusterID, claimID string) err
 	})
 }
 
-// ClaimPendingTeardown takes ownership of an existing teardown fence so a
-// retried Stage/Publish can finish cleanup left by a failed rollback. An
-// active fence owned by another live instance is rejected; an expired fence is
-// taken over so a crashed owner cannot block the mount forever.
+// ClaimPendingTeardown takes ownership of an existing teardown fence, or
+// persists a fence for a legacy zero-reference entry, so a retried
+// Stage/Publish or the reconciler can finish cleanup left by a failed
+// rollback. An active fence owned by another live instance is rejected; an
+// expired fence is taken over so a crashed owner cannot block the mount
+// forever.
 func (ms *MountState) ClaimPendingTeardown(mntPath, clusterID string) (string, bool, error) {
 	ms.writeMu.Lock()
 	defer ms.writeMu.Unlock()
@@ -861,11 +928,15 @@ func (ms *MountState) ClaimPendingTeardown(mntPath, clusterID string) (string, b
 		pending = false
 		key := getMountKey(mntPath, clusterID)
 		mount, exists := next[key]
-		if !exists || mount.TeardownClaim == "" {
+		if !exists {
 			return false, nil
 		}
 		now := ms.nowTime()
-		if mount.TeardownClaimOwner != owner && teardownClaimActive(mount, now) {
+		if mount.TeardownClaim == "" {
+			if !isZeroReferenceMount(mount) {
+				return false, nil
+			}
+		} else if mount.TeardownClaimOwner != owner && teardownClaimActive(mount, now) {
 			return false, fmt.Errorf("%w: %s", errMountTeardownActive, key)
 		}
 		claim = nextTeardownClaimToken()
@@ -951,6 +1022,13 @@ func (ms *MountState) claimOwnerID() string {
 	return ms.instanceID
 }
 
+func isZeroReferenceMount(mount *MountInfo) bool {
+	if mount == nil {
+		return false
+	}
+	return mount.RefCount == 0 && len(mount.Volumes) == 0 && len(mount.StageVolumes) == 0
+}
+
 func teardownClaimActive(mount *MountInfo, now time.Time) bool {
 	return mount.TeardownClaim != "" && mount.TeardownClaimExpiresAt > now.UnixNano()
 }
@@ -968,43 +1046,6 @@ func (ms *MountState) acquireTeardownClaim(mount *MountInfo, owner string, now t
 	claim := nextTeardownClaimToken()
 	setMountTeardownClaim(mount, owner, claim, now)
 	return claim, nil
-}
-
-// IncrementRefCount increments reference count for a mount
-func (ms *MountState) IncrementRefCount(mntPath, clusterID string) error {
-	ms.writeMu.Lock()
-	defer ms.writeMu.Unlock()
-
-	return ms.updateMountsLocked(func(next map[string]*MountInfo) (bool, error) {
-		key := getMountKey(mntPath, clusterID)
-		mount, exists := next[key]
-		if !exists {
-			return false, fmt.Errorf("mount not found: %s", key)
-		}
-		if mount.TeardownClaim != "" {
-			return false, fmt.Errorf("%w: %s", errMountTeardownActive, key)
-		}
-		mount.RefCount++
-		return true, nil
-	})
-}
-
-// DecrementRefCount decrements reference count for a mount
-func (ms *MountState) DecrementRefCount(mntPath, clusterID string) error {
-	ms.writeMu.Lock()
-	defer ms.writeMu.Unlock()
-
-	return ms.updateMountsLocked(func(next map[string]*MountInfo) (bool, error) {
-		key := getMountKey(mntPath, clusterID)
-		mount, exists := next[key]
-		if !exists {
-			return false, fmt.Errorf("mount not found: %s", key)
-		}
-		if mount.RefCount > 0 {
-			mount.RefCount--
-		}
-		return true, nil
-	})
 }
 
 // EnsureStageVolume persists a Stage-to-Unstage ownership reference before a

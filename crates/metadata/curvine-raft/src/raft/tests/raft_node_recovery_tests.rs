@@ -31,29 +31,45 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
+fn distinct_peer_addrs_with(
+    hostname: &str,
+    local_id: u64,
+    local_port: u16,
+    peer_ids: &[u64],
+    mut next_port: impl FnMut() -> u16,
+) -> Vec<RaftPeer> {
+    let mut used = std::collections::HashSet::with_capacity(peer_ids.len());
+    used.insert(local_port);
+    peer_ids
+        .iter()
+        .copied()
+        .map(|peer_id| {
+            let port = if peer_id == local_id {
+                local_port
+            } else {
+                loop {
+                    let candidate = next_port();
+                    if used.insert(candidate) {
+                        break candidate;
+                    }
+                }
+            };
+            RaftPeer::new(peer_id, hostname, port)
+        })
+        .collect()
+}
+
 // Peer addresses for a test group. Nothing reserves these ports, so a repeated
 // `get_available_port()` draw would let `RaftGroup::get_node_id` resolve the
 // local address to another peer; keep every peer distinct from the local
 // control and snapshot ports and from each other.
 fn test_peer_addrs(conf: &JournalConf, id: u64, peer_ids: Vec<u64>) -> Vec<RaftPeer> {
-    let mut used = vec![conf.rpc_port, conf.snapshot_rpc_port];
-    peer_ids
-        .into_iter()
-        .map(|peer_id| {
-            let port = if peer_id == id {
-                conf.rpc_port
-            } else {
-                loop {
-                    let candidate = NetUtils::get_available_port();
-                    if !used.contains(&candidate) {
-                        used.push(candidate);
-                        break candidate;
-                    }
-                }
-            };
-            RaftPeer::new(peer_id, &conf.hostname, port)
-        })
-        .collect()
+    distinct_peer_addrs_with(&conf.hostname, id, conf.rpc_port, &peer_ids, || loop {
+        let candidate = NetUtils::get_available_port();
+        if candidate != conf.snapshot_rpc_port {
+            break candidate;
+        }
+    })
 }
 
 fn test_node(rt: Arc<Runtime>, id: u64) -> RaftNode<MemLogStorage, HashAppStorage<String, String>> {
@@ -3871,4 +3887,21 @@ fn uncommitted_propose_in_a_dead_term_still_gets_a_retryable_error() {
         Some(RetryState::InFlight),
         "an uncommitted proposal must stay in-flight, never committed"
     );
+}
+
+#[test]
+fn distinct_peer_addrs_skips_colliding_ports() {
+    let mut conf = JournalConf::with_test();
+    conf.rpc_port = 20001;
+    let mut candidates = [20001, 20002, 20002, 20001, 20003].into_iter();
+    conf.journal_addrs =
+        distinct_peer_addrs_with(&conf.hostname, 1, conf.rpc_port, &[1, 2, 3], || {
+            candidates.next().expect("exhausted mock ports")
+        });
+
+    let ports: Vec<u16> = conf.journal_addrs.iter().map(|p| p.port).collect();
+    assert_eq!(ports, vec![20001, 20002, 20003]);
+
+    let group = RaftGroup::from_conf(&conf);
+    assert_eq!(group.get_node_id(&conf.local_addr()).unwrap(), 1);
 }
