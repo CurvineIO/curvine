@@ -194,9 +194,11 @@ impl CompioConnectionIo {
     /// to the ring as one linked pair.
     ///
     /// `None` if splice is not enabled, or no pipe is free or can hold the read.
-    /// Unlike [`Self::splice_local_file`], a file that does not support splice,
-    /// or that ends before the range, fails the send. The connection is closed
-    /// then. Call it once for a request, as [`Self::splice_local_file`].
+    /// A file that does not support splice is read into a buffer while the
+    /// response is sent. The file is read during the send, so a file that cannot
+    /// be read fails it, which closes the connection:
+    /// [`CompioSpliceResponse::file_report`] tells that apart from a peer that is
+    /// gone. Call it once for a request, as [`Self::splice_local_file`].
     pub async fn link_local_file(
         &self,
         response: &Message,
@@ -217,7 +219,7 @@ impl CompioConnectionIo {
                 .as_ref()
                 .map(|metrics| InFlight::new(&metrics.read_ops)),
         };
-        let staged = CompioSpliceResponse::stage_linked(splice.pipe, &splice.prefix, range)
+        let staged = CompioSpliceResponse::stage_linked(splice.pipe, splice.prefix, range)
             .map_err(|error| IOError::with_msg(error, "Compio linked splice prefix"))?;
         self.hold(splice.bytes);
         self.read_time.set(Duration::ZERO);

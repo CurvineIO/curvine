@@ -18,7 +18,9 @@
 //! A staged response has the file's bytes in the pipe before it is sent. A
 //! linked response has only its prefix there: the file splice and the socket
 //! splice are submitted as one `IOSQE_IO_LINK` pair when it is sent. What that
-//! first socket splice does not take follows as a staged response does.
+//! first socket splice does not take follows as a staged response does. If the
+//! file splice does not move its whole range, nothing has been sent, and the
+//! range is read into a buffer and sent from it.
 
 use super::compio_dispatch::InFlight;
 use super::compio_file::CompioLocalFile;
@@ -39,6 +41,7 @@ use std::io::{self, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 /// The largest pipe a response is staged in, which is also the kernel's default
@@ -167,13 +170,38 @@ pub(super) struct LinkedRange {
     pub(super) in_flight: Option<InFlight>,
 }
 
+/// What reading the file of a linked response came to.
+#[derive(Debug)]
+pub struct CompioFileRead {
+    /// How long the linked pair took, and the read into a buffer if one
+    /// followed. Waiting for the peer to take what is left is not in it.
+    pub time: Duration,
+    /// The response was read into a buffer, as the file splice did not move all
+    /// of its range.
+    pub buffered: bool,
+    /// Why the file could not be read. Nothing has been sent then.
+    pub error: Option<String>,
+}
+
+/// Set by the send of a linked response once its file has been read, or has
+/// failed to be. Left empty if the send fails before that.
+pub type CompioFileReport = Rc<OnceCell<CompioFileRead>>;
+
+/// The file range and prefix of a linked response that has not been sent.
+struct Linked {
+    range: LinkedRange,
+    /// Kept for a range that has to be read into a buffer.
+    prefix: BytesMut,
+    report: CompioFileReport,
+}
+
 /// A response staged in a pipe, ready to be sent. Dropping it unsent discards
 /// the pipe.
 pub struct CompioSpliceResponse {
     lease: SpliceLease,
     /// Bytes of the frame still in the pipe.
     remaining: usize,
-    link: Option<LinkedRange>,
+    link: Option<Linked>,
 }
 
 impl CompioSpliceResponse {
@@ -213,15 +241,25 @@ impl CompioSpliceResponse {
     /// Put only `prefix` into the pipe. `range` follows it when it is sent.
     pub(super) fn stage_linked(
         mut lease: SpliceLease,
-        prefix: &[u8],
+        prefix: BytesMut,
         range: LinkedRange,
     ) -> io::Result<Self> {
-        (&*lease.writer()).write_all(prefix)?;
+        (&*lease.writer()).write_all(&prefix)?;
         Ok(Self {
             lease,
             remaining: prefix.len(),
-            link: Some(range),
+            link: Some(Linked {
+                range,
+                prefix,
+                report: CompioFileReport::default(),
+            }),
         })
+    }
+
+    /// Where [`Self::send`] reports how the file was read. `None` unless the
+    /// response is linked.
+    pub fn file_report(&self) -> Option<CompioFileReport> {
+        self.link.as_ref().map(|linked| linked.report.clone())
     }
 
     /// Move the staged frame to `socket`, which must be non-blocking. The pipe
@@ -232,8 +270,8 @@ impl CompioSpliceResponse {
         socket: SharedFd<S>,
         progress: &SendProgress,
     ) -> IOResult<()> {
-        if let Some(range) = self.link.take() {
-            return self.send_linked(range, socket, progress).await;
+        if let Some(linked) = self.link.take() {
+            return self.send_linked(linked, socket, progress).await;
         }
         self.send_rest(socket, progress).await
     }
@@ -256,8 +294,7 @@ impl CompioSpliceResponse {
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    let writable = PollOnce::new(socket.clone(), Interest::Writable);
-                    compio::runtime::submit(writable).await.0.map_err(failed)?;
+                    wait_writable(&socket).await.map_err(failed)?;
                 }
                 Err(error) => return Err(failed(error)),
             }
@@ -271,13 +308,20 @@ impl CompioSpliceResponse {
     /// frame at most, is sent after it, without reading the file again.
     ///
     /// The kernel cancels the second splice if the first does not move all of
-    /// its range. The response fails then, and nothing of it is sent.
+    /// its range. Nothing has been sent then, and the response is sent from a
+    /// buffer instead, unless the file fails for another reason than not being
+    /// spliceable.
     async fn send_linked<S: AsFd + 'static>(
         mut self,
-        range: LinkedRange,
+        linked: Linked,
         socket: SharedFd<S>,
         progress: &SendProgress,
     ) -> IOResult<()> {
+        let Linked {
+            range,
+            prefix,
+            report,
+        } = linked;
         let frame = self.remaining + range.len;
         let pipe = self.lease.writer();
         let read = range.file.splice_op(pipe, range.offset, range.len);
@@ -292,22 +336,57 @@ impl CompioSpliceResponse {
         );
 
         let reading = StageTimer::start(range.io_time.as_ref());
+        let started = Instant::now();
         // The driver keeps the descriptors open until both splices end, also if
         // this future is dropped, which cancels them.
         progress.reading_file();
         let (pair, _) = compio::runtime::submit_linked(read, send, &CancelToken::new())
             .map_err(|error| IOError::with_msg(error, "submit Compio linked splice"))?;
         let (BufResult(read, _), BufResult(sent, _)) = pair.await;
+
+        let moved = match read {
+            Ok(read) => read == range.len,
+            Err(error) if can_fall_back(&error) => false,
+            Err(error) => {
+                let error = IOError::with_msg(error, "Compio linked file splice");
+                let _ = report.set(CompioFileRead {
+                    time: started.elapsed(),
+                    buffered: false,
+                    error: Some(error.to_string()),
+                });
+                return Err(error);
+            }
+        };
+        if !moved {
+            if !matches!(&sent, Err(error) if error.raw_os_error() == Some(libc::ECANCELED)) {
+                return Err(IOError::create(
+                    "Compio linked socket splice was not cancelled after a short file splice",
+                ));
+            }
+            let data = range
+                .file
+                .read_exact(range.offset, range.len, range.len)
+                .await;
+            let _ = report.set(CompioFileRead {
+                time: started.elapsed(),
+                buffered: true,
+                error: data.as_ref().err().map(|error| error.to_string()),
+            });
+            drop((reading, range.operation, range.in_flight));
+            let data = data?;
+            progress.file_read();
+            // The pipe holds the prefix, and is discarded with it.
+            send_all(&socket, &prefix, libc::MSG_MORE, progress).await?;
+            return send_all(&socket, &data, 0, progress).await;
+        }
+        let _ = report.set(CompioFileRead {
+            time: started.elapsed(),
+            buffered: false,
+            error: None,
+        });
         drop((reading, range.operation, range.in_flight));
         progress.file_read();
 
-        let read = read.map_err(|error| IOError::with_msg(error, "Compio linked file splice"))?;
-        if read != range.len {
-            return Err(IOError::create(format!(
-                "Compio linked file splice moved {read} of {} bytes",
-                range.len
-            )));
-        }
         self.remaining = match sent {
             Ok(0) => {
                 let error = io::ErrorKind::WriteZero.into();
@@ -348,6 +427,47 @@ fn splice_to_socket(pipe: &File, socket: BorrowedFd<'_>, len: usize) -> io::Resu
         )
     };
     usize::try_from(sent).map_err(|_| io::Error::last_os_error())
+}
+
+/// Wait until `socket` can take more.
+async fn wait_writable<S: AsFd + 'static>(socket: &SharedFd<S>) -> io::Result<()> {
+    let writable = PollOnce::new(socket.clone(), Interest::Writable);
+    compio::runtime::submit(writable).await.0.map(drop)
+}
+
+/// Send all of `bytes` on this thread to the non-blocking `socket`, waiting for
+/// room as often as it takes.
+async fn send_all<S: AsFd + 'static>(
+    socket: &SharedFd<S>,
+    mut bytes: &[u8],
+    flags: libc::c_int,
+    progress: &SendProgress,
+) -> IOResult<()> {
+    let failed = |error| IOError::with_msg(error, "Compio send to the socket");
+    while !bytes.is_empty() {
+        // SAFETY: the socket is open for the call, which reads `bytes` only.
+        let sent = unsafe {
+            libc::send(
+                socket.as_fd().as_raw_fd(),
+                bytes.as_ptr().cast(),
+                bytes.len(),
+                flags | libc::MSG_NOSIGNAL,
+            )
+        };
+        match usize::try_from(sent).map_err(|_| io::Error::last_os_error()) {
+            Ok(0) => return Err(failed(io::ErrorKind::WriteZero.into())),
+            Ok(sent) => {
+                bytes = &bytes[sent..];
+                progress.sent();
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                wait_writable(socket).await.map_err(failed)?;
+            }
+            Err(error) => return Err(failed(error)),
+        }
+    }
+    Ok(())
 }
 
 /// The pipes of one Compio shard. Each serves one response at a time.
@@ -497,7 +617,8 @@ impl Drop for SpliceLease {
 mod tests {
     use super::{
         can_fall_back, idle_bytes_per_shard, page_size, splice_capacity, splice_prefix,
-        CompioSpliceResponse, SpliceLease, SplicePool, MAX_IDLE_BYTES_PER_SHARD, MAX_PIPE_BYTES,
+        CompioFileReport, CompioSpliceResponse, SpliceLease, SplicePool, MAX_IDLE_BYTES_PER_SHARD,
+        MAX_PIPE_BYTES,
     };
     use crate::message::{Builder, Message, PROTOCOL_USIZE};
     use crate::server::compio_admission::ReadAdmission;
@@ -932,13 +1053,36 @@ mod tests {
         offset: u64,
         len: usize,
     ) -> IOResult<()> {
-        let staged = io.link_local_file(&response(), offset, len).await?;
-        let staged = staged.expect("linked");
+        send_reporting(io, socket, offset, len).await.0
+    }
+
+    /// [`send_linked`], with what was reported about the file.
+    async fn send_reporting(
+        io: &CompioConnectionIo,
+        socket: UnixStream,
+        offset: u64,
+        len: usize,
+    ) -> (IOResult<()>, CompioFileReport) {
+        let staged = io.link_local_file(&response(), offset, len).await;
+        let staged = staged.unwrap().expect("linked");
+        let report = staged.file_report().expect("linked");
         let sent = staged
             .send(SharedFd::new(socket), &SendProgress::new())
             .await;
         io.release_reads();
-        sent
+        (sent, report)
+    }
+
+    /// Write to `socket` until it takes no more. Returns how much it took.
+    fn fill(mut socket: &UnixStream) -> usize {
+        let mut filled = 0;
+        loop {
+            match socket.write(&[0; 4096]) {
+                Ok(written) => filled += written,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return filled,
+                Err(error) => panic!("{error}"),
+            }
+        }
     }
 
     /// Everything `peer` gets before the other end is closed.
@@ -981,50 +1125,84 @@ mod tests {
     }
 
     #[test]
-    fn linked_splice_short_first_cqe_is_terminal_without_socket_bytes() {
-        let Some(runtime) = ring_runtime() else {
-            return;
-        };
-        let (path, _) = pattern_file(10);
-        let (pool, reads) = (pool(1), reads(1024));
-        let io = connection(&reads, &pool, &path);
-
-        runtime.block_on(async {
-            let (socket, peer) = socket_pair(ROOMY);
-            let error = send_linked(&io, socket, 4, 16).await.unwrap_err();
-            assert!(error.to_string().contains("moved 6 of 16"), "{error}");
-            assert!(received(peer).is_empty(), "frame bytes reached the socket");
-            assert_eq!(pool.idle_pipes(), 0, "the prefix stayed in the pipe");
-        });
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn linked_splice_eof_is_terminal_and_retires_resources() {
+    fn linked_splice_of_a_range_past_the_end_sends_nothing_and_reports_the_file() {
         let Some(runtime) = ring_runtime() else {
             return;
         };
         let (path, content) = pattern_file(10);
         let (pool, reads) = (pool(1), reads(1024));
         let io = connection(&reads, &pool, &path);
-        // Readable, and cannot be spliced.
-        let unsupported = connection(&reads, &pool, Path::new("/proc/self/maps"));
 
         runtime.block_on(async {
-            for (io, offset, error) in [
-                (&io, 10, "moved 0 of 4"),
-                (&unsupported, 0, "linked file splice"),
-            ] {
+            // The first splice moves some of the range, or none of it.
+            for offset in [4, 10] {
                 let (socket, peer) = socket_pair(ROOMY);
-                let failed = send_linked(io, socket, offset, 4).await.unwrap_err();
-                assert!(failed.to_string().contains(error), "{failed}");
+                let (sent, report) = send_reporting(&io, socket, offset, 16).await;
+                let error = sent.unwrap_err().to_string();
+                assert!(error.contains("Compio file read"), "{error}");
                 assert!(received(peer).is_empty(), "frame bytes reached the socket");
-                assert_eq!(pool.idle_pipes(), 0);
+                assert_eq!(pool.idle_pipes(), 0, "the prefix stayed in the pipe");
+                let file = report.get().expect("reported");
+                assert_eq!(file.error.as_deref(), Some(error.as_str()));
             }
             // The slot, the read in flight and the budget are free again.
             let (socket, peer) = socket_pair(ROOMY);
             send_linked(&io, socket, 0, 10).await.unwrap();
             assert_eq!(received(peer), frame(&content, 0, 10));
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn linked_splice_of_a_file_that_cannot_be_spliced_sends_it_from_a_buffer() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let (pool, reads) = (pool(1), reads(1024));
+        // Readable, and cannot be spliced. Its first mapping does not change.
+        let maps = Path::new("/proc/self/maps");
+        let content = std::fs::read(maps).unwrap();
+        let io = connection(&reads, &pool, maps);
+
+        runtime.block_on(async {
+            for full in [false, true] {
+                let (socket, peer) = socket_pair(if full { 4096 } else { ROOMY });
+                let filled = if full { fill(&socket) } else { 0 };
+                let peer = receive_late(peer);
+
+                let (sent, report) = send_reporting(&io, socket, 0, 16).await;
+
+                sent.unwrap();
+                assert_eq!(peer.join().unwrap()[filled..], frame(&content, 0, 16));
+                let file = report.get().expect("reported");
+                assert!(file.buffered && file.error.is_none(), "{file:?}");
+                assert_eq!(pool.idle_pipes(), 0, "the prefix stayed in the pipe");
+            }
+        });
+    }
+
+    #[test]
+    fn linked_splice_reports_a_file_that_fails_to_read() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let (path, _) = pattern_file(10);
+        let (pool, reads) = (pool(1), reads(1024));
+        let io = connection(&reads, &pool, &path);
+        // Fails with an error that a read into a buffer is not tried for.
+        io.attach_file(std::fs::OpenOptions::new().write(true).open(&path).unwrap());
+
+        runtime.block_on(async {
+            let (socket, peer) = socket_pair(ROOMY);
+            let (sent, report) = send_reporting(&io, socket, 0, 4).await;
+
+            let error = sent.unwrap_err().to_string();
+            assert!(error.contains("linked file splice"), "{error}");
+            assert!(received(peer).is_empty(), "frame bytes reached the socket");
+            let file = report.get().expect("reported");
+            assert!(!file.buffered, "{file:?}");
+            assert_eq!(file.error.as_deref(), Some(error.as_str()));
+            assert_eq!(pool.idle_pipes(), 0);
         });
         std::fs::remove_file(path).unwrap();
     }
@@ -1049,14 +1227,7 @@ mod tests {
 
         runtime.block_on(async {
             let (socket, peer) = socket_pair(4096);
-            let mut filled = 0;
-            loop {
-                match (&socket).write(&[0; 4096]) {
-                    Ok(written) => filled += written,
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(error) => panic!("{error}"),
-                }
-            }
+            let filled = fill(&socket);
 
             let peer = receive_late(peer);
             send_linked(&io, socket, 0, 64 * 1024).await.unwrap();
@@ -1103,9 +1274,16 @@ mod tests {
             let (socket, peer) = socket_pair(ROOMY);
             drop(peer);
 
-            let error = send_linked(&io, socket, 0, 64 * 1024).await.unwrap_err();
+            let (sent, report) = send_reporting(&io, socket, 0, 64 * 1024).await;
 
-            assert!(error.to_string().contains("socket splice"), "{error}");
+            let error = sent.unwrap_err().to_string();
+            assert!(error.contains("socket splice"), "{error}");
+            let file = report.get().expect("reported");
+            assert!(
+                file.error.is_none(),
+                "the peer is gone, the file is fine: {file:?}"
+            );
+            assert!(!file.buffered);
             assert_eq!(pool.idle_pipes(), 0, "a pipe with bytes left is discarded");
         });
         std::fs::remove_file(path).unwrap();
