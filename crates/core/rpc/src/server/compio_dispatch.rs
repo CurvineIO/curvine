@@ -167,10 +167,15 @@ mod tests {
                 holder.release_reads();
             };
             let started = Instant::now();
-            let (data, ()) = futures::join!(waiter.read_local_file(0, 5, 5), release);
+            // Timed here: the join also waits for the release.
+            let read = async {
+                let data = waiter.read_local_file(0, 5, 5).await;
+                (data, started.elapsed())
+            };
+            let ((data, waited), ()) = futures::join!(read, release);
 
             assert_eq!(&data.unwrap()[..], b"first");
-            assert!(started.elapsed() >= WAIT, "did not wait");
+            assert!(waited >= WAIT, "did not wait");
             assert!(waiter.last_read_time() < WAIT);
         });
 
