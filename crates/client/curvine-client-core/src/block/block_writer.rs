@@ -642,8 +642,12 @@ impl BlockWriter {
                             WriterAdapter::new(fs_context, &located, &addr, pos, block_size).await
                         }
                     },
-                    |addr, _| {
-                        fs_context.add_failed_worker(addr);
+                    |addr, e| {
+                        // Classified like the original open callback: a
+                        // request-level error drops the replacement from
+                        // this block without excluding the worker from
+                        // later allocations (#2967).
+                        fs_context.record_worker_failure(addr, e);
                         failed_addrs.push(addr.clone());
                     },
                 )

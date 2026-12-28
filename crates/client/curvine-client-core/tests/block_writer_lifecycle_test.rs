@@ -30,6 +30,7 @@ use curvine_runtime::common::Utils;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use futures::poll;
 use prost::Message as _;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -828,16 +829,21 @@ fn three_replica_open_degrades_when_one_worker_fails() {
     });
 }
 
-/// Answers one replacement request (#2966) and records the failed ids sent.
+/// Answers replacement requests (#2966) in order and records the failed ids
+/// each one sent.
 struct ScriptedReplacer {
-    answer: Mutex<Option<FsResult<LocatedBlock>>>,
+    answers: Mutex<VecDeque<FsResult<LocatedBlock>>>,
     requests: Mutex<Vec<Vec<u32>>>,
 }
 
 impl ScriptedReplacer {
     fn new(answer: FsResult<LocatedBlock>) -> Self {
+        Self::with_answers(vec![answer])
+    }
+
+    fn with_answers(answers: Vec<FsResult<LocatedBlock>>) -> Self {
         Self {
-            answer: Mutex::new(Some(answer)),
+            answers: Mutex::new(answers.into()),
             requests: Mutex::new(Vec::new()),
         }
     }
@@ -846,10 +852,10 @@ impl ScriptedReplacer {
 impl ReplicaReplacer for ScriptedReplacer {
     async fn replace(&self, _block: &ExtendedBlock, failed: &[u32]) -> FsResult<LocatedBlock> {
         self.requests.lock().unwrap().push(failed.to_vec());
-        self.answer
+        self.answers
             .lock()
             .unwrap()
-            .take()
+            .pop_front()
             .unwrap_or_else(|| Err(FsError::common("no more replacements")))
     }
 }
@@ -1528,5 +1534,118 @@ fn batch_write_errors_are_classified_by_the_breaker() {
         assert_eq!(ctx.exclude_workers(), vec![273]);
         assert!(!ctx.is_failed_worker(&w1));
         assert!(!ctx.is_failed_worker(&transient_worker));
+    });
+}
+
+// Replacement workers (#2966) go through the same breaker as the original
+// replicas (#2967): their open errors are classified, not hard-excluded.
+
+// Write fresh block `id` opened on `[w1, w2, w3]` while a scripted master
+// answers the first replacement request with `[w1, w3, w4]` and the second
+// with `[w1, w3, w5]`. Returns the failed ids sent with each request, the
+// replicas the writer opened and the replicas that committed the block.
+async fn write_with_two_replacements(
+    ctx: &Arc<FsContext>,
+    id: i64,
+    [w1, w2, w3, w4, w5]: [&WorkerAddress; 5],
+) -> (Vec<Vec<u32>>, Vec<u32>, Vec<u32>) {
+    let block = ExtendedBlock::new(id, 0, StorageType::Disk, FileType::File);
+    let replicas = |workers: [&WorkerAddress; 3]| {
+        LocatedBlock::new(block.clone(), workers.into_iter().cloned().collect())
+    };
+    let replacer = ScriptedReplacer::with_answers(vec![
+        Ok(replicas([w1, w3, w4])),
+        Ok(replicas([w1, w3, w5])),
+    ]);
+    let locate = replicas([w1, w2, w3]);
+    let mut writer = BlockWriter::open_with_replacer(ctx.clone(), locate, 0, 64, Some(&replacer))
+        .await
+        .unwrap();
+    let open_ids: Vec<u32> = writer
+        .located_block()
+        .locs
+        .iter()
+        .map(|w| w.worker_id)
+        .collect();
+    writer.write(DataSlice::from_str("replaced")).await.unwrap();
+    let commit = writer.complete().await.unwrap();
+    let committed_ids: Vec<u32> = commit.locations.iter().map(|l| l.worker_id).collect();
+    let requests = replacer.requests.lock().unwrap().clone();
+    (requests, open_ids, committed_ids)
+}
+
+/// A request-level open error on a replacement worker drops it from the block
+/// but leaves it allocatable. The original replica w2 also fails its open with
+/// `BlockIsWriting`, so routing either call site (the open callback or the
+/// replacement `on_failure`) back to `add_failed_worker` fails this test.
+#[test]
+fn request_level_open_error_on_a_replacement_worker_does_not_exclude_it() {
+    let (reject, _) = rejection(
+        Arc::new(|| {
+            FsError::BlockIsWriting(curvine_core_error::ErrorImpl::with_source(
+                "block 380 is already being written".into(),
+            ))
+        }),
+        None,
+    );
+    let (w1, _obs1) = spawn_mock_worker(281, None);
+    let (w2, _obs2) = spawn_mock_worker_with(282, Some(RequestStatus::Open), reject.clone());
+    let (w3, _obs3) = spawn_mock_worker(283, None);
+    let (w4, _obs4) = spawn_mock_worker_with(284, Some(RequestStatus::Open), reject);
+    let (w5, _obs5) = spawn_mock_worker(285, None);
+    // Even a threshold of 1 must not exclude a worker for a request-level error.
+    let ctx = remote_test_context_with_threshold(1);
+
+    ctx.clone_runtime().block_on(async {
+        let (requests, open_ids, committed_ids) =
+            write_with_two_replacements(&ctx, 380, [&w1, &w2, &w3, &w4, &w5]).await;
+        // w2 failed the open, then w4, the first replacement; w5 took the slot.
+        assert_eq!(requests, vec![vec![282], vec![284]]);
+        assert_eq!(open_ids, vec![281, 283, 285]);
+        assert_eq!(committed_ids, vec![281, 283, 285]);
+        assert!(
+            !ctx.is_failed_worker(&w2),
+            "original replica w2 must stay allocatable"
+        );
+        assert!(
+            !ctx.is_failed_worker(&w4),
+            "replacement w4 must stay allocatable"
+        );
+        assert!(ctx.exclude_workers().is_empty());
+    });
+}
+
+/// A hard open error on a replacement worker still trips its breaker at once.
+#[test]
+fn hard_open_error_on_a_replacement_worker_trips_the_breaker() {
+    let (w1, _obs1) = spawn_mock_worker(291, None);
+    // Rejects the open with the fixture's generic, transient error.
+    let (w2, _obs2) = spawn_mock_worker(292, Some(RequestStatus::Open));
+    let (w3, _obs3) = spawn_mock_worker(293, None);
+    let (reject, _) = rejection(
+        Arc::new(|| FsError::disk_out_of_space("no space left on any dir")),
+        None,
+    );
+    let (w4, _obs4) = spawn_mock_worker_with(294, Some(RequestStatus::Open), reject);
+    let (w5, _obs5) = spawn_mock_worker(295, None);
+    // One transient error stays below this threshold, so only the hard class
+    // can exclude after a single failure.
+    let ctx = remote_test_context_with_threshold(3);
+
+    ctx.clone_runtime().block_on(async {
+        let (requests, open_ids, committed_ids) =
+            write_with_two_replacements(&ctx, 390, [&w1, &w2, &w3, &w4, &w5]).await;
+        assert_eq!(requests, vec![vec![292], vec![294]]);
+        assert_eq!(open_ids, vec![291, 293, 295]);
+        assert_eq!(committed_ids, vec![291, 293, 295]);
+        assert!(
+            !ctx.is_failed_worker(&w2),
+            "one transient error is below the threshold"
+        );
+        assert!(
+            ctx.is_failed_worker(&w4),
+            "a hard error must exclude replacement w4"
+        );
+        assert_eq!(ctx.exclude_workers(), vec![294]);
     });
 }
