@@ -227,7 +227,7 @@ impl SplicePool {
     ///
     /// Takes the smallest idle pipe that is large enough, so that a small
     /// request does not leave a large one to grow another pipe.
-    pub(super) async fn acquire(self: &Rc<Self>, capacity: usize) -> IOResult<Option<SpliceLease>> {
+    pub(super) fn acquire(self: &Rc<Self>, capacity: usize) -> IOResult<Option<SpliceLease>> {
         let slot = match self.slots.clone().try_acquire_owned() {
             Ok(slot) => slot,
             Err(TryAcquireError::NoPermits) => return Ok(None),
@@ -457,7 +457,7 @@ mod tests {
         let pool = pool(1);
 
         runtime.block_on(async {
-            let lease = pool.acquire(1).await.unwrap().unwrap();
+            let lease = pool.acquire(1).unwrap().unwrap();
             // One slot, which the prefix takes.
             let writer = lease.pipe().write.as_raw_fd();
             // SAFETY: `writer` is an open pipe.
@@ -624,112 +624,91 @@ mod tests {
 
     #[test]
     fn splice_pool_is_bounded_grows_and_reuses_exclusive_pipe_slots() {
-        let Some(runtime) = ring_runtime() else {
-            return;
-        };
         let pool = Rc::new(SplicePool::new(1, MAX_IDLE_BYTES_PER_SHARD, 0));
         let large = 64 * page_size() * 2;
 
-        runtime.block_on(async {
-            let mut lease = pool.acquire(page_size()).await.unwrap().unwrap();
-            let first = descriptor(&lease);
-            let second = compio::time::timeout(Duration::from_secs(10), pool.acquire(1)).await;
-            let second = second.expect("it waited for a pipe").unwrap();
-            assert!(second.is_none(), "the only pipe was lent twice");
+        let mut lease = pool.acquire(page_size()).unwrap().unwrap();
+        let first = descriptor(&lease);
+        let second = pool.acquire(1).unwrap();
+        assert!(second.is_none(), "the only pipe was lent twice");
 
-            // Filled and drained, it is lent again, and grown.
-            lease.writer();
-            lease.drained();
-            drop(lease);
-            let mut lease = pool.acquire(large).await.unwrap().unwrap();
-            assert_eq!(descriptor(&lease), first);
-            assert!(lease.pipe().capacity >= large);
+        // Filled and drained, it is lent again, and grown.
+        lease.writer();
+        lease.drained();
+        drop(lease);
+        let mut lease = pool.acquire(large).unwrap().unwrap();
+        assert_eq!(descriptor(&lease), first);
+        assert!(lease.pipe().capacity >= large);
 
-            // Left filled, it is not.
-            lease.writer();
-            drop(lease);
-            assert!(pool.idle.borrow().is_empty());
-            let lease = pool.acquire(1).await.unwrap().unwrap();
-            drop(lease);
-            assert_eq!(pool.idle.borrow().len(), 1);
-        });
+        // Left filled, it is not.
+        lease.writer();
+        drop(lease);
+        assert!(pool.idle.borrow().is_empty());
+        let lease = pool.acquire(1).unwrap().unwrap();
+        drop(lease);
+        assert_eq!(pool.idle.borrow().len(), 1);
     }
 
     #[test]
     fn a_pipe_the_kernel_will_not_grow_is_kept() {
-        let Some(runtime) = ring_runtime() else {
-            return;
-        };
         let pool = pool(1);
 
-        runtime.block_on(async {
-            // A new pipe is kept as well.
-            assert!(pool.acquire(usize::MAX).await.unwrap().is_none());
-            assert_eq!(pool.idle.borrow().len(), 1);
+        // A new pipe is kept as well.
+        assert!(pool.acquire(usize::MAX).unwrap().is_none());
+        assert_eq!(pool.idle.borrow().len(), 1);
 
-            // So is one that comes from the pool.
-            assert!(pool.acquire(usize::MAX).await.unwrap().is_none());
-            assert_eq!(pool.idle.borrow().len(), 1, "the pipe was closed");
-        });
+        // So is one that comes from the pool.
+        assert!(pool.acquire(usize::MAX).unwrap().is_none());
+        assert_eq!(pool.idle.borrow().len(), 1, "the pipe was closed");
     }
 
     #[test]
     fn the_smallest_pipe_that_fits_is_taken() {
-        let Some(runtime) = ring_runtime() else {
-            return;
-        };
         let pool = pool(2);
         let large = 64 * page_size() * 2;
 
-        runtime.block_on(async {
-            for large_returned_last in [true, false] {
-                let small = pool.acquire(1).await.unwrap().unwrap();
-                let big = pool.acquire(large).await.unwrap().unwrap();
-                let (small_fd, big_fd) = (descriptor(&small), descriptor(&big));
-                if large_returned_last {
-                    drop(small);
-                    drop(big);
-                } else {
-                    drop(big);
-                    drop(small);
-                }
-
-                let lease = pool.acquire(1).await.unwrap().unwrap();
-                assert_eq!(descriptor(&lease), small_fd);
-                let other = pool.acquire(large).await.unwrap().unwrap();
-                assert_eq!(descriptor(&other), big_fd);
+        for large_returned_last in [true, false] {
+            let small = pool.acquire(1).unwrap().unwrap();
+            let big = pool.acquire(large).unwrap().unwrap();
+            let (small_fd, big_fd) = (descriptor(&small), descriptor(&big));
+            if large_returned_last {
+                drop(small);
+                drop(big);
+            } else {
+                drop(big);
+                drop(small);
             }
-        });
+
+            let lease = pool.acquire(1).unwrap().unwrap();
+            assert_eq!(descriptor(&lease), small_fd);
+            let other = pool.acquire(large).unwrap().unwrap();
+            assert_eq!(descriptor(&other), big_fd);
+        }
     }
 
     #[test]
     fn idle_pipes_are_limited_by_their_total_capacity() {
-        let Some(runtime) = ring_runtime() else {
-            return;
-        };
         let large = 64 * page_size() * 2;
         let pool = Rc::new(SplicePool::new(4, 2 * large, FRAME));
 
-        runtime.block_on(async {
-            // The pipes in use are not limited.
-            let mut burst = Vec::new();
-            for _ in 0..4 {
-                burst.push(pool.acquire(large).await.unwrap().unwrap());
-            }
-            drop(burst);
-            assert_eq!(pool.idle.borrow().len(), 2);
+        // The pipes in use are not limited.
+        let mut burst = Vec::new();
+        for _ in 0..4 {
+            burst.push(pool.acquire(large).unwrap().unwrap());
+        }
+        drop(burst);
+        assert_eq!(pool.idle.borrow().len(), 2);
 
-            // All of them can be lent again.
-            let mut burst = Vec::new();
-            for _ in 0..4 {
-                burst.push(pool.acquire(1).await.unwrap().unwrap());
-            }
-            assert!(pool.idle.borrow().is_empty());
-            drop(burst);
-            // Two large pipes and two new ones, which are smaller.
-            let idle: usize = pool.idle.borrow().iter().map(|pipe| pipe.capacity).sum();
-            assert!(idle <= 2 * large, "{idle}");
-        });
+        // All of them can be lent again.
+        let mut burst = Vec::new();
+        for _ in 0..4 {
+            burst.push(pool.acquire(1).unwrap().unwrap());
+        }
+        assert!(pool.idle.borrow().is_empty());
+        drop(burst);
+        // Two large pipes and two new ones, which are smaller.
+        let idle: usize = pool.idle.borrow().iter().map(|pipe| pipe.capacity).sum();
+        assert!(idle <= 2 * large, "{idle}");
     }
 
     #[test]
