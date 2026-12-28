@@ -1600,7 +1600,8 @@ fn request_level_open_error_on_a_replacement_worker_does_not_exclude_it() {
         let (requests, open_ids, committed_ids) =
             write_with_two_replacements(&ctx, 380, [&w1, &w2, &w3, &w4, &w5]).await;
         // w2 failed the open, then w4, the first replacement; w5 took the slot.
-        assert_eq!(requests, vec![vec![282], vec![284]]);
+        // The second request still lists w2, whose breaker stays closed.
+        assert_eq!(requests, vec![vec![282], vec![282, 284]]);
         assert_eq!(open_ids, vec![281, 283, 285]);
         assert_eq!(committed_ids, vec![281, 283, 285]);
         assert!(
@@ -1635,7 +1636,7 @@ fn hard_open_error_on_a_replacement_worker_trips_the_breaker() {
     ctx.clone_runtime().block_on(async {
         let (requests, open_ids, committed_ids) =
             write_with_two_replacements(&ctx, 390, [&w1, &w2, &w3, &w4, &w5]).await;
-        assert_eq!(requests, vec![vec![292], vec![294]]);
+        assert_eq!(requests, vec![vec![292], vec![292, 294]]);
         assert_eq!(open_ids, vec![291, 293, 295]);
         assert_eq!(committed_ids, vec![291, 293, 295]);
         assert!(
@@ -1647,5 +1648,36 @@ fn hard_open_error_on_a_replacement_worker_trips_the_breaker() {
             "a hard error must exclude replacement w4"
         );
         assert_eq!(ctx.exclude_workers(), vec![294]);
+    });
+}
+
+/// A transient open error on a replacement worker counts toward its threshold
+/// like one on an original replica, and one such error excludes neither.
+#[test]
+fn transient_open_error_on_a_replacement_worker_counts_toward_the_threshold() {
+    let (w1, _obs1) = spawn_mock_worker(301, None);
+    // w2 and w4 reject the open with the fixture's generic, transient error.
+    let (w2, _obs2) = spawn_mock_worker(302, Some(RequestStatus::Open));
+    let (w3, _obs3) = spawn_mock_worker(303, None);
+    let (w4, _obs4) = spawn_mock_worker(304, Some(RequestStatus::Open));
+    let (w5, _obs5) = spawn_mock_worker(305, None);
+    let ctx = remote_test_context_with_threshold(3);
+
+    ctx.clone_runtime().block_on(async {
+        let (requests, open_ids, committed_ids) =
+            write_with_two_replacements(&ctx, 400, [&w1, &w2, &w3, &w4, &w5]).await;
+        assert_eq!(requests, vec![vec![302], vec![302, 304]]);
+        assert_eq!(open_ids, vec![301, 303, 305]);
+        assert_eq!(committed_ids, vec![301, 303, 305]);
+        assert!(ctx.exclude_workers().is_empty());
+        // Each open failure was counted once: the next transient error on
+        // either worker is its second, still below the threshold of 3.
+        for (name, worker) in [("original replica w2", &w2), ("replacement w4", &w4)] {
+            assert_eq!(
+                ctx.record_worker_failure(worker, &FsError::common("transient hiccup")),
+                FailureTransition::Counted { consecutive: 2 },
+                "{name}"
+            );
+        }
     });
 }

@@ -163,8 +163,9 @@ where
 /// Asks the master for replacement replicas of a freshly allocated block
 /// whose replicas failed to open before any byte was written (#2966).
 ///
-/// `failed` lists the worker ids that failed to open. The returned block
-/// carries its full new replica list.
+/// `failed` lists every worker id that failed to open for this block so far,
+/// including the ones an earlier request already replaced. The returned
+/// block carries its full new replica list.
 pub trait ReplicaReplacer {
     fn replace(
         &self,
@@ -207,15 +208,19 @@ impl ReplaceOutcome {
 /// Refills `inners` up to its original replica count after open failures on
 /// a fresh block (#2966).
 ///
-/// Each attempt asks `replace` for new locations, passing the workers that
-/// failed since the previous attempt, and opens the returned workers that
-/// are neither already open nor known to have failed. A replacement that
-/// fails to open is reported via `on_failure` and goes into the next
-/// request. Stops after `attempts` requests, when every replica is open, or
-/// on the first `replace` error; the writer then keeps the replicas it has,
-/// as the degraded open did before. A `FsError::NoAvailableWorker` answer
-/// counts as `Degraded`, any other `replace` error as `RpcError`. Returns the
-/// outcome and the last block the master returned.
+/// Each attempt asks `replace` for new locations, passing every worker that
+/// failed for this block so far, and opens the returned workers that are
+/// neither already open nor known to have failed. A replacement that fails
+/// to open is reported via `on_failure` and joins the next request. Earlier
+/// failures stay in every request: the master excludes the block's current
+/// replicas, the listed workers and the client's `exclude_workers`, which
+/// holds only open breakers (#2967), so a worker replaced after a
+/// request-level or below-threshold transient error would otherwise be
+/// eligible again. Stops after `attempts` requests, when every replica is
+/// open, or on the first `replace` error; the writer then keeps the replicas
+/// it has, as the degraded open did before. A `FsError::NoAvailableWorker`
+/// answer counts as `Degraded`, any other `replace` error as `RpcError`.
+/// Returns the outcome and the last block the master returned.
 async fn replace_failed_replicas<T, Rep, RepFut, Open, OpenFut, OnFail>(
     inners: &mut Vec<T>,
     failed: Vec<u32>,
@@ -234,6 +239,8 @@ where
 {
     let target = inners.len() + failed.len();
     let mut all_failed = failed.clone();
+    // Failures since the previous request. Every request sends `all_failed`;
+    // this only tells whether asking again can get a different answer.
     let mut pending = failed;
     let mut last = None;
 
@@ -246,7 +253,8 @@ where
             // failed: asking again would get the same answer.
             break;
         }
-        let located = match replace(std::mem::take(&mut pending)).await {
+        pending.clear();
+        let located = match replace(all_failed.clone()).await {
             Ok(v) => v,
             Err(e) => {
                 // The caller logs the outcome once per open.
@@ -1471,9 +1479,34 @@ mod tests {
 
         assert_eq!(outcome, ReplaceOutcome::Replaced);
         assert_eq!(ids(&inners), vec![1, 3, 5]);
-        // The second request reports the replacement that failed to open.
-        assert_eq!(requests, vec![vec![2], vec![4]]);
+        // The second request adds the replacement that failed to open and
+        // still lists worker 2: its breaker may be closed (#2967), so only
+        // the request keeps the master from handing it back.
+        assert_eq!(requests, vec![vec![2], vec![2, 4]]);
         assert_eq!(reported, vec![4]);
+    }
+
+    #[tokio::test]
+    async fn replacement_requests_keep_every_earlier_failure() {
+        let mut inners = vec![replica(1), replica(3)];
+        let (outcome, requests, reported) = run_replacement(
+            &mut inners,
+            vec![2],
+            3,
+            vec![
+                Ok(located(&[1, 3, 4])),
+                Ok(located(&[1, 3, 5])),
+                Ok(located(&[1, 3, 6])),
+            ],
+            &[4, 5],
+        )
+        .await;
+
+        assert_eq!(outcome, ReplaceOutcome::Replaced);
+        assert_eq!(ids(&inners), vec![1, 3, 6]);
+        // Failed replacements stay listed too, not only the original replica.
+        assert_eq!(requests, vec![vec![2], vec![2, 4], vec![2, 4, 5]]);
+        assert_eq!(reported, vec![4, 5]);
     }
 
     #[tokio::test]
