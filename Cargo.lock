@@ -1808,8 +1808,7 @@ dependencies = [
 [[package]]
 name = "compio"
 version = "0.19.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5cf9e29d3c2d2a37078198795631b61d2b5c9cab68191e31526fe342d742135"
+source = "git+https://github.com/thuongle2210/compio.git?rev=1a2c4ae291791b88d6e836e2dce84114850f3f4d#1a2c4ae291791b88d6e836e2dce84114850f3f4d"
 dependencies = [
  "compio-buf",
  "compio-driver",
@@ -1822,8 +1821,7 @@ dependencies = [
 [[package]]
 name = "compio-buf"
 version = "0.8.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b51a2c35873865376ed4cdb6cfeb602b6cf569815f017ddd7bd8f86ad49b34c7"
+source = "git+https://github.com/thuongle2210/compio.git?rev=1a2c4ae291791b88d6e836e2dce84114850f3f4d#1a2c4ae291791b88d6e836e2dce84114850f3f4d"
 dependencies = [
  "arrayvec",
  "bytes",
@@ -1832,9 +1830,8 @@ dependencies = [
 
 [[package]]
 name = "compio-driver"
-version = "0.12.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce1f07e864382cbb51d601416dc41cb1dc99ad3a01c6745cece55e431ca547fe"
+version = "0.12.3"
+source = "git+https://github.com/thuongle2210/compio.git?rev=1a2c4ae291791b88d6e836e2dce84114850f3f4d#1a2c4ae291791b88d6e836e2dce84114850f3f4d"
 dependencies = [
  "bitflags 2.13.2",
  "cfg_aliases",
@@ -1861,9 +1858,8 @@ dependencies = [
 
 [[package]]
 name = "compio-executor"
-version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94961c5908b02bbb082e046968b8ee3d18995845a5c261376f0b0b5c95c87c2b"
+version = "0.1.2"
+source = "git+https://github.com/thuongle2210/compio.git?rev=1a2c4ae291791b88d6e836e2dce84114850f3f4d#1a2c4ae291791b88d6e836e2dce84114850f3f4d"
 dependencies = [
  "compio-log",
  "compio-send-wrapper",
@@ -1875,8 +1871,7 @@ dependencies = [
 [[package]]
 name = "compio-io"
 version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3a354e085c4046dd8d2d9d514cf8c15c615eb8adf6c5f41dbf7899420457e9b"
+source = "git+https://github.com/thuongle2210/compio.git?rev=1a2c4ae291791b88d6e836e2dce84114850f3f4d#1a2c4ae291791b88d6e836e2dce84114850f3f4d"
 dependencies = [
  "compio-buf",
  "futures-util",
@@ -1890,18 +1885,16 @@ dependencies = [
 
 [[package]]
 name = "compio-log"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9dd867f29de59e4eff577dfeee3744cb0a264249f3faaf11945e8be79a3c3c62"
+version = "0.2.0"
+source = "git+https://github.com/thuongle2210/compio.git?rev=1a2c4ae291791b88d6e836e2dce84114850f3f4d#1a2c4ae291791b88d6e836e2dce84114850f3f4d"
 dependencies = [
  "tracing",
 ]
 
 [[package]]
 name = "compio-net"
-version = "0.12.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83a98e3cbbb78772c84d2791a875006d0cedcc7ccbb2748a7e6839509c5e6394"
+version = "0.12.1"
+source = "git+https://github.com/thuongle2210/compio.git?rev=1a2c4ae291791b88d6e836e2dce84114850f3f4d#1a2c4ae291791b88d6e836e2dce84114850f3f4d"
 dependencies = [
  "compio-buf",
  "compio-driver",
@@ -1920,9 +1913,8 @@ dependencies = [
 
 [[package]]
 name = "compio-runtime"
-version = "0.12.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "654e146c5769425ced7299e6d2667cf0e94d11a3cd841998fc29bf04b327fbfd"
+version = "0.12.1"
+source = "git+https://github.com/thuongle2210/compio.git?rev=1a2c4ae291791b88d6e836e2dce84114850f3f4d#1a2c4ae291791b88d6e836e2dce84114850f3f4d"
 dependencies = [
  "compio-buf",
  "compio-driver",
@@ -1930,6 +1922,7 @@ dependencies = [
  "compio-io",
  "compio-log",
  "compio-send-wrapper",
+ "core_affinity",
  "futures-util",
  "libc",
  "pin-project-lite",
@@ -2059,6 +2052,17 @@ name = "core-foundation-sys"
 version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
+
+[[package]]
+name = "core_affinity"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a034b3a7b624016c6e13f5df875747cc25f884156aad2abd12b6c46797971342"
+dependencies = [
+ "libc",
+ "num_cpus",
+ "winapi",
+]
 
 [[package]]
 name = "cpufeatures"
@@ -4227,7 +4231,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4388,7 +4392,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "778e2ac28f6c47af28e4907f13ffd1e1ddbd400980a9abd7c8df189bf578a5ad"
 dependencies = [
  "libc",
- "windows-sys 0.60.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5547,7 +5551,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.6.7",
+ "socket2 0.5.10",
  "system-configuration 0.6.1",
  "tokio",
  "tower-service",
@@ -5901,7 +5905,7 @@ dependencies = [
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6685,7 +6689,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "07033963ba89ebaf1584d767badaa2e8fcec21aedea6b8c0346d487d49c28667"
 dependencies = [
  "cfg-if",
- "windows-targets 0.53.3",
+ "windows-targets 0.48.5",
 ]
 
 [[package]]
@@ -7381,7 +7385,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9034,7 +9038,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash 2.1.1",
  "rustls 0.23.35",
- "socket2 0.6.7",
+ "socket2 0.5.10",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -9071,9 +9075,9 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.6.7",
+ "socket2 0.5.10",
  "tracing",
- "windows-sys 0.60.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -9713,7 +9717,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -10888,7 +10892,7 @@ dependencies = [
  "getrandom 0.3.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -11933,7 +11937,7 @@ version = "0.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0978bf7171b3d90bac376700cb56d606feb40f251a475a5d6634613564460b22"
 dependencies = [
- "windows-sys 0.60.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
