@@ -173,6 +173,41 @@ mod tests {
     }
 
     #[test]
+    fn bytes_read_beyond_the_response_count_against_the_budget() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        const WAIT: Duration = Duration::from_millis(200);
+        let path = temp_file(b"first");
+        let reads = Rc::new(ReadAdmission::new(2, 5));
+        let holder = CompioConnectionIo::new(reads.clone());
+        let waiter = CompioConnectionIo::new(reads);
+        holder.attach_file(File::open(&path).unwrap());
+        waiter.attach_file(File::open(&path).unwrap());
+
+        runtime.block_on(async {
+            // As for a verified read: whole chunks are loaded, part of them sent.
+            holder.read_local_file(0, 5, 1).await.unwrap();
+            let release = async {
+                compio::time::sleep(WAIT).await;
+                holder.release_reads();
+            };
+            let started = Instant::now();
+            // Timed here: the join also waits for the release.
+            let read = async {
+                let data = waiter.read_local_file(0, 1, 1).await;
+                (data, started.elapsed())
+            };
+            let ((data, waited), ()) = futures::join!(read, release);
+
+            data.unwrap();
+            assert!(waited >= WAIT, "did not wait");
+        });
+
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn the_wait_for_the_limits_is_not_counted_as_read_time() {
         let Some(runtime) = ring_runtime() else {
             return;
