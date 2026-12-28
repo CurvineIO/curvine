@@ -2215,11 +2215,10 @@ impl TransferStore for PostgresTransferStore {
         owner: &str,
         lease_epoch: u64,
         now_ms: i64,
-        limit: usize,
+        task_ids: &[String],
     ) -> FsResult<Vec<StaleTaskAttempt>> {
         let run_id_value = db_u64(run_id)?;
         let lease_epoch_value = db_u64(lease_epoch)?;
-        let limit = db_limit(limit)?;
         self.transaction(|tx| {
             // Locking the job row keeps this transaction, which locks several
             // task rows, ordered with batched reports and attempt starts.
@@ -2236,15 +2235,15 @@ impl TransferStore for PostgresTransferStore {
             if !owner_valid {
                 return Ok(Vec::new());
             }
+            // `task_ids` is one array parameter, so no placeholder batching
+            // is needed here.
             let rows = tx
                 .query(
                     "select record_json, spec_blob from transfer_tasks
-                     where job_id = $1 and run_id = $2 and state = 2
-                       and stale_deadline_at < $3
-                     order by stale_deadline_at asc
-                     limit $4
+                     where job_id = $1 and run_id = $2 and task_id = any($3)
+                       and state = 2 and stale_deadline_at < $4
                      for update",
-                    &[&job_id, &run_id_value, &now_ms, &limit],
+                    &[&job_id, &run_id_value, &task_ids, &now_ms],
                 )
                 .map_err(postgres_err)?;
             let mut stale = Vec::with_capacity(rows.len());

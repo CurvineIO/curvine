@@ -1894,6 +1894,34 @@ impl FsDir {
         Ok((block, assigned))
     }
 
+    /// Replaces failed replicas of an unwritten last block and journals the
+    /// new `locs` through the AddBlock entry, which replays a file's block
+    /// list as a whole (#2966). Returns the block and its new locations.
+    pub fn replace_block_workers_inode(
+        &mut self,
+        audit_path: &str,
+        inode: &mut InodePtr,
+        block_id: i64,
+        failed: &[u32],
+        added: &[WorkerAddress],
+    ) -> FsResult<(ExtendedBlock, Vec<BlockLocation>)> {
+        let file = inode.as_file_mut()?;
+        let added: Vec<u32> = added.iter().map(|w| w.worker_id).collect();
+        let locs = file.replace_unwritten_block_workers(block_id, failed, &added)?;
+        let block = ExtendedBlock {
+            id: block_id,
+            len: 0,
+            alloc_opts: None,
+            storage_type: file.storage_policy.storage_type,
+            file_type: file.file_type,
+        };
+
+        self.store.apply_new_block(inode.as_ref(), &[])?;
+        self.journal_writer
+            .log_add_block(self, audit_path, inode.as_file_ref()?, vec![])?;
+        Ok((block, locs))
+    }
+
     pub fn get_locations(&self, meta: &BlockMeta) -> CommonResult<Vec<BlockLocation>> {
         if let Some(locs) = &meta.locs {
             Ok(locs.clone())
