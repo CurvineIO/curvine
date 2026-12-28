@@ -560,6 +560,7 @@ mod tests {
             max_read_ops_per_shard: 32,
             max_read_bytes_per_shard: "64MB".to_string(),
             splice_read: true,
+            linked_splice_read: true,
         };
 
         let encoded = toml::to_string(&conf).unwrap();
@@ -577,6 +578,7 @@ mod tests {
 
         let both = conf("[worker]\nenable_splice = true\n[worker.compio]\nsplice_read = true\n");
         assert!(both.enable_splice && both.compio.splice_read);
+        assert!(!both.compio.linked_splice_read);
         let legacy_only = conf("[worker]\nenable_splice = true\n");
         assert!(legacy_only.enable_splice && !legacy_only.compio.splice_read);
     }

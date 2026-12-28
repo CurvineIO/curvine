@@ -13,7 +13,8 @@
 // limitations under the License.
 
 //! A Tokio client against a Worker that serves its blocks on Compio shards.
-//! Shared by the plain, verified and splice runs, which need a process each.
+//! Shared by the plain, verified, splice and linked splice runs, which need a
+//! process each.
 
 use bytes::BytesMut;
 use curvine_config::ClusterConf;
@@ -54,6 +55,8 @@ struct Reads {
     forwarded: i64,
     spliced: i64,
     splice_fallbacks: i64,
+    linked: i64,
+    linked_failures: i64,
 }
 
 /// A Worker counter. It is a total of this process.
@@ -79,6 +82,8 @@ impl Reads {
             forwarded: value("compio_forwarded_requests"),
             spliced: value("compio_splice_read_count"),
             splice_fallbacks: value("compio_splice_read_fallbacks"),
+            linked: value("compio_linked_splice_read_count"),
+            linked_failures: value("compio_linked_splice_read_failures"),
         })
     }
 }
@@ -179,11 +184,14 @@ async fn read_in_chunks(
         forwarded: after.forwarded - before.forwarded,
         spliced: after.spliced - before.spliced,
         splice_fallbacks: after.splice_fallbacks - before.splice_fallbacks,
+        linked: after.linked - before.linked,
+        linked_failures: after.linked_failures - before.linked_failures,
     })
 }
 
-/// `verify` checks block checksums on read, `splice` enables `compio.splice_read`.
-pub fn run(verify: bool, splice: bool) -> CommonResult<()> {
+/// `verify` checks block checksums on read, `splice` enables `compio.splice_read`
+/// and `linked` `compio.linked_splice_read`.
+pub fn run(verify: bool, splice: bool, linked: bool) -> CommonResult<()> {
     if !io_uring_available() {
         let required = std::env::var("CURVINE_REQUIRE_IO_URING").as_deref() == Ok("1");
         assert!(!required, "io_uring is required but unavailable");
@@ -202,6 +210,7 @@ pub fn run(verify: bool, splice: bool) -> CommonResult<()> {
             conf.worker.io_stage_metrics_enabled = verify;
             conf.worker.compio.ring_capacity = 256;
             conf.worker.compio.splice_read = splice;
+            conf.worker.compio.linked_splice_read = linked;
             // Asks for file-backed read payloads on Tokio, which a shard does not use.
             conf.worker.enable_send_file = true;
             conf.client.short_circuit = false;
@@ -272,6 +281,8 @@ pub fn run(verify: bool, splice: bool) -> CommonResult<()> {
         };
         assert_eq!(plain.spliced - before.spliced, spliced);
         assert_eq!(plain.splice_fallbacks, before.splice_fallbacks);
+        let linked_reads = if linked { spliced } else { 0 };
+        assert_eq!(plain.linked - before.linked, linked_reads);
 
         if splice && !verify {
             // Larger than a new pipe, which is grown for them.
@@ -279,6 +290,7 @@ pub fn run(verify: bool, splice: bool) -> CommonResult<()> {
             assert!(large.spliced > 0);
             assert_eq!(large.spliced, large.on_shard);
             assert_eq!(large.splice_fallbacks, 0);
+            assert_eq!(large.linked, if linked { large.spliced } else { 0 });
             // Larger than any pipe: read into a buffer. The file's short last
             // chunk still fits one.
             let oversized = read_in_chunks(&testing, &path, &expected, 2048 * 1024).await?;
@@ -318,6 +330,7 @@ pub fn run(verify: bool, splice: bool) -> CommonResult<()> {
         );
         // The writes above were served on Tokio, from socket to disk.
         assert_eq!(after.forwarded, 0, "a shard received a write");
+        assert_eq!(after.linked_failures, 0, "a linked read was not sent");
 
         // Only the run that enables stage metrics exports them.
         let text = Worker::get_metrics()?.text_output()?;

@@ -17,6 +17,8 @@ use crate::worker::handler::BlockHandler;
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
 use crate::worker::handler::ReadHandler;
 use crate::worker::replication::worker_replication_handler::WorkerReplicationHandler;
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+use crate::worker::storage::PositionalRead;
 use crate::worker::task::TaskManager;
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
 use crate::worker::Worker;
@@ -24,6 +26,8 @@ use curvine_core_error::err_box;
 use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_fs_api::RpcCode;
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+use curvine_io::{IOError, IOResult};
 use curvine_model::{
     CompatibilityPolicy, CompatibilityVerdict, TransferKind, TransferTaskInfo, TransferTaskResult,
 };
@@ -37,6 +41,8 @@ use curvine_runtime::runtime::Runtime;
 use curvine_runtime::sync::FastMutex;
 use log::info;
 use std::sync::Arc;
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+use std::time::Instant;
 
 /// Connection-level peer metadata for a data connection, resolved exactly once
 /// from the first data-plane open frame.
@@ -60,6 +66,22 @@ impl ConnectionPeer {
             ConnectionPeer::Unknown | ConnectionPeer::Legacy => false,
         }
     }
+}
+
+/// What a Compio shard keeps for one connection between requests.
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+#[derive(Default)]
+pub struct CompioReadState {
+    /// A linked splice read whose response is being sent.
+    linked: Option<LinkedRead>,
+}
+
+/// The read cursor moves once the whole response of this read has been sent.
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+struct LinkedRead {
+    request: Message,
+    read: PositionalRead,
+    started: Instant,
 }
 
 pub struct WorkerHandler {
@@ -87,6 +109,9 @@ pub struct WorkerHandler {
 
 impl MessageHandler for WorkerHandler {
     type Error = FsError;
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    type CompioState = CompioReadState;
+    #[cfg(not(all(feature = "compio-net", target_os = "linux")))]
     type CompioState = ();
 
     fn handle(&self, msg: &Message) -> FsResult<Message> {
@@ -138,7 +163,7 @@ impl MessageHandler for WorkerHandler {
         &self,
         msg: Message,
         io: &CompioConnectionIo,
-        _state: &mut (),
+        state: &mut CompioReadState,
     ) -> FsResult<CompioDispatch> {
         if RpcCode::from(msg.code()) != RpcCode::ReadBlock {
             // Only from a client that reuses a read connection for something
@@ -148,7 +173,7 @@ impl MessageHandler for WorkerHandler {
             return Ok(CompioDispatch::Forward(msg));
         }
         let reply = match msg.request_status() {
-            RequestStatus::Running => self.read_on_shard(&msg, io).await,
+            RequestStatus::Running => self.read_on_shard(msg, io, state).await,
             status => self
                 .session_on_shard(&msg, status, io)
                 .map(CompioDispatch::Handled),
@@ -159,6 +184,25 @@ impl MessageHandler for WorkerHandler {
             io.clear_file();
         }
         reply
+    }
+
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    fn compio_complete(&self, sent: &IOResult<()>, state: &mut CompioReadState) -> IOResult<()> {
+        let Some(linked) = state.linked.take() else {
+            return Ok(());
+        };
+        let metrics = Worker::get_metrics()?;
+        if sent.is_err() {
+            metrics.compio_linked_splice_read_failures.inc();
+            return Ok(());
+        }
+        let used_us = linked.started.elapsed().as_micros() as u64;
+        self.with_reader(&linked.request, |reader| {
+            reader.finish_splice_read(&linked.request, linked.read, used_us)
+        })
+        .map_err(|error| IOError::create(error.to_string()))?;
+        metrics.compio_linked_splice_read_count.inc();
+        Ok(())
     }
 }
 
@@ -216,9 +260,11 @@ impl WorkerHandler {
     #[cfg(all(feature = "compio-net", target_os = "linux"))]
     async fn read_on_shard(
         &self,
-        msg: &Message,
+        request: Message,
         io: &CompioConnectionIo,
+        state: &mut CompioReadState,
     ) -> FsResult<CompioDispatch> {
+        let msg = &request;
         self.before_dispatch(msg)?;
         let read = self.with_reader(msg, |reader| reader.plan_read(msg))?;
         // Not the wait for the shard's limits, which would look like a slow disk.
@@ -227,10 +273,22 @@ impl WorkerHandler {
         let mut failed = None;
         if io.splice_enabled() && read.is_splicable() {
             let response = msg.success();
-            let staged = io
-                .splice_local_file(&response, read.device_offset(), read.device_len())
-                .await;
+            let (offset, len) = (read.device_offset(), read.device_len());
+            let linked = io.linked_splice_enabled();
+            let staged = if linked {
+                io.link_local_file(&response, offset, len).await
+            } else {
+                io.splice_local_file(&response, offset, len).await
+            };
             match staged {
+                Ok(Some(spliced)) if linked => {
+                    state.linked = Some(LinkedRead {
+                        request,
+                        read,
+                        started: Instant::now(),
+                    });
+                    return Ok(CompioDispatch::Splice(spliced));
+                }
                 Ok(Some(spliced)) => {
                     self.with_reader(msg, |reader| {
                         reader.finish_splice_read(msg, read, used_us())

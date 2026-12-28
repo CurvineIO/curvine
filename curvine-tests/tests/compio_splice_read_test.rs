@@ -22,5 +22,5 @@ use curvine_core_error::CommonResult;
 
 #[test]
 fn compio_splice_read_preserves_exact_bytes_counts_and_path() -> CommonResult<()> {
-    compio_read_common::run(false, true)
+    compio_read_common::run(false, true, false)
 }
