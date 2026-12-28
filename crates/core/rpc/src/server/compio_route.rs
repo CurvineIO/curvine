@@ -78,12 +78,12 @@ pub(super) async fn first_protocol(
         };
         // The bytes stay on the socket, so another peek returns at once with the
         // same ones. Wait for the rest instead of spinning.
-        let retry_at = Instant::now() + pause;
-        if retry_at >= partial_deadline {
-            sleep_until(partial_deadline).await;
+        let now = Instant::now();
+        if now >= partial_deadline {
             return Err(prefix_timeout(timeout));
         }
-        sleep_until(retry_at).await;
+        // Not past the deadline, so there is a last look when it is reached.
+        sleep_until((now + pause).min(partial_deadline)).await;
         pause = (pause * 2).min(MAX_RETRY_PAUSE);
     }
 }
@@ -165,6 +165,29 @@ mod tests {
 
         let first = first_protocol(&server, LONG, false).await.unwrap().unwrap();
         assert_eq!(first.code, 9);
+        sender.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_prefix_completed_after_the_last_retry_is_still_seen() {
+        // Retries are about 100 ms apart by 230 ms, so the one after that would
+        // fall past this deadline.
+        let timeout = Duration::from_millis(320);
+        let (mut client, server) = pair().await;
+        let frame = request(5);
+        client.write_all(&frame[..10]).await.unwrap();
+        let sender = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            client.write_all(&frame[10..]).await.unwrap();
+            client
+        });
+
+        let first = first_protocol(&server, timeout, true)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(first.code, 5);
         sender.await.unwrap();
     }
 
