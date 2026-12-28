@@ -17,7 +17,8 @@
 use super::compio_admission::ReadAdmission;
 use super::compio_file::CompioLocalFile;
 use super::compio_splice::{
-    can_fall_back, splice_capacity, splice_prefix, CompioSpliceResponse, SplicePool,
+    can_fall_back, splice_capacity, splice_prefix, CompioSpliceResponse, LinkedRange, SpliceLease,
+    SplicePool,
 };
 use crate::message::Message;
 use crate::server::io_metrics::{ShardMetrics, StageTimer};
@@ -156,26 +157,18 @@ impl CompioConnectionIo {
         offset: u64,
         len: usize,
     ) -> IOResult<Option<CompioSpliceResponse>> {
-        let Some(pool) = self.splice.as_ref().filter(|_| len > 0) else {
+        let Some(splice) = self.admit_splice(response, offset, len).await? else {
             return Ok(None);
         };
-        let file = self.file.borrow().clone();
-        let file = file.ok_or_else(|| IOError::create("no file is attached to the connection"))?;
-        let Some(prefix) = splice_prefix(response, len, pool.max_frame_size())? else {
-            return Ok(None);
-        };
-        let Some(capacity) = splice_capacity(prefix.len(), offset, len) else {
-            return Ok(None);
-        };
+        let Admitted {
+            file,
+            prefix,
+            pipe,
+            bytes,
+            operation: _operation,
+        } = splice;
 
         let metrics = self.metrics.as_ref();
-        let waiting = StageTimer::start(metrics.map(|metrics| &metrics.admission));
-        let Some(pipe) = pool.acquire(capacity)? else {
-            return Ok(None);
-        };
-        let bytes = self.reads.bytes(len).await?;
-        let _operation = self.reads.operation().await?;
-        drop(waiting);
 
         let _in_flight = metrics.map(|metrics| InFlight::new(&metrics.read_ops));
         let _reading = StageTimer::start(metrics.map(|metrics| &metrics.io));
@@ -190,6 +183,77 @@ impl CompioConnectionIo {
             Err(error) if can_fall_back(&error) => Ok(None),
             Err(error) => Err(IOError::with_msg(error, "Compio file splice")),
         }
+    }
+
+    /// [`Self::splice_local_file`] that reads the file while the response is
+    /// sent: the splice into the pipe and the splice to the socket are submitted
+    /// to the ring as one linked pair.
+    ///
+    /// `None` if splice is not enabled, or no pipe is free or can hold the read.
+    /// Unlike [`Self::splice_local_file`], a file that does not support splice,
+    /// or that ends before the range, fails the send. The connection is closed
+    /// then. Call it once for a request, as [`Self::splice_local_file`].
+    pub async fn link_local_file(
+        &self,
+        response: &Message,
+        offset: u64,
+        len: usize,
+    ) -> IOResult<Option<CompioSpliceResponse>> {
+        let Some(splice) = self.admit_splice(response, offset, len).await? else {
+            return Ok(None);
+        };
+        let range = LinkedRange {
+            file: splice.file,
+            offset,
+            len,
+            operation: splice.operation,
+            io_time: self.metrics.as_ref().map(|metrics| metrics.io.clone()),
+            in_flight: self
+                .metrics
+                .as_ref()
+                .map(|metrics| InFlight::new(&metrics.read_ops)),
+        };
+        let staged = CompioSpliceResponse::stage_linked(splice.pipe, &splice.prefix, range)
+            .map_err(|error| IOError::with_msg(error, "Compio linked splice prefix"))?;
+        self.hold(splice.bytes);
+        self.read_time.set(Duration::ZERO);
+        Ok(Some(staged))
+    }
+
+    /// Wait for what a splice of `len` bytes needs. `None` if this read cannot
+    /// be spliced, and nothing is held then.
+    async fn admit_splice(
+        &self,
+        response: &Message,
+        offset: u64,
+        len: usize,
+    ) -> IOResult<Option<Admitted>> {
+        let Some(pool) = self.splice.as_ref().filter(|_| len > 0) else {
+            return Ok(None);
+        };
+        let file = self.file.borrow().clone();
+        let file = file.ok_or_else(|| IOError::create("no file is attached to the connection"))?;
+        let Some(prefix) = splice_prefix(response, len, pool.max_frame_size())? else {
+            return Ok(None);
+        };
+        let Some(capacity) = splice_capacity(prefix.len(), offset, len) else {
+            return Ok(None);
+        };
+
+        let metrics = self.metrics.as_ref();
+        let _waiting = StageTimer::start(metrics.map(|metrics| &metrics.admission));
+        let Some(pipe) = pool.acquire(capacity)? else {
+            return Ok(None);
+        };
+        let bytes = self.reads.bytes(len).await?;
+        let operation = self.reads.operation().await?;
+        Ok(Some(Admitted {
+            file,
+            prefix,
+            pipe,
+            bytes,
+            operation,
+        }))
     }
 
     /// Count `bytes` against the budget until the response is sent.
@@ -235,17 +299,26 @@ impl Drop for CompioConnectionIo {
     }
 }
 
-/// Counts a read in a gauge until it ends or is dropped.
-struct InFlight<'a>(&'a Gauge);
+/// What a splice holds before it moves any file bytes.
+struct Admitted {
+    file: CompioLocalFile,
+    prefix: BytesMut,
+    pipe: SpliceLease,
+    bytes: OwnedSemaphorePermit,
+    operation: OwnedSemaphorePermit,
+}
 
-impl<'a> InFlight<'a> {
-    fn new(gauge: &'a Gauge) -> Self {
+/// Counts a read in a gauge until it ends or is dropped.
+pub(super) struct InFlight(Gauge);
+
+impl InFlight {
+    fn new(gauge: &Gauge) -> Self {
         gauge.inc();
-        Self(gauge)
+        Self(gauge.clone())
     }
 }
 
-impl Drop for InFlight<'_> {
+impl Drop for InFlight {
     fn drop(&mut self) {
         self.0.dec();
     }

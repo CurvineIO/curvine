@@ -18,12 +18,12 @@ use curvine_io::{IOError, IOResult};
 use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 use std::sync::Arc;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Reads in flight and bytes held by read buffers. Waiters are served in order,
 /// and a waiter that is dropped takes nothing.
 pub(super) struct ReadAdmission {
-    operations: Semaphore,
+    operations: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
     max_bytes: usize,
     /// Reads waiting for bytes.
@@ -33,7 +33,7 @@ pub(super) struct ReadAdmission {
 impl ReadAdmission {
     pub(super) fn new(max_operations: usize, max_bytes: usize) -> Self {
         Self {
-            operations: Semaphore::new(max_operations),
+            operations: Arc::new(Semaphore::new(max_operations)),
             bytes: Arc::new(Semaphore::new(max_bytes)),
             max_bytes,
             waiting: Cell::new(0),
@@ -72,8 +72,8 @@ impl ReadAdmission {
     }
 
     /// Take one of the in-flight reads.
-    pub(super) async fn operation(&self) -> IOResult<SemaphorePermit<'_>> {
-        let permit = self.operations.acquire().await;
+    pub(super) async fn operation(&self) -> IOResult<OwnedSemaphorePermit> {
+        let permit = self.operations.clone().acquire_owned().await;
         permit.map_err(|_| IOError::create("read admission is closed"))
     }
 }
