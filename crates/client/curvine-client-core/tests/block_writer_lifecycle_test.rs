@@ -1442,12 +1442,12 @@ fn request_level_write_errors_never_exclude_the_worker() {
 
 #[test]
 fn connection_refused_trips_the_breaker_immediately() {
-    // A port nothing listens on: connecting is refused.
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // A port nothing listens on: connecting is refused. The socket stays bound,
+    // without listening, until the test ends, so no mock worker that another
+    // test starts meanwhile can take the port before the client connects.
+    let held = tokio::net::TcpSocket::new_v4().unwrap();
+    held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = held.local_addr().unwrap().port();
     let dead = WorkerAddress {
         worker_id: 252,
         hostname: "worker-252".into(),
@@ -1467,6 +1467,7 @@ fn connection_refused_trips_the_breaker_immediately() {
         assert!(ctx.is_failed_worker(&dead));
         assert_eq!(ctx.exclude_workers(), vec![252]);
     });
+    drop(held);
 }
 
 #[test]
