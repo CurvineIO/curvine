@@ -33,8 +33,6 @@ use curvine_rpc::message::{Builder, Message, RequestStatus, ResponseStatus};
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
 use curvine_rpc::server::{CompioConnectionIo, CompioDispatch};
 use curvine_runtime::common::SerdeUtils;
-#[cfg(all(feature = "compio-net", target_os = "linux"))]
-use curvine_runtime::common::TimeSpent;
 use curvine_runtime::runtime::Runtime;
 use curvine_runtime::sync::FastMutex;
 use log::info;
@@ -218,12 +216,12 @@ impl WorkerHandler {
         self.before_dispatch(msg)?;
         let read = self.with_reader(msg, |reader| reader.plan_read(msg))?;
 
-        let spend = TimeSpent::new();
         // A range in the sparse tail has no bytes to read, but is still admitted.
         let data = io
             .read_local_file(read.device_offset(), read.device_len(), read.response_len())
             .await;
-        let used_us = spend.used_us();
+        // Not the wait for the shard's limits, which would look like a slow disk.
+        let used_us = io.last_read_time().as_micros() as u64;
 
         self.with_reader(msg, |reader| reader.finish_read(msg, read, data, used_us))
     }
