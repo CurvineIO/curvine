@@ -75,6 +75,18 @@ impl Reads {
     }
 }
 
+/// Block files under `data_dir` that this process has open.
+fn open_block_files(data_dir: &str) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok())
+        .filter(|file| {
+            let name = file.file_name().and_then(|name| name.to_str());
+            file.starts_with(data_dir) && name.is_some_and(|name| name.starts_with("blk_"))
+        })
+        .collect()
+}
+
 fn compio_shard_threads() -> usize {
     std::fs::read_dir("/proc/self/task")
         .unwrap()
@@ -131,8 +143,10 @@ fn tokio_client_reads_through_compio_worker_with_same_shard_local_file_io() -> C
         writer.complete().await?;
         let before = Reads::now()?;
 
+        let data_dir = &testing.get_active_cluster_conf()?.worker.data_dir[0];
         let mut reader = fs.open(&path).await?;
         assert!(read_to_end(&mut reader).await? == expected);
+        assert!(!open_block_files(data_dir).is_empty());
         // Explicit offsets, forwards and backwards, in the same session.
         for offset in [3_000_003, 17, 1024 * 1024 + 3, expected.len() - 1000] {
             reader.seek(offset as i64).await?;
@@ -141,6 +155,9 @@ fn tokio_client_reads_through_compio_worker_with_same_shard_local_file_io() -> C
             assert!(part == expected[offset..offset + 1000], "at {offset}");
         }
         reader.complete().await?;
+        // The connection stays open in the client's pool; its file must not.
+        let open = open_block_files(data_dir);
+        assert!(open.is_empty(), "left open after the read: {open:?}");
 
         // Only the logical length grows, so the Worker has no bytes for the tail.
         let sparse_len = expected.len() + 200_000;
