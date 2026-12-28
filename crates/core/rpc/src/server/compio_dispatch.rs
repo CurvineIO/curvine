@@ -72,3 +72,34 @@ impl CompioConnectionIo {
         file.read_exact(offset, len).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::CompioConnectionIo;
+    use crate::server::compio_test_util::{ring_runtime, temp_file};
+    use std::fs::File;
+
+    #[test]
+    fn attaching_replaces_the_file_and_clearing_releases_it() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let first = temp_file(b"first");
+        let second = temp_file(b"other");
+        let io = CompioConnectionIo::new();
+
+        runtime.block_on(async {
+            for path in [&first, &second] {
+                io.attach_file(File::open(path).unwrap());
+                let data = io.read_local_file(0, 5).await.unwrap();
+                assert_eq!(&data[..], &std::fs::read(path).unwrap()[..]);
+            }
+            io.clear_file();
+            let error = io.read_local_file(0, 5).await.unwrap_err();
+            assert!(error.to_string().contains("no file is attached"), "{error}");
+        });
+
+        std::fs::remove_file(first).unwrap();
+        std::fs::remove_file(second).unwrap();
+    }
+}
