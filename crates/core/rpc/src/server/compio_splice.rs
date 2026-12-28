@@ -1,0 +1,248 @@
+// Copyright 2025 OPPO.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The pipes a Compio shard stages a response in, so that file bytes go from the
+//! page cache to the socket without a copy through user space.
+
+use compio::driver::SharedFd;
+use curvine_io::{IOError, IOResult};
+use log::debug;
+use std::cell::{OnceCell, RefCell};
+use std::fs::File;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::rc::Rc;
+use std::sync::Arc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+/// The largest pipe a response is staged in, which is also the kernel's default
+/// limit for a process without privileges.
+const MAX_PIPE_BYTES: usize = 1024 * 1024;
+
+/// The pipe capacity that holds `prefix_len` written bytes followed by `len`
+/// bytes of a file from `offset`, or `None` if it is over the limit.
+///
+/// A pipe holds pages: each page of the file takes a slot of its own, however
+/// little of it is used, and the prefix takes another.
+pub(super) fn splice_capacity(prefix_len: usize, offset: u64, len: usize) -> Option<usize> {
+    let page = page_size();
+    let skipped = (offset % page as u64) as usize;
+    let slots = prefix_len.div_ceil(page) + skipped.checked_add(len)?.div_ceil(page);
+    slots
+        .checked_mul(page)
+        .filter(|bytes| *bytes <= MAX_PIPE_BYTES)
+}
+
+fn page_size() -> usize {
+    // SAFETY: `sysconf` reads a constant of the running system.
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    usize::try_from(size).unwrap_or(4096)
+}
+
+struct Pipe {
+    read: SharedFd<File>,
+    write: SharedFd<File>,
+    capacity: usize,
+}
+
+impl Pipe {
+    fn new() -> io::Result<Self> {
+        let mut fds = [-1; 2];
+        // SAFETY: `fds` has room for the two descriptors.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: both descriptors are new and owned by nothing else.
+        let (read, write) = unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) };
+        // SAFETY: `write` is an open pipe.
+        let capacity = unsafe { libc::fcntl(write.as_raw_fd(), libc::F_GETPIPE_SZ) };
+        let capacity = usize::try_from(capacity).map_err(|_| io::Error::last_os_error())?;
+        Ok(Self {
+            read: SharedFd::new(read),
+            write: SharedFd::new(write),
+            capacity,
+        })
+    }
+
+    /// Grow the pipe to hold `bytes`. The kernel refuses a process without
+    /// privileges that already holds too much pipe memory.
+    fn reserve(&mut self, bytes: usize) -> io::Result<()> {
+        if self.capacity >= bytes {
+            return Ok(());
+        }
+        let bytes = libc::c_int::try_from(bytes).map_err(|_| io::ErrorKind::InvalidInput)?;
+        // SAFETY: `write` is an open pipe.
+        let capacity = unsafe { libc::fcntl(self.write.as_raw_fd(), libc::F_SETPIPE_SZ, bytes) };
+        self.capacity = usize::try_from(capacity).map_err(|_| io::Error::last_os_error())?;
+        Ok(())
+    }
+}
+
+/// The pipes of one Compio shard. Each serves one response at a time.
+pub(super) struct SplicePool {
+    slots: Arc<Semaphore>,
+    idle: RefCell<Vec<Pipe>>,
+}
+
+impl SplicePool {
+    pub(super) fn new(max_pipes: usize) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(max_pipes)),
+            idle: RefCell::default(),
+        }
+    }
+
+    /// The pool of the calling shard thread. The first call on a thread sets
+    /// its size; a shard thread serves one server.
+    pub(super) fn of_current_shard(max_pipes: usize) -> Rc<Self> {
+        thread_local!(static SHARD: OnceCell<Rc<SplicePool>> = const { OnceCell::new() });
+        SHARD.with(|shard| shard.get_or_init(|| Rc::new(Self::new(max_pipes))).clone())
+    }
+
+    /// An empty pipe of at least `capacity` bytes. Waits while all are in use.
+    /// `None` if the kernel gives no such pipe.
+    pub(super) async fn acquire(self: &Rc<Self>, capacity: usize) -> IOResult<Option<SpliceLease>> {
+        let slot = self.slots.clone().acquire_owned().await;
+        let slot = slot.map_err(|_| IOError::create("the splice pool is closed"))?;
+
+        let idle = {
+            let mut idle = self.idle.borrow_mut();
+            let fits = idle.iter().rposition(|pipe| pipe.capacity >= capacity);
+            match fits {
+                Some(index) => Some(idle.swap_remove(index)),
+                None => idle.pop(),
+            }
+        };
+        let pipe = idle.map_or_else(Pipe::new, Ok).and_then(|mut pipe| {
+            pipe.reserve(capacity)?;
+            Ok(pipe)
+        });
+
+        match pipe {
+            Ok(pipe) => Ok(Some(SpliceLease {
+                pool: self.clone(),
+                pipe: Some(pipe),
+                empty: true,
+                _slot: slot,
+            })),
+            Err(error) => {
+                debug!("no splice pipe of {capacity} bytes: {error}");
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// One pipe, for one response. It goes back to the pool only if it is empty:
+/// what is left in it would be sent ahead of the next response.
+pub(super) struct SpliceLease {
+    pool: Rc<SplicePool>,
+    pipe: Option<Pipe>,
+    empty: bool,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl SpliceLease {
+    fn pipe(&self) -> &Pipe {
+        self.pipe.as_ref().expect("a lease holds its pipe")
+    }
+
+    pub(super) fn reader(&self) -> SharedFd<File> {
+        self.pipe().read.clone()
+    }
+
+    /// The writing end. The pipe counts as filled from now on.
+    pub(super) fn writer(&mut self) -> SharedFd<File> {
+        self.empty = false;
+        self.pipe().write.clone()
+    }
+
+    /// Everything written to the pipe has been read from it.
+    pub(super) fn drained(&mut self) {
+        self.empty = true;
+    }
+}
+
+impl Drop for SpliceLease {
+    fn drop(&mut self) {
+        // A dirty pipe is closed, once no operation in the kernel holds it.
+        if let Some(pipe) = self.pipe.take().filter(|_| self.empty) {
+            self.pool.idle.borrow_mut().push(pipe);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{page_size, splice_capacity, SpliceLease, SplicePool, MAX_PIPE_BYTES};
+    use crate::server::compio_test_util::ring_runtime;
+    use std::os::fd::AsRawFd;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    fn descriptor(lease: &SpliceLease) -> i32 {
+        lease.reader().as_raw_fd()
+    }
+
+    #[test]
+    fn splice_capacity_accounts_for_prefix_and_file_page_ranges() {
+        let page = page_size();
+        let pages = |count: usize| Some(count * page);
+        assert_eq!(splice_capacity(22, 0, page), pages(2));
+        // A range that starts inside a page reaches into one more.
+        assert_eq!(splice_capacity(22, 1, page), pages(3));
+        assert_eq!(splice_capacity(22, page as u64 - 1, 2), pages(3));
+        assert_eq!(splice_capacity(22, page as u64, 64 * page), pages(65));
+        assert_eq!(splice_capacity(page + 1, 0, 1), pages(3));
+
+        assert_eq!(
+            splice_capacity(22, 0, MAX_PIPE_BYTES - page),
+            Some(MAX_PIPE_BYTES)
+        );
+        assert_eq!(splice_capacity(22, 0, MAX_PIPE_BYTES), None);
+        assert_eq!(splice_capacity(22, 0, usize::MAX), None);
+    }
+
+    #[test]
+    fn splice_pool_is_bounded_grows_and_reuses_exclusive_pipe_slots() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let pool = Rc::new(SplicePool::new(1));
+        let large = 64 * page_size() * 2;
+
+        runtime.block_on(async {
+            let mut lease = pool.acquire(page_size()).await.unwrap().unwrap();
+            let first = descriptor(&lease);
+            let second = compio::time::timeout(Duration::from_millis(50), pool.acquire(1)).await;
+            assert!(second.is_err(), "the only pipe was lent twice");
+
+            // Filled and drained, it is lent again, and grown.
+            lease.writer();
+            lease.drained();
+            drop(lease);
+            let mut lease = pool.acquire(large).await.unwrap().unwrap();
+            assert_eq!(descriptor(&lease), first);
+            assert!(lease.pipe().capacity >= large);
+
+            // Left filled, it is not.
+            lease.writer();
+            drop(lease);
+            assert!(pool.idle.borrow().is_empty());
+            let lease = pool.acquire(1).await.unwrap().unwrap();
+            drop(lease);
+            assert_eq!(pool.idle.borrow().len(), 1);
+        });
+    }
+}
