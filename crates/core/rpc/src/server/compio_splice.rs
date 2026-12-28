@@ -27,7 +27,7 @@ use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::rc::Rc;
 use std::sync::Arc;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 /// The largest pipe a response is staged in, which is also the kernel's default
 /// limit for a process without privileges.
@@ -221,14 +221,20 @@ impl SplicePool {
         })
     }
 
-    /// An empty pipe of at least `capacity` bytes. Waits while all are in use.
-    /// `None` if the kernel gives no such pipe.
+    /// An empty pipe of at least `capacity` bytes. `None` if all are in use or
+    /// the kernel gives no such pipe. It does not wait for one: a pipe is in use
+    /// until a peer, which may be slow, has taken its response.
     ///
     /// Takes the smallest idle pipe that is large enough, so that a small
     /// request does not leave a large one to grow another pipe.
     pub(super) async fn acquire(self: &Rc<Self>, capacity: usize) -> IOResult<Option<SpliceLease>> {
-        let slot = self.slots.clone().acquire_owned().await;
-        let slot = slot.map_err(|_| IOError::create("the splice pool is closed"))?;
+        let slot = match self.slots.clone().try_acquire_owned() {
+            Ok(slot) => slot,
+            Err(TryAcquireError::NoPermits) => return Ok(None),
+            Err(TryAcquireError::Closed) => {
+                return Err(IOError::create("the splice pool is closed"))
+            }
+        };
 
         let idle = {
             let mut idle = self.idle.borrow_mut();
@@ -538,7 +544,7 @@ mod tests {
     }
 
     #[test]
-    fn pipe_wait_does_not_hold_operation_or_byte_admission() {
+    fn a_splice_without_a_free_pipe_is_a_fallback_and_holds_nothing() {
         let Some(runtime) = ring_runtime() else {
             return;
         };
@@ -546,18 +552,18 @@ mod tests {
         let (pool, reads) = (pool(1), reads(20));
         let first = connection(&reads, &pool, &path);
         let second = connection(&reads, &pool, &path);
-        let buffered = connection(&reads, &pool, &path);
 
         runtime.block_on(async {
             let staged = first.splice_local_file(&response(), 0, 10).await.unwrap();
             assert!(staged.is_some());
             let request = response();
-            let second = second.splice_local_file(&request, 0, 10);
-            futures::pin_mut!(second);
-            assert!(waits(second.as_mut()).await, "the only pipe is in use");
+            let busy = second.splice_local_file(&request, 0, 10);
+            let busy = compio::time::timeout(Duration::from_secs(10), busy).await;
+            let busy = busy.expect("it waited for a pipe").unwrap();
+            assert!(busy.is_none(), "the only pipe is in use");
 
             // The rest of the budget and the one read slot are free.
-            assert!(!waits(buffered.read_local_file(0, 10, 10)).await);
+            assert!(!waits(second.read_local_file(0, 10, 10)).await);
         });
         std::fs::remove_file(path).unwrap();
     }
@@ -627,8 +633,9 @@ mod tests {
         runtime.block_on(async {
             let mut lease = pool.acquire(page_size()).await.unwrap().unwrap();
             let first = descriptor(&lease);
-            let second = compio::time::timeout(Duration::from_millis(50), pool.acquire(1)).await;
-            assert!(second.is_err(), "the only pipe was lent twice");
+            let second = compio::time::timeout(Duration::from_secs(10), pool.acquire(1)).await;
+            let second = second.expect("it waited for a pipe").unwrap();
+            assert!(second.is_none(), "the only pipe was lent twice");
 
             // Filled and drained, it is lent again, and grown.
             lease.writer();
