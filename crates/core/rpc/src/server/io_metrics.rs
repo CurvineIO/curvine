@@ -23,8 +23,9 @@ use curvine_metrics::{Histogram, HistogramVec, Metrics};
 use once_cell::sync::OnceCell;
 use std::time::Instant;
 
-const BUCKETS_US: [f64; 16] = [
-    10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1e3, 2.5e3, 5e3, 1e4, 2.5e4, 5e4, 1e5, 5e5, 1e6, 5e6,
+const BUCKETS_US: [f64; 19] = [
+    1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1e3, 2.5e3, 5e3, 1e4, 2.5e4, 5e4, 1e5,
+    5e5, 1e6, 5e6,
 ];
 
 struct Registered {
@@ -40,7 +41,7 @@ struct Registered {
 }
 
 fn registered() -> Option<&'static Registered> {
-    static REGISTERED: OnceCell<Registered> = OnceCell::new();
+    static REGISTERED: OnceCell<Option<Registered>> = OnceCell::new();
     let register = || -> CommonResult<Registered> {
         Ok(Registered {
             stages: Metrics::new_histogram_vec_with_buckets(
@@ -76,10 +77,15 @@ fn registered() -> Option<&'static Registered> {
             )?,
         })
     };
+    // A failure is kept: a second attempt would report success, but its metrics
+    // would not be exported.
     REGISTERED
-        .get_or_try_init(register)
-        .inspect_err(|e| log::warn!("stage metrics are unavailable: {e}"))
-        .ok()
+        .get_or_init(|| {
+            register()
+                .inspect_err(|e| log::warn!("stage metrics are unavailable: {e}"))
+                .ok()
+        })
+        .as_ref()
 }
 
 /// Records the time from its creation to its drop, if it holds anything.
@@ -94,7 +100,7 @@ impl StageTimer {
 impl Drop for StageTimer {
     fn drop(&mut self) {
         if let Some((histogram, started)) = self.0.take() {
-            histogram.observe(started.elapsed().as_micros() as f64);
+            histogram.observe(started.elapsed().as_secs_f64() * 1e6);
         }
     }
 }
@@ -154,7 +160,7 @@ impl ShardMetrics {
 
 #[cfg(test)]
 mod tests {
-    use super::{RequestMetrics, StageTimer};
+    use super::{registered, RequestMetrics, StageTimer};
     use crate::handler::{HandlerService, TestMessageHandler};
     use crate::message::{Builder, PROTOCOL_USIZE};
     use crate::server::{NetworkBackend, RpcServer, ServerConf};
@@ -183,14 +189,17 @@ mod tests {
 
     #[test]
     fn enabled_stage_metrics_are_exported() {
-        let metrics = RequestMetrics::new(true, NetworkBackend::Tokio).unwrap();
-        let before = metrics.write.get_sample_count();
+        // Its own series, so that no other test counts in it.
+        let stages = &registered().unwrap().stages;
+        let write = stages.with_label_values(&["test", "write"]);
 
-        drop(StageTimer::start(Some(&metrics.write)));
+        drop(StageTimer::start(Some(&write)));
 
-        assert!(metrics.write.get_sample_count() > before);
+        assert_eq!(write.get_sample_count(), 1);
+        // Much less than a microsecond, and still counted.
+        assert!(write.get_sample_sum() > 0.0);
         let text = Metrics::text_output().unwrap();
-        let line = r#"rpc_stage_duration_us_count{backend="tokio",stage="write"}"#;
+        let line = r#"rpc_stage_duration_us_count{backend="test",stage="write"}"#;
         assert!(text.contains(line), "{text}");
     }
 
@@ -205,6 +214,7 @@ mod tests {
         rt.block_on(listener.wait_startup()).unwrap();
         let metrics = RequestMetrics::new(true, NetworkBackend::Tokio).unwrap();
         let handled = metrics.handler.get_sample_count();
+        let written = metrics.write.get_sample_count();
 
         let mut client = TcpStream::connect(addr).unwrap();
         client
@@ -221,7 +231,7 @@ mod tests {
         // The handler stage is recorded before the response is written.
         assert!(metrics.handler.get_sample_count() > handled);
         let deadline = Instant::now() + Duration::from_secs(10);
-        while metrics.write.get_sample_count() == 0 {
+        while metrics.write.get_sample_count() == written {
             assert!(Instant::now() < deadline, "the write was never recorded");
             std::thread::sleep(Duration::from_millis(5));
         }
