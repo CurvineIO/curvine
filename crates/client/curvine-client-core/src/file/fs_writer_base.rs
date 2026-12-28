@@ -22,7 +22,7 @@ use curvine_fs_api::Path;
 use curvine_io::DataSlice;
 use curvine_model::{
     CommitBlock, ExtendedBlock, FileAllocOpts, FileBlocks, FileStatus, LocatedBlock, SetAttrOpts,
-    WriteFileBlocks, CAP_RESIZE_RELEASE_BLOCK,
+    WriteFileBlocks,
 };
 use curvine_runtime::common::FastHashSet;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
@@ -328,7 +328,7 @@ impl FsWriterBase {
 
     /// Hands the unused pre-allocated block to the next request that releases
     /// it: a CompleteFile, or a resize whose leader confirmed
-    /// [`CAP_RESIZE_RELEASE_BLOCK`].
+    /// `curvine_model::CAP_RESIZE_RELEASE_BLOCK`.
     ///
     /// The block itself is taken here so it can never be written after a request
     /// that may already have released it, but the id stays pending until a
@@ -350,24 +350,20 @@ impl FsWriterBase {
     /// answered.
     fn adopt_release(&mut self) -> Option<i64> {
         if self.pending_release.is_none() {
-            let candidate = self.first_block.as_ref().map(|v| v.block.id).or_else(|| {
-                self.fs_context
-                    .orphan_release_for(self.path.path())
-                    .map(|(_, block_id)| block_id)
-            });
+            let inode = self.file_blocks.status.id;
+            let block_id = self
+                .first_block
+                .as_ref()
+                .map(|v| v.block.id)
+                .or_else(|| self.fs_context.orphan_release_for(inode))?;
 
-            let block_id = candidate?;
-
-            if !self.fs_context.record_orphan_release(
-                self.path.path(),
-                self.file_blocks.status.id,
-                block_id,
-            ) {
+            if !self.fs_context.record_orphan_release(inode, block_id) {
                 // Carrying the release is still the safe move: failing here
                 // would drop this writer, and with it the only id for the
                 // block. Only a request cancelled in this state can lose it.
                 warn!(
-                    "this client already tracks the releases of {} files, so releasing block                      {block_id} of {} could not be resumed after a cancelled write",
+                    "this client already tracks the releases of {} files, so releasing block \
+                     {block_id} of {} could not be resumed after a cancelled write",
                     ORPHAN_RELEASE_CAPACITY,
                     self.path.path()
                 );
@@ -391,7 +387,7 @@ impl FsWriterBase {
     fn confirm_release(&mut self) {
         if let Some(block_id) = self.pending_release {
             self.fs_context
-                .clear_orphan_release(self.path.path(), block_id);
+                .clear_orphan_release(self.file_blocks.status.id, block_id);
         }
         self.pending_release = None;
     }
@@ -943,42 +939,43 @@ mod tests {
     fn a_cancelled_writer_leaves_its_release_for_the_next_one() {
         let context = orphan_release_context();
         let block_id = 4_242;
-        let path = "/cancel.data";
+        let inode = 17;
 
         // What the aborted buffer task leaves behind when its resize never came
-        // back: the session copy of the id.
-        assert!(context.record_orphan_release(path, 17, block_id));
+        // back: the session copy of the id, attached to the file rather than to
+        // the path the writer happened to open.
+        assert!(context.record_orphan_release(inode, block_id));
 
         // The next writer of the same file has no pre-allocation of its own, but
         // adopts the id on the request that carries it, so its resize still
         // releases the untouched block.
-        let mut writer = empty_file_writer(context.clone(), 17);
+        let mut writer = empty_file_writer(context.clone(), inode);
         assert_eq!(writer.release_block_for_request(), Some(block_id));
         assert_eq!(
-            context.orphan_release_for(path),
-            Some((17, block_id)),
+            context.orphan_release_for(inode),
+            Some(block_id),
             "carrying the id leaves the record in place, so a cancel keeps it"
         );
 
         // Answering the request is what forgets the record for good.
         writer.confirm_release();
         assert_eq!(
-            context.orphan_release_for(path),
+            context.orphan_release_for(inode),
             None,
             "an answered release leaves nothing behind"
         );
 
         // The resize entry point adopts it too, for a writer that reaches the
         // resize without a flush first.
-        assert!(context.record_orphan_release(path, 17, block_id));
-        let mut writer = empty_file_writer(context.clone(), 17);
+        assert!(context.record_orphan_release(inode, block_id));
+        let mut writer = empty_file_writer(context.clone(), inode);
         assert!(writer.has_pending_release());
         assert_eq!(writer.pending_release, Some(block_id));
 
-        // A stale answer may not clear a newer obligation for the same path.
-        assert!(context.record_orphan_release(path, 17, block_id + 1));
+        // A stale answer may not clear a newer obligation for the same file.
+        assert!(context.record_orphan_release(inode, block_id + 1));
         writer.confirm_release();
-        assert_eq!(context.orphan_release_for(path), Some((17, block_id + 1)));
+        assert_eq!(context.orphan_release_for(inode), Some(block_id + 1));
     }
 
     #[test]
@@ -987,7 +984,7 @@ mod tests {
         // The session already owes a release for every file it can track.
         let capacity = ORPHAN_RELEASE_CAPACITY as i64;
         for inode in 0..capacity {
-            assert!(context.record_orphan_release(&format!("/file-{inode}"), inode, 1));
+            assert!(context.record_orphan_release(inode, 1));
         }
 
         let block = LocatedBlock::new(
@@ -1001,7 +998,7 @@ mod tests {
         assert!(writer.has_pending_release());
         assert_eq!(writer.pending_release, Some(11));
         assert_eq!(
-            context.orphan_release_for("/cancel.data"),
+            context.orphan_release_for(10_000),
             None,
             "nothing was recorded for the refused file"
         );

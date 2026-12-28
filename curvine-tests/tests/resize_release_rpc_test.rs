@@ -187,7 +187,7 @@ fn a_write_open_settles_the_release_a_cancelled_writer_left() -> CommonResult<()
         let inode = master.file_status(path.path())?.id;
         let context = fs.fs_client().context().clone();
         assert!(
-            context.record_orphan_release(path.path(), inode, pre_allocated[0]),
+            context.record_orphan_release(inode, pre_allocated[0]),
             "the session accepts the obligation"
         );
         drop(writer);
@@ -246,7 +246,7 @@ fn a_resize_settles_the_release_a_cancelled_writer_left() -> CommonResult<()> {
 
         let inode = master.file_status(path.path())?.id;
         let context = fs.fs_client().context().clone();
-        assert!(context.record_orphan_release(path.path(), inode, pre_allocated[0]));
+        assert!(context.record_orphan_release(inode, pre_allocated[0]));
         drop(writer);
 
         fs.resize(&path, FileAllocOpts::with_truncate(0)).await?;
@@ -255,9 +255,58 @@ fn a_resize_settles_the_release_a_cancelled_writer_left() -> CommonResult<()> {
             "the resize must release the block it opens over"
         );
         assert!(
-            context.orphan_release_for(path.path()).is_none(),
+            context.orphan_release_for(inode).is_none(),
             "the settled record is gone"
         );
+        Ok(())
+    })
+}
+
+/// The obligation belongs to the file, not to the path the cancelled writer
+/// opened: reopening through a hard link must settle it just the same, or the
+/// alias would transfer the untouched block before its id is adopted.
+#[test]
+fn a_hard_link_alias_settles_the_release_a_cancelled_writer_left() -> CommonResult<()> {
+    let _counts = rpc_count_guard();
+    let testing = Testing::builder().default().build()?;
+    let cluster = testing.start_cluster()?;
+    let mut conf = testing.get_active_cluster_conf()?;
+    conf.client.short_circuit = false;
+    conf.client.block_size = BLOCK_SIZE;
+    conf.client.alloc_first_block_on_create = true;
+    let rt = Arc::new(conf.client_rpc_conf().create_runtime());
+    let fs = testing.get_fs(Some(rt.clone()), Some(conf))?;
+    let master = cluster.get_active_master_fs();
+
+    rt.block_on(async move {
+        fs.handshake().await?;
+
+        let path = Path::from_str("/resize_release/alias.data")?;
+        let alias = Path::from_str("/resize_release/alias.link")?;
+        let writer = fs.create(&path, true).await?;
+        let pre_allocated = master_block_ids(&master, path.path())?;
+        assert_eq!(pre_allocated.len(), 1, "create pre-allocates block 0");
+
+        let inode = master.file_status(path.path())?.id;
+        let context = fs.fs_client().context().clone();
+        assert!(context.record_orphan_release(inode, pre_allocated[0]));
+        drop(writer);
+
+        fs.link(&path, &alias).await?;
+        assert_eq!(master.file_status(alias.path())?.id, inode, "same file");
+
+        let mut writer = fs.open_for_write(&alias, false).await?;
+        assert!(
+            !master_block_ids(&master, alias.path())?.contains(&pre_allocated[0]),
+            "the alias open must release the block before taking it over"
+        );
+        writer.seek(BLOCK_SIZE * 2).await?;
+        writer.write(b"z").await?;
+        writer.complete().await?;
+
+        let mut expect = vec![0u8; (BLOCK_SIZE * 2) as usize];
+        expect.push(b'z');
+        assert_eq!(read_all(&fs, &path).await?, expect);
         Ok(())
     })
 }

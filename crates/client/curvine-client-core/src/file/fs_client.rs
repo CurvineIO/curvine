@@ -1259,24 +1259,53 @@ impl FsClient {
     /// handed to the opener and refuses to release them, so the untouched tail
     /// would be extended into a hole no worker ever wrote.
     ///
-    /// The record is looked up by path in the session, so an open that owes
-    /// nothing pays no request, a path the master does not know yet (a create)
-    /// is not an error, and a follower-routed reply cannot make the lookup
-    /// stale. The release itself rides on a flush: `CompleteFile` carries it in
-    /// every master version, and `len` never shrinks the file, so passing zero
-    /// leaves the length alone.
+    /// The session keys the obligation by inode, so the path has to be resolved
+    /// to find it — but only while the session owes something, which the cheap
+    /// `has_orphan_releases` check keeps off the normal path. Resolving also
+    /// keeps the record attached to the *file*: a hard link or bind-view alias
+    /// opened instead reaches the same inode. The release itself rides on a
+    /// flush: `CompleteFile` carries it in every master version, and `len` never
+    /// shrinks the file, so passing zero leaves the length alone.
     async fn settle_orphan_release(&self, path: &Path) -> FsResult<()> {
-        let Some((inode, block_id)) = self.context.orphan_release_for(path.path()) else {
+        if !self.context.has_orphan_releases() {
+            return Ok(());
+        }
+
+        let inode = match self.file_status(path).await {
+            Ok(status) => status.id,
+            // Nothing to settle for a path that does not exist yet (a create)
+            // or no longer exists (deleted elsewhere while the obligation was
+            // recorded): the open's own flags decide what happens next, and a
+            // record for a vanished file is aged out of the session registry.
+            Err(FsError::FileNotFound(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+
+        let Some(block_id) = self.context.orphan_release_for(inode) else {
             return Ok(());
         };
 
-        // Cleared only after the answer: a settlement that was cancelled has to
-        // be retried by the next open, and one that already applied the release
-        // makes this a no-op.
-        self.flush_file_by_id(path, inode, 0, Vec::new(), Some(block_id))
-            .await?;
-        self.context.clear_orphan_release(path.path(), block_id);
-        Ok(())
+        match self
+            .flush_file_by_id(path, inode, 0, Vec::new(), Some(block_id))
+            .await
+        {
+            // Cleared only after the answer: a settlement that was cancelled
+            // has to be retried by the next open, and one that already applied
+            // the release makes this a no-op.
+            Ok(()) => {
+                self.context.clear_orphan_release(inode, block_id);
+                Ok(())
+            }
+            // The file was removed or replaced between the lookup and the
+            // flush: its blocks are gone with it, so the obligation is over.
+            // Reporting the error would leave the record behind and fail every
+            // later writable open of this path.
+            Err(FsError::FileNotFound(_)) => {
+                self.context.forget_orphan_release(inode);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn resize(&self, path: &Path, alloc_opts: FileAllocOpts) -> FsResult<FileBlocks> {

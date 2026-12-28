@@ -248,14 +248,10 @@ impl CurvineFileSystem {
         dst: &Path,
         flags: RenameFlags,
     ) -> FsResult<bool> {
-        let renamed = self.fs_client.rename(src, dst, flags).await?;
-        if renamed {
-            // A release this session still owes belongs to the file, so it
-            // follows the file to its new path.
-            self.fs_context
-                .rename_orphan_release(src.path(), dst.path());
-        }
-        Ok(renamed)
+        // Nothing to maintain here: a saved release is keyed by the file's
+        // inode, so a rename of the file, of a parent directory or an
+        // `EXCHANGE` leaves it attached to the file it belongs to.
+        self.fs_client.rename(src, dst, flags).await
     }
 
     pub async fn delete(&self, path: &Path, recursive: bool) -> FsResult<DeleteResult> {
@@ -268,13 +264,15 @@ impl CurvineFileSystem {
         recursive: bool,
         skip_trash: bool,
     ) -> FsResult<DeleteResult> {
-        let deleted = self
-            .fs_client
+        // A delete does not touch saved releases: a plain unlink may only drop
+        // one of the file's links, a move to the trash keeps the file alive,
+        // and a recursive delete covers descendants this call never names. The
+        // records are inode-keyed, so the ones whose file is really gone are
+        // dropped when a settlement finds it missing or when the sweep for a
+        // full registry ages them out.
+        self.fs_client
             .delete_with_opts(path, recursive, skip_trash)
-            .await?;
-        // A deleted file takes its owed release with it: its blocks are gone.
-        self.fs_context.forget_orphan_release(path.path());
-        Ok(deleted)
+            .await
     }
 
     /// Deletes without waiting for the master to reclaim the entry; see
