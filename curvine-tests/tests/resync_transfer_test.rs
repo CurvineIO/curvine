@@ -308,9 +308,14 @@ fn resync_runs_as_a_transfer_job() {
             .unwrap()
             .unwrap();
         let view = Path::from_str("/resync-e2e-view").unwrap();
-        fs.bind_mount(&view, source.mount_id, MountOptionsBuilder::new().build())
-            .await
-            .unwrap();
+        fs.bind_mount(
+            &view,
+            source.mount_id,
+            "",
+            MountOptionsBuilder::new().build(),
+        )
+        .await
+        .unwrap();
         let err = client
             .submit(TransferCommand::resync(
                 ufs_root.clone_uri(),

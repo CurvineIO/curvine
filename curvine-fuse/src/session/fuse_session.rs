@@ -34,8 +34,8 @@ use curvine_runtime::common::CommonUtils;
 use curvine_runtime::common::{ByteUnit, TimeSpent, Utils};
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use curvine_sys as sys;
-use curvine_sys::version::GIT_VERSION;
-use curvine_sys::{RawIO, SignalKind, SignalWatch};
+use curvine_sys::version::git_info;
+use curvine_sys::{RawIO, SignalGuard, SignalKind};
 use libc::{EAGAIN, EINTR, ENODEV, ENOENT};
 use log::{debug, error, info, warn};
 use std::collections::HashMap;
@@ -503,7 +503,7 @@ impl<T: FileSystem> FuseSession<T> {
         info!(
             "Create fuse session, git version: {}, mnt number: {}, loop task number: {},\
          io threads: {}, worker threads: {}, fuse channel size: {}",
-            GIT_VERSION,
+            git_info().commit,
             conf.mnt_number,
             channels[0].senders.len(),
             rt.io_threads(),
@@ -534,7 +534,24 @@ impl<T: FileSystem> FuseSession<T> {
         )
     }
 
+    /// Drives the session until it ends, installing the signal handlers here.
+    ///
+    /// Kept for callers outside this crate. A stream installed at this point
+    /// cannot catch a signal that arrived during their own startup work, so
+    /// callers that do such work should install a guard first and call
+    /// [`Self::run_with_signals`] instead (#2715).
     pub async fn run(&mut self) -> CommonResult<()> {
+        self.run_with_signals(SignalGuard::install()?).await
+    }
+
+    /// Drives the session until it ends, on the signal receivers of `signals`.
+    ///
+    /// `signals` must come from [`SignalGuard::install`] called before the
+    /// startup work that precedes this method (see `run_mount`): its receivers
+    /// already catch their signals, so one that arrives during the master
+    /// handshake or a hot-restart restore is queued here instead of killing the
+    /// process and leaving a dead mount behind (#2715).
+    pub async fn run_with_signals(&mut self, signals: SignalGuard) -> CommonResult<()> {
         info!("fuse session started running");
         let channels = std::mem::take(&mut self.channels);
         let mnts = std::mem::take(&mut self.mnts);
@@ -543,6 +560,13 @@ impl<T: FileSystem> FuseSession<T> {
         // One ShutdownOnce records the first shutdown cause; metrics stay a
         // single increment per session.
         let shutdown_once = ShutdownOnce::new(enabled);
+
+        // The receivers behind these futures were created before any startup
+        // work began (mount_run hands in an installed SignalGuard), so a
+        // signal that arrived while the master handshake or the restore was
+        // still running is already queued and handled here instead of having
+        // killed the process (#2715).
+        let (mut quit_signals, mut user1_signal) = signals.split();
 
         #[cfg(target_os = "linux")]
         let (device_lost_tx, device_lost_rx) = oneshot::channel::<DeviceLostEvent>();
@@ -571,7 +595,13 @@ impl<T: FileSystem> FuseSession<T> {
         #[cfg(not(target_os = "linux"))]
         let device_lost = std::future::pending::<Option<DeviceLostEvent>>();
 
+        // Biased on purpose: when several arms are ready, the earlier one wins.
+        // A quit signal queued during startup must outrank the reload arm, or a
+        // stop request is dropped while the successor reloads and keeps the
+        // mount alive.
         let run_result: CommonResult<()> = tokio::select! {
+            biased;
+
             res = &mut run_all_handle => {
                 match res {
                     Ok(Ok(())) => {
@@ -593,7 +623,7 @@ impl<T: FileSystem> FuseSession<T> {
                 }
             }
 
-            signal_result = SignalWatch::wait_quit() => {
+            signal_result = quit_signals.wait_quit() => {
                 match signal_result {
                     Ok(kind) => {
                         info!("received termination signal {}, initiating graceful shutdown of FUSE session...", kind);
@@ -614,7 +644,7 @@ impl<T: FileSystem> FuseSession<T> {
                 .await
             }
 
-            signal_result = SignalWatch::wait_one(SignalKind::User1) => {
+            signal_result = user1_signal.wait_user1() => {
                 match signal_result {
                     Ok(kind) => {
                         info!("received user signal {}, initiating graceful shutdown and persisting FUSE session state...", kind);
@@ -804,7 +834,8 @@ impl<T: FileSystem> FuseSession<T> {
             }
 
             for sender in channel.senders {
-                workers.spawn(async move { sender.start().await });
+                let shutdown_rx = shutdown_rx.clone();
+                workers.spawn(async move { sender.start(shutdown_rx).await });
             }
         }
 
@@ -839,7 +870,16 @@ impl<T: FileSystem> FuseSession<T> {
     }
 
     async fn persist_inner(&self, mnts: Vec<FuseMnt>, enabled: bool) -> CommonResult<()> {
-        let mut writer = StateWriter::create_private(self.state_file())?;
+        let file = self.state_file();
+        persist_state_file(&file, |writer| self.persist_to(writer, mnts, enabled)).await
+    }
+
+    async fn persist_to(
+        &self,
+        mut writer: StateWriter,
+        mnts: Vec<FuseMnt>,
+        enabled: bool,
+    ) -> CommonResult<()> {
         let ts = TimeSpent::new();
         info!("persist: task started, path={}", writer.path());
 
@@ -907,6 +947,12 @@ impl<T: FileSystem> FuseSession<T> {
     async fn restore(file: &str, conf: &FuseConf, fs: &T) -> FuseResult<Vec<FuseMnt>> {
         let enabled = conf.metrics_enabled;
         let result = Self::restore_inner(file, conf, fs, enabled).await;
+        if result.is_ok() {
+            // The successor reads the file once; a successful restore makes it
+            // disposable (issue #2716). A failed restore keeps it: it is the
+            // only record of what the old process persisted.
+            discard_state_file(file, "restored");
+        }
         if enabled {
             let status = if result.is_ok() {
                 STATE_STATUS_SUCCESS
@@ -979,6 +1025,129 @@ impl<T: FileSystem> FuseSession<T> {
             ts.used_ms()
         );
         Ok(mnts)
+    }
+}
+
+/// Writes a reload state file and removes it again if the write fails.
+///
+/// Only a file created here may be removed here: a creation error (including
+/// the exclusive create refusing a name that already exists) propagates as-is
+/// and the cleanup never runs, so a preexisting file that this persist does not
+/// own survives.
+async fn persist_state_file<F, Fut>(file: &str, write: F) -> CommonResult<()>
+where
+    F: FnOnce(StateWriter) -> Fut,
+    Fut: std::future::Future<Output = CommonResult<()>>,
+{
+    let writer = StateWriter::create_private(file)?;
+    let result = write(writer).await;
+    if result.is_err() {
+        // The successor never started, so the file it would have consumed is
+        // dead weight in a shared (often tmpfs) state_dir: remove it.
+        discard_state_file(file, "failed persist");
+    }
+    result
+}
+
+/// Removes a leftover state file, tolerating an absent one.
+fn discard_state_file(file: &str, context: &str) {
+    match std::fs::remove_file(file) {
+        Ok(()) => info!("discarded state file ({}) {}", context, file),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => warn!("could not discard state file ({}) {}: {}", context, file, e),
+    }
+}
+
+#[cfg(test)]
+mod discard_state_file_tests {
+    use super::{discard_state_file, persist_state_file};
+    use std::cell::Cell;
+    use std::path::Path;
+
+    fn unique_temp_path() -> String {
+        let dir = std::env::temp_dir();
+        let name = format!(
+            "curvine_fuse_discard_test_{}_{:016x}",
+            std::process::id(),
+            curvine_runtime::common::Utils::rand_id()
+        );
+        dir.join(name).to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn removes_an_existing_state_file() {
+        let path = unique_temp_path();
+        std::fs::write(&path, b"state").unwrap();
+
+        discard_state_file(&path, "test");
+
+        assert!(!Path::new(&path).exists());
+    }
+
+    #[test]
+    fn a_missing_file_is_not_an_error() {
+        let path = unique_temp_path();
+        discard_state_file(&path, "test"); // must not panic
+        assert!(!Path::new(&path).exists());
+    }
+
+    // A persist that fails after creating the file owns that file: remove it.
+    #[tokio::test]
+    async fn a_post_creation_persist_failure_removes_the_new_file() {
+        let path = unique_temp_path();
+
+        let result = persist_state_file(&path, |mut writer| async move {
+            writer.write_all(b"partial")?;
+            Err(std::io::Error::other("persist body failed").into())
+        })
+        .await;
+
+        assert!(result.is_err());
+        assert!(
+            !Path::new(&path).exists(),
+            "a failed persist must remove the file it created"
+        );
+    }
+
+    // The successor consumes the file, so a successful persist keeps it until
+    // the successor's restore finishes with it.
+    #[tokio::test]
+    async fn a_successful_persist_keeps_the_state_file() {
+        let path = unique_temp_path();
+
+        persist_state_file(&path, |mut writer| async move {
+            writer.write_all(b"state")?;
+            Ok(())
+        })
+        .await
+        .expect("persist must succeed");
+
+        assert!(Path::new(&path).exists());
+        discard_state_file(&path, "test cleanup");
+    }
+
+    // Creation failed, so this persist created nothing: an existing file with
+    // that name belongs to someone else and must survive.
+    #[tokio::test]
+    async fn a_creation_failure_preserves_a_preexisting_file() {
+        let path = unique_temp_path();
+        std::fs::write(&path, b"preexisting").unwrap();
+        let body_ran = Cell::new(false);
+
+        let result = persist_state_file(&path, |_writer| {
+            body_ran.set(true);
+            async move { Ok(()) }
+        })
+        .await;
+
+        assert!(result.is_err(), "exclusive creation must refuse the name");
+        assert!(!body_ran.get(), "the write body must not run");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"preexisting",
+            "a file this persist did not create must not be removed"
+        );
+        std::fs::remove_file(&path).unwrap();
     }
 }
 

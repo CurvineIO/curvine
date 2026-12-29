@@ -30,11 +30,18 @@ This script tests the hot reload functionality of curvine-fuse:
 7. Verify the flock taken before the reload still works: a contender stays
    blocked while the holder holds it, the holder can unlock and re-lock, and
    a contender only acquires after the unlock (issue #2693)
+8. Verify the reload left no state file behind in state_dir (issue #2716)
+
+`fuse.state_dir` defaults to the OS temp directory, so the state-file check
+looks there; set `CURVINE_FUSE_STATE_DIR` when the test cluster configures a
+different directory.
 """
 
 import fcntl
+import glob
 import os
 import sys
+import tempfile
 import time
 import signal
 import subprocess
@@ -44,6 +51,7 @@ import subprocess
 # at any path (e.g. a non-root CI environment); defaults to the usual mount.
 MNT_PATH = os.environ.get("CURVINE_FUSE_MNT", "/curvine-fuse")
 KB_SIZE = 1024
+STATE_FILE_PATTERN = "curvine_fuse_state_*.data"
 
 
 def check_mount_point(mount_path):
@@ -153,6 +161,55 @@ def send_reload_signal(pid):
     except Exception as e:
         print(f"Error: Failed to send signal: {e}")
         return False
+
+
+def resolve_state_dir():
+    """Return the directory curvine-fuse keeps its reload state file in.
+
+    Returns:
+        str: Directory path used by fuse.state_dir
+    """
+    return os.environ.get("CURVINE_FUSE_STATE_DIR") or tempfile.gettempdir()
+
+
+def list_state_files(state_dir):
+    """List the reload state files currently present in state_dir.
+
+    The directory is escaped before globbing: `state_dir` is a literal path and
+    may contain glob metacharacters (e.g. `/tmp/state[reload]`), which would
+    otherwise turn the search into a pattern and hide a leftover file.
+
+    Args:
+        state_dir: Directory to inspect
+
+    Returns:
+        list: Sorted state file paths
+    """
+    return sorted(glob.glob(os.path.join(glob.escape(state_dir), STATE_FILE_PATTERN)))
+
+
+def check_no_state_file_left(state_dir, files_before_reload):
+    """Verify a successful reload did not leave its state file behind.
+
+    The state file only exists while a reload is in progress: the successor
+    removes it once its restore succeeded (issue #2716). Only new files are
+    reported, so leftovers from an unrelated earlier run cannot fail this test.
+
+    Args:
+        state_dir: Directory used by fuse.state_dir
+        files_before_reload: State files present before SIGUSR1 was sent
+
+    Returns:
+        bool: True if no new state file remains
+    """
+    files_after_reload = list_state_files(state_dir)
+    leftover = [f for f in files_after_reload if f not in files_before_reload]
+    if leftover:
+        print(f"ERROR: hot reload left state file(s) in {state_dir}: {leftover}")
+        return False
+
+    print(f"\u2713 No reload state file left in {state_dir} after the reload")
+    return True
 
 
 def generate_test_data(size):
@@ -316,6 +373,9 @@ def main():
         sys.exit(1)
     
     print(f"Found curvine-fuse process: PID {fuse_pid}")
+    state_dir = resolve_state_dir()
+    state_files_before_reload = list_state_files(state_dir)
+    print(f"Reload state files in {state_dir} before the reload: {state_files_before_reload}")
     if not send_reload_signal(fuse_pid):
         print("ERROR: Failed to send reload signal")
         sys.exit(1)
@@ -474,6 +534,11 @@ def main():
         except (OSError, IOError):
             pass
         file3_f.close()
+
+    # Step 8: the reload must not leave its state file behind (issue #2716)
+    print("\n[Step 8] Verifying the reload left no state file behind...")
+    if not check_no_state_file_left(state_dir, state_files_before_reload):
+        sys.exit(1)
 
     # Cleanup
     print("\n[Cleanup] Removing test files...")

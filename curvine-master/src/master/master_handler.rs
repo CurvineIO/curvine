@@ -210,6 +210,7 @@ impl MasterHandler {
             | RpcCode::Link
             | RpcCode::ResizeFile
             | RpcCode::AssignWorker
+            | RpcCode::RequestReplacementWorker
             | RpcCode::SetLock
             | RpcCode::Mount
             | RpcCode::BindMount
@@ -294,6 +295,7 @@ impl MasterHandler {
                 | RpcCode::ListTransfers
                 | RpcCode::ListTransferTenants
                 | RpcCode::RetryTransfer
+                | RpcCode::SubmitLoadHints
         )
     }
 
@@ -808,6 +810,7 @@ impl MasterHandler {
                 set_attr_opts,
                 release_block_id: req.release_block_id,
             },
+            self.replication_handler.as_ref(),
         )
     }
 
@@ -1421,8 +1424,12 @@ impl MasterHandler {
         let mnt_opt = ProtoUtils::mount_options_from_pb(request.mount_options);
         ctx.set_audit(Some(request.cv_path.to_string()), None);
 
-        self.mount_manager
-            .bind_mount(&request.cv_path, request.source_mount_id, &mnt_opt)?;
+        self.mount_manager.bind_mount(
+            &request.cv_path,
+            request.source_mount_id,
+            request.bind_sub_path.as_deref().unwrap_or_default(),
+            &mnt_opt,
+        )?;
         ctx.response(BindMountResponse::default())
     }
 
@@ -1643,6 +1650,25 @@ impl MasterHandler {
             header.exclude_workers,
         )?;
         let rep_header = AssignWorkerResponse {
+            block: ProtoUtils::located_block_to_pb(block),
+        };
+        ctx.response(rep_header)
+    }
+
+    /// Replaces the failed replicas of a fresh, still empty block (#2966).
+    pub fn request_replacement_worker(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
+        let header: RequestReplacementWorkerRequest = ctx.parse_header()?;
+        ctx.set_audit(Some(header.path.to_string()), None);
+
+        let block = self.fs.replace_block_workers(
+            &header.path,
+            header.inode_id,
+            header.block_id,
+            header.failed_workers,
+            ProtoUtils::client_address_from_pb(header.client_address),
+            header.exclude_workers,
+        )?;
+        let rep_header = RequestReplacementWorkerResponse {
             block: ProtoUtils::located_block_to_pb(block),
         };
         ctx.response(rep_header)
@@ -1930,6 +1956,7 @@ impl MessageHandler for MasterHandler {
                 RpcCode::Link => self.link_retry_check(ctx),
                 RpcCode::ResizeFile => self.resize_file(ctx),
                 RpcCode::AssignWorker => self.assign_worker(ctx),
+                RpcCode::RequestReplacementWorker => self.request_replacement_worker(ctx),
                 RpcCode::GetLock => self.get_lock(ctx),
                 RpcCode::SetLock => self.set_lock(ctx),
 
@@ -2966,6 +2993,74 @@ mod tests {
     }
 
     #[test]
+    fn request_replacement_worker_returns_the_new_replica_set() {
+        use curvine_model::{ClientAddress, CreateFileOptsBuilder};
+
+        let (_master, handler) = test_rpc_handler(&Utils::rand_str(6));
+        handler
+            .fs
+            .master_monitor
+            .set_role_for_test(curvine_raft::raft::RoleState::Leader);
+        for worker_id in [1, 2, 3, 4] {
+            let mut worker = WorkerInfo::default();
+            worker.address.worker_id = worker_id;
+            worker.capacity = 1 << 40;
+            worker.available = 1 << 40;
+            handler.fs.add_test_worker(worker);
+        }
+        let path = "/handler-replace.log";
+        let opts = CreateFileOptsBuilder::new()
+            .create_parent(true)
+            .replicas(3)
+            .client_name("client-1".to_string())
+            .build();
+        let status = handler
+            .fs
+            .create_with_opts(path, opts, OpenFlags::new_create())
+            .unwrap();
+        let block = handler
+            .fs
+            .add_block(
+                path,
+                Some(status.id),
+                ClientAddress::default(),
+                vec![],
+                vec![],
+                0,
+                None,
+            )
+            .unwrap();
+        let ids: Vec<u32> = block.locs.iter().map(|w| w.worker_id).collect();
+        let failed = ids[0];
+
+        let req = RequestReplacementWorkerRequest {
+            block_id: block.block.id,
+            exclude_workers: vec![],
+            path: path.to_string(),
+            client_address: ProtoUtils::client_address_to_pb(ClientAddress::default()),
+            inode_id: Some(status.id),
+            failed_workers: vec![failed],
+        };
+        let msg = Builder::new_rpc(RpcCode::RequestReplacementWorker as i8)
+            .proto_header(req)
+            .build();
+        let mut ctx = RpcContext::new(&msg);
+        // A replica-set change is a namespace mutation: leader only.
+        assert!(MasterHandler::is_metadata_mutation(
+            &ctx,
+            RpcCode::RequestReplacementWorker
+        ));
+        let response = handler.request_replacement_worker(&mut ctx).unwrap();
+        let decoded: RequestReplacementWorkerResponse = response.parse_header().unwrap();
+        let located = ProtoUtils::located_block_from_pb(decoded.block);
+        let new_ids: Vec<u32> = located.locs.iter().map(|w| w.worker_id).collect();
+        assert_eq!(located.block.id, block.block.id);
+        assert_eq!(new_ids.len(), 3);
+        assert!(!new_ids.contains(&failed));
+        assert_eq!(&new_ids[..2], &ids[1..]);
+    }
+
+    #[test]
     fn metrics_report_acknowledges_a_header_it_cannot_decode() {
         let (_master, handler) = test_rpc_handler(&Utils::rand_str(6));
 
@@ -3995,5 +4090,86 @@ pub(crate) mod read_cache_tests {
         let worker = wm.get_worker(100).unwrap();
         assert_eq!(worker.scheduled_blocks[&c.block.id].1, 16 * M);
         assert_eq!(worker.allocatable_available(), 88 * M);
+    }
+
+    #[test]
+    fn complete_file0_wires_replication_handler_for_under_replicated_commit() {
+        use crate::master::replication::master_replication_manager::MasterReplicationManager;
+        use crate::master::{Master, MountManager};
+        use curvine_model::{BlockLocation, ClientAddress};
+        use curvine_runtime::runtime::AsyncRuntime;
+
+        let mut conf = ClusterConf::format();
+        conf.master.meta_dir = format!(
+            "{}/curvine-handler-repl-{}",
+            std::env::temp_dir().display(),
+            Utils::uuid()
+        );
+        conf.master.block_replication_enabled = true;
+        let rt = Arc::new(AsyncRuntime::single());
+        let js = JournalSystem::from_conf(&conf).unwrap();
+        let fs = MasterFilesystem::with_js(&conf, &js);
+        fs.master_monitor
+            .set_role_for_test(curvine_raft::raft::RoleState::Leader);
+        for worker_id in [100, 200, 300] {
+            let mut worker = WorkerInfo::default();
+            worker.address.worker_id = worker_id;
+            fs.add_test_worker(worker);
+        }
+
+        let path = "/handler-under-replicated.log";
+        let opts = CreateFileOptsBuilder::new()
+            .create_parent(true)
+            .replicas(3)
+            .client_name("client-1".to_string())
+            .build();
+        fs.create_with_opts(path, opts, OpenFlags::new_create())
+            .unwrap();
+        let block = fs
+            .add_block(
+                path,
+                None,
+                ClientAddress::default(),
+                vec![],
+                vec![],
+                0,
+                None,
+            )
+            .unwrap();
+
+        let manager = MasterReplicationManager::new(&fs, &conf, &rt, &fs.worker_manager).unwrap();
+        let metrics = Master::get_metrics().unwrap();
+        let mount_manager = Arc::new(MountManager::new(fs.clone()));
+        let executor = Arc::new(GroupExecutor::new("test-ctrl", 1, 16));
+        let handler = MasterHandler::new(
+            &conf,
+            fs,
+            None,
+            None,
+            mount_manager,
+            executor,
+            manager.clone(),
+            rt,
+            metrics,
+        );
+
+        let req = CompleteFileRequest {
+            path: path.to_string(),
+            inode_id: None,
+            len: 128,
+            commit_blocks: vec![ProtoUtils::commit_block_to_pb(CommitBlock {
+                block_id: block.block.id,
+                block_len: 128,
+                locations: vec![BlockLocation::with_id(100), BlockLocation::with_id(200)],
+            })],
+            client_name: "client-1".to_string(),
+            only_flush: false,
+            return_file_blocks: Some(false),
+            set_attr_opts: None,
+            release_block_id: None,
+        };
+        handler.complete_file0(req, false).unwrap();
+
+        assert!(manager.has_pending_repair(block.block.id));
     }
 }

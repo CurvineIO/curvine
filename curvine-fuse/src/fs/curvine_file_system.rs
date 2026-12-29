@@ -57,8 +57,6 @@ struct ReaddirEntry {
     status: Arc<FileStatus>,
     attr: fuse_attr,
     is_child: bool,
-    // Boxed: only in-flight dirty inodes set it, so keep the common entry small.
-    dirty: Option<Box<FileStatus>>,
 }
 
 pub struct CurvineFileSystem {
@@ -133,6 +131,14 @@ impl CurvineFileSystem {
 
         let fuse_conf = conf.fuse.clone();
         let fs = UnifiedFileSystem::with_rt_and_client_name(conf, rt, client_name)?;
+        // Attribute this client session to the mount it serves: the client
+        // heartbeat carries the path, so the master reports it in
+        // `/api/sessions` and an operator can tell which mount a zombie session
+        // belongs to (#2930). Recorded here, before the session starts, rather
+        // than in the mount entry point, so a hot-reload successor rebuilt from
+        // restored state reports the mount path too. With several mount points
+        // (`mnt_number > 1`) this is the base path they live under.
+        fs.set_session_mount_point(&fuse_conf.mnt_path);
         let state = Arc::new(NodeState::new(fs.clone())?);
 
         CleanerTask::start(fuse_conf.node_cache_ttl.as_millis() as u64, state.clone())?;
@@ -522,18 +528,28 @@ impl CurvineFileSystem {
                 status,
                 attr,
                 is_child,
-                dirty: None,
             });
         }
 
         {
             let mut dir = self.state.dir_write();
+
+            // Phase 1: preflight the whole batch without mutating the dcache.
+            // A later entry may be stale (concurrent unlink); committing earlier
+            // entries first would bump their lookup refs for dirents the kernel
+            // never receives, i.e. refs it can never repay with FORGET.
             for entry in pending.iter_mut().filter(|e| e.is_child) {
-                // READDIRPLUS takes a kernel lookup ref (kernel caches the
-                // dentry and will send a FORGET); plain READDIR must not
-                // (kernel returns names only, no lookup count, no FORGET).
-                // `lookup` fails before it bumps that ref (see `DirTree::lookup`),
-                // so bailing out below cannot leave a ref the kernel never repays.
+                let display_status = dir.preview_lookup_status(
+                    header.nodeid,
+                    &entry.status.name,
+                    entry.status.as_ref(),
+                )?;
+                entry.attr = FuseUtils::status_to_attr(&self.conf, &display_status)?;
+            }
+
+            // Phase 2: commit. Any failure here is still propagated, but the
+            // expected failure modes were already rejected by the preflight.
+            for entry in pending.iter_mut().filter(|e| e.is_child) {
                 let inode = dir.lookup(
                     header.nodeid,
                     &entry.status.name,
@@ -541,22 +557,15 @@ impl CurvineFileSystem {
                     plus,
                 )?;
                 entry.attr.ino = inode.ino;
-                // A dirty inode keeps its local status; report that instead.
-                if inode.is_dirty() {
-                    entry.dirty = Some(Box::new(inode.status.clone()));
-                }
             }
         }
 
         for entry in pending {
-            let mut attr = entry.attr;
+            let attr = entry.attr;
             if entry.is_child {
                 // readdir materializes the child into the dcache; count it as a
                 // status-cache put (mirrors the pre-refactor read_dir_common).
                 self.state.record_status_put();
-                if let Some(status) = &entry.dirty {
-                    attr = FuseUtils::status_to_attr(&self.conf, status)?;
-                }
             }
 
             let out = FuseUtils::create_entry_out(&self.conf, attr);
@@ -2710,6 +2719,47 @@ mod tests {
     }
 
     #[test]
+    fn fuse_session_reports_the_mount_path_it_serves() {
+        // The mount path is what lets /api/sessions name the mount behind a
+        // zombie session, so it must be recorded on the client context the
+        // heartbeat reads (#2930).
+        use super::CurvineFileSystem;
+        use curvine_config::ClusterConf;
+        use curvine_runtime::runtime::AsyncRuntime;
+        use std::sync::Arc;
+
+        let mut conf = ClusterConf::default();
+        conf.fuse.mnt_path = "/mnt/curvine-test".to_string();
+        // Keep the heartbeat task out of this test: it would retry against a
+        // master that is not running here.
+        conf.client.heartbeat_interval_ms = 0;
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = CurvineFileSystem::new(conf, rt).unwrap();
+
+        assert_eq!(
+            fs.fs().session_mount_point().as_deref(),
+            Some("/mnt/curvine-test")
+        );
+    }
+
+    #[test]
+    fn sdk_session_reports_no_mount_point() {
+        // Only FUSE knows a local mount path; an SDK session must keep the
+        // pre-#2930 heartbeat payload instead of inventing one.
+        use curvine_client::unified::UnifiedFileSystem;
+        use curvine_config::ClusterConf;
+        use curvine_runtime::runtime::AsyncRuntime;
+        use std::sync::Arc;
+
+        let mut conf = ClusterConf::default();
+        conf.client.heartbeat_interval_ms = 0;
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = UnifiedFileSystem::with_rt(conf, rt).unwrap();
+
+        assert_eq!(fs.session_mount_point(), None);
+    }
+
+    #[test]
     fn create_missing_uid_gid_retains_owner_write_access() {
         use super::{CurvineFileSystem, OpenAction};
         use crate::fs::operator::Create;
@@ -3924,6 +3974,85 @@ mod tests {
         assert!(
             dir.get_inode(FUSE_ROOT_ID, Some("c")).is_none(),
             "an entry the kernel never received must not take a lookup ref"
+        );
+    }
+
+    // A stale entry later in the batch must fail the preflight BEFORE any earlier
+    // entry is committed: committing first would bump lookup refs for dirents the
+    // kernel never receives, i.e. refs it can never repay with FORGET.
+    #[test]
+    fn readdirplus_preflight_failure_leaves_earlier_entries_unreferenced() {
+        use super::CurvineFileSystem;
+        use crate::fs::state::DirHandle;
+        use crate::raw::fuse_abi::fuse_read_in;
+        use crate::raw::FuseDirentList;
+        use crate::FUSE_ROOT_ID;
+        use curvine_config::ClusterConf;
+        use curvine_fs_api::ListStream;
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use std::sync::Arc;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        let mut conf = ClusterConf::default();
+        conf.fuse.metrics_enabled = false;
+        let fs = CurvineFileSystem::new(conf, rt.clone()).unwrap();
+
+        // `b` is still listed by the directory stream but was concurrently
+        // unlinked: two lookup refs keep the deleted inode cached, so the
+        // preflight for `b` fails with ENOENT while `a` is perfectly valid.
+        let stale = FileStatus::with_name(101, "b".to_string(), false);
+        {
+            let mut tree = fs.state.dir_write();
+            tree.lookup(FUSE_ROOT_ID, "b", stale.clone(), true).unwrap();
+            tree.lookup(FUSE_ROOT_ID, "b", stale.clone(), true).unwrap();
+            tree.unlink(FUSE_ROOT_ID, "b", true).unwrap();
+        }
+        assert!(
+            fs.state
+                .dir_read()
+                .get_inode(101, None)
+                .map(|inode| inode.is_deleted())
+                .unwrap_or(false),
+            "fixture: b must stay cached as a deleted inode"
+        );
+
+        let children = vec![FileStatus::with_name(100, "a".to_string(), false), stale];
+        let path = fs.state.get_path(FUSE_ROOT_ID).unwrap();
+        let fh = 9;
+        fs.state.insert_dir_handle(Arc::new(DirHandle::new(
+            FUSE_ROOT_ID,
+            fh,
+            &path,
+            16,
+            ListStream::from_vec(children),
+        )));
+
+        let size: usize = ["a", "b"]
+            .iter()
+            .map(|name| FuseDirentList::dirent_len(true, name))
+            .sum();
+        let arg = fuse_read_in {
+            fh,
+            offset: 0,
+            size: size as u32,
+            ..Default::default()
+        };
+        let mut header = hdr(0, 0, 0);
+        header.nodeid = FUSE_ROOT_ID;
+
+        let err = rt
+            .block_on(fs.read_dir_common_inner(&header, &arg, true))
+            .expect_err("a stale later entry must fail the whole batch");
+        assert_eq!(err.errno(), libc::ENOENT);
+
+        // Nothing was committed for the valid earlier entry: no dentry, inode or
+        // lookup ref the kernel could never FORGET.
+        assert!(
+            fs.state
+                .dir_read()
+                .get_inode(FUSE_ROOT_ID, Some("a"))
+                .is_none(),
+            "the earlier entry must not gain a dentry when a later one fails"
         );
     }
 

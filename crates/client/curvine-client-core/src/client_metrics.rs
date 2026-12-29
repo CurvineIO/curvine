@@ -33,7 +33,63 @@ use std::future::Future;
 /// them and leaving the master's counters permanently behind.
 pub type PendingWatermarks = HashMap<String, f64>;
 
+/// Bind the finite action labels before taking any connection pool locks.
+pub(crate) struct BlockConnectionMetrics {
+    pub created: Counter,
+    pub reused: Counter,
+    pub returned: Counter,
+    pub discarded: Counter,
+    pub connect_error: Counter,
+}
+
+impl BlockConnectionMetrics {
+    fn new() -> CommonResult<Self> {
+        let events = m::new_counter_vec(
+            "client_block_connection_total",
+            "Block client connections created, reused, returned, discarded or failed to connect",
+            &["action"],
+        )?;
+        Ok(Self {
+            created: events.with_label_values(&["new"]),
+            reused: events.with_label_values(&["reuse"]),
+            returned: events.with_label_values(&["return"]),
+            discarded: events.with_label_values(&["discard"]),
+            connect_error: events.with_label_values(&["connect_error"]),
+        })
+    }
+}
+
+/// Worker circuit breaker transitions (#2967). Labeled by action only, never by
+/// worker, so the series count stays fixed (#2750).
+pub(crate) struct WorkerBreakerMetrics {
+    pub trip_hard: Counter,
+    pub trip_threshold: Counter,
+    pub reopen: Counter,
+    pub close: Counter,
+    pub ignored: Counter,
+}
+
+impl WorkerBreakerMetrics {
+    fn new() -> CommonResult<Self> {
+        let events = m::new_counter_vec(
+            "client_worker_breaker_total",
+            "Worker circuit breaker transitions: hard trips, threshold trips, half-open re-opens, closes and ignored errors",
+            &["action"],
+        )?;
+        Ok(Self {
+            trip_hard: events.with_label_values(&["trip_hard"]),
+            trip_threshold: events.with_label_values(&["trip_threshold"]),
+            reopen: events.with_label_values(&["reopen"]),
+            close: events.with_label_values(&["close"]),
+            ignored: events.with_label_values(&["ignored"]),
+        })
+    }
+}
+
 pub struct ClientMetrics {
+    pub(crate) block_connections: BlockConnectionMetrics,
+    pub(crate) worker_breaker: WorkerBreakerMetrics,
+    pub ufs_fallback: CounterVec,
     pub mount_cache_hits: CounterVec,
     pub mount_cache_misses: CounterVec,
     pub async_cache_admission_skipped: CounterVec,
@@ -55,16 +111,30 @@ pub struct ClientMetrics {
     /// Microseconds keep the reported sum integral: the master stores counters
     /// as `i64`, so a sum in seconds would truncate sub-second chunks to zero.
     pub write_backend_us: Histogram,
+    /// Outcome of replacing replicas that failed to open on a fresh block
+    /// (#2966): `replaced`, `degraded` (the master had no spare worker, or
+    /// the attempts ran out with replicas still missing) or `rpc_error` (the
+    /// replacement request failed, e.g. an RPC error or a master without
+    /// `RequestReplacementWorker`).
+    pub write_replica_replacement: CounterVec,
 }
 
 impl ClientMetrics {
     pub const PREFIX: &'static str = "client";
 
     pub fn new(buckets: &[f64]) -> CommonResult<Self> {
+        curvine_fs_api::UfsReadSource::init_metrics();
         let cm = Self {
+            block_connections: BlockConnectionMetrics::new()?,
+            worker_breaker: WorkerBreakerMetrics::new()?,
+            ufs_fallback: m::new_counter_vec(
+                "client_ufs_fallback_total",
+                "Foreground attempts to open UFS after a cache miss or Curvine failure",
+                &["reason"],
+            )?,
             mount_cache_hits: m::new_counter_vec(
                 "client_mount_cache_hits",
-                "mount cache miss count",
+                "mount cache hit count",
                 &["id"],
             )?,
             mount_cache_misses: m::new_counter_vec(
@@ -125,6 +195,11 @@ impl ClientMetrics {
                     2_500_000.0,
                     5_000_000.0,
                 ],
+            )?,
+            write_replica_replacement: m::new_counter_vec(
+                "client_write_replica_replacement_total",
+                "replica replacements on fresh block open, by result",
+                &["result"],
             )?,
         };
 

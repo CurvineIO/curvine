@@ -298,7 +298,8 @@ impl SessionReaper {
     /// "drained" apart from "out of budget" without reading the whole backlog.
     /// The session is forgotten by the caller only once it is drained, so an
     /// interrupted pass resumes next tick; every hint acted on leaves the index,
-    /// so the remaining work shrinks monotonically.
+    /// so the remaining work shrinks monotonically. Hints arrive highest-inode
+    /// first so each removal is a tail pop of the sorted owner list.
     fn reap_session(
         &self,
         claim: &ReapClaim,
@@ -313,9 +314,11 @@ impl SessionReaper {
         } else {
             Some(OwnerKind::Writer)
         };
-        let owners =
-            self.fs
-                .get_client_owners_limited(claim.client_id(), kind, budget.saturating_add(1))?;
+        let owners = self.fs.get_client_owners_tail_limited(
+            claim.client_id(),
+            kind,
+            budget.saturating_add(1),
+        )?;
 
         for (kind, ino) in owners {
             if *budget == 0 {
@@ -1266,5 +1269,28 @@ mod tests {
         // client, so it must not inflate the number an operator reads.
         set_lock(&fs, "/summary.log", "legacy-client", false);
         assert!(fs.session_summary().unwrap()[0].lock_hints == 1);
+    }
+
+    #[test]
+    fn budget_drain_prefers_tail_hints_for_constant_time_removal() {
+        let _metric_serial = Master::metric_test_serial();
+        let fs = test_fs("tail-order");
+        let inodes: Vec<i64> = (0..3)
+            .map(|index| create_file(&fs, &format!("/tail-{index}.log"), "dead-client"))
+            .collect();
+        register(&fs, "dead-client", 1_000);
+        let reaper = SessionReaper::with_limits(fs.clone(), fs.master_monitor.clone(), 8, 1);
+
+        let first = reaper.reap_once(far_future(&fs)).unwrap();
+        assert!(first.budget_exhausted);
+        assert_eq!(first.writers, 1);
+        assert!(
+            stored_writers(&fs, inodes[2]).is_empty(),
+            "the highest inode hint is drained first so removal is a tail pop"
+        );
+        assert_eq!(
+            stored_writers(&fs, inodes[0]),
+            vec!["dead-client".to_string()]
+        );
     }
 }

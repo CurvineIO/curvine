@@ -64,6 +64,13 @@ interface PageQuery {
   page_token?: string | null
 }
 
+/** Task page filters; `state` is a task state (no partial_success). */
+interface TaskQuery extends PageQuery {
+  path?: string
+  state?: string
+  worker?: string
+}
+
 interface InternalOptions extends RequestOptions {
   query?: object
   method?: 'GET' | 'POST'
@@ -132,6 +139,20 @@ async function request<T>(path: string, options: InternalOptions = {}): Promise<
   const seq = ++requestSeq
   const { query, method = 'GET', body: requestBody, signal, quiet = false } = options
   const hasBody = requestBody !== undefined
+  const controller = new AbortController()
+  let timedOut = false
+  const abort = () => controller.abort()
+  if (signal?.aborted) {
+    abort()
+  } else {
+    signal?.addEventListener('abort', abort, { once: true })
+  }
+  const timeout = setTimeout(() => {
+    if (!controller.signal.aborted) {
+      timedOut = true
+      controller.abort()
+    }
+  }, 10000)
   try {
     const response = await fetch(`${API_BASE}${path}${queryString(query)}`, {
       method,
@@ -139,7 +160,7 @@ async function request<T>(path: string, options: InternalOptions = {}): Promise<
         ? { Accept: 'application/json', 'Content-Type': 'application/json' }
         : { Accept: 'application/json' },
       body: hasBody ? JSON.stringify(requestBody) : undefined,
-      signal,
+      signal: controller.signal,
     })
     if (!response.ok) {
       throw await toResponseError(response)
@@ -156,11 +177,19 @@ async function request<T>(path: string, options: InternalOptions = {}): Promise<
       clearApiError()
     }
     return body
-  } catch (error) {
+  } catch (cause) {
+    const error = timedOut
+      ? new ApiError('Request Timeout', 408)
+      : controller.signal.aborted
+        ? new DOMException('The request was aborted', 'AbortError')
+        : cause
     if (!quiet && !isAbort(error)) {
       failed(error, seq)
     }
     throw error
+  } finally {
+    clearTimeout(timeout)
+    signal?.removeEventListener('abort', abort)
   }
 }
 
@@ -199,12 +228,12 @@ export const api = {
     request<TransferSubmitResponse>('/transfer/jobs', { ...options, method: 'POST', body }),
   transferJobs: (query: TransferJobsQuery = {}, options?: RequestOptions) =>
     request<TransferJobsResponse>('/transfer/jobs', { ...options, query }),
-  transferJob: (jobId: string, query: PageQuery = {}, options?: RequestOptions) =>
+  transferJob: (jobId: string, query: TaskQuery = {}, options?: RequestOptions) =>
     request<TransferJobDetailResponse>(`/transfer/jobs/${encodeURIComponent(jobId)}`, {
       ...options,
       query,
     }),
-  transferTasks: (jobId: string, query: PageQuery = {}, options?: RequestOptions) =>
+  transferTasks: (jobId: string, query: TaskQuery = {}, options?: RequestOptions) =>
     request<TransferTasksResponse>(`/transfer/jobs/${encodeURIComponent(jobId)}/tasks`, {
       ...options,
       query,

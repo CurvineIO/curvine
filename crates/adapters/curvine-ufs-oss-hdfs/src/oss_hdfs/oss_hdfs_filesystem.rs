@@ -722,6 +722,7 @@ impl FileSystem<OssHdfsWriter, OssHdfsReader> for OssHdfsFileSystem {
         };
 
         Ok(OssHdfsReader {
+            read_source: Default::default(),
             _owner: self.inner.clone(),
             reader_handle: Some(reader_handle),
             path: path.clone(),

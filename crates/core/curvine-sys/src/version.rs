@@ -12,13 +12,48 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Include the version constants generated at build time
-include!(concat!(env!("OUT_DIR"), "/version.rs"));
-
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::fmt;
 use std::str::FromStr;
+use std::sync::LazyLock;
+
+/// Release number used in compatibility checks, independent of Git history.
+pub static PKG_VERSION: &str = match option_env!("BUILD_VERSION") {
+    Some(version) if !version.is_empty() => version,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
+/// Checkout identity supplied by the final artifact's curvine-build-info.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GitInfo {
+    pub commit: &'static str,
+    pub tag: &'static str,
+    pub branch: &'static str,
+    pub describe: &'static str,
+}
+
+// Register in the opposite direction to a Cargo dependency. A Git change
+// recompiles the provider and its consumers, never this shared crate.
+#[doc(hidden)]
+#[linkme::distributed_slice]
+pub static GIT_INFO: [GitInfo];
+
+/// Standalone libraries and unit tests may have no linked Git information.
+pub fn git_info() -> &'static GitInfo {
+    GIT_INFO.first().unwrap_or(&GitInfo {
+        commit: "unknown",
+        tag: "",
+        branch: "unknown",
+        describe: "unknown",
+    })
+}
+
+/// The same release and build identity for clap, startup logs and heartbeats.
+pub fn full_version() -> &'static str {
+    static VERSION: LazyLock<String> = LazyLock::new(|| component_version("").display_version());
+    VERSION.as_str()
+}
 
 /// Initial Curvine component protocol version.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -41,12 +76,13 @@ pub struct ComponentVersion {
 
 impl ComponentVersion {
     pub fn new(component: impl Into<String>) -> Self {
+        let git = git_info();
         Self {
             component: component.into(),
             release_version: PKG_VERSION.to_string(),
-            git_commit: GIT_VERSION.to_string(),
-            git_tag: GIT_TAG.to_string(),
-            git_branch: GIT_BRANCH.to_string(),
+            git_commit: git.commit.to_string(),
+            git_tag: git.tag.to_string(),
+            git_branch: git.branch.to_string(),
             protocol_version: PROTOCOL_VERSION,
             min_protocol_version: MIN_PROTOCOL_VERSION,
             capabilities: Vec::new(),
@@ -66,6 +102,9 @@ impl ComponentVersion {
     }
 
     pub fn display_version(&self) -> String {
+        if self.git_commit.is_empty() || self.git_commit == "unknown" {
+            return self.release_version.clone();
+        }
         let mut source = String::new();
         if !self.git_tag.is_empty() && self.git_tag != "unknown" {
             source = format!(", tag: {}", self.git_tag);
@@ -570,7 +609,7 @@ fn is_short_commit(s: &str) -> bool {
 
 /// Raw `git describe --tags --always --dirty` output captured at build time.
 pub fn git_describe() -> String {
-    GIT_DESCRIBE.to_string()
+    git_info().describe.to_string()
 }
 
 /// The build-time `git describe` output converted to a SemVer-style version.
@@ -578,7 +617,7 @@ pub fn git_describe() -> String {
 /// Falls back to `0.0.0-dev` when the captured value cannot be parsed (e.g.
 /// when built outside a git checkout).
 pub fn git_describe_version() -> ReleaseVersion {
-    parse_git_describe(GIT_DESCRIBE).unwrap_or_else(|_| {
+    parse_git_describe(git_info().describe).unwrap_or_else(|_| {
         ReleaseVersion::new(0, 0, 0, vec![PreRelease::Alpha("dev".into())], None)
     })
 }
@@ -588,42 +627,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn version_constants_are_available() {
+    fn standalone_version_keeps_the_release_number() {
+        assert!(GIT_INFO.is_empty());
         assert!(!PKG_VERSION.is_empty());
-        assert!(!GIT_VERSION.is_empty());
-        assert!(!VERSION.is_empty());
-    }
-
-    #[test]
-    fn full_version_carries_release_version_and_commit() {
-        // Every component prints VERSION, so it must never lose the release
-        // number or the commit it was built from (release builds included).
-        assert!(
-            VERSION.starts_with(PKG_VERSION),
-            "VERSION {VERSION:?} must start with the release version {PKG_VERSION:?}"
-        );
-        if GIT_VERSION != "unknown" && !GIT_VERSION.is_empty() {
-            assert!(
-                VERSION.contains(&format!("commit: {}", GIT_VERSION)),
-                "VERSION {VERSION:?} must carry the commit {GIT_VERSION:?}"
-            );
-        }
+        assert_eq!(git_info().commit, "unknown");
+        assert_eq!(full_version(), PKG_VERSION);
     }
 
     #[test]
     fn build_version_override_is_honored_when_set() {
-        if let Ok(build_version) = std::env::var("BUILD_VERSION") {
-            if build_version.is_empty() {
-                return;
-            }
-            assert_eq!(PKG_VERSION, build_version);
-            // BUILD_VERSION replaces the release number only; the build
-            // identity (commit/tag) must still be part of the display string.
-            assert!(
-                VERSION.starts_with(&build_version),
-                "VERSION {VERSION:?} must start with BUILD_VERSION {build_version:?}"
-            );
-        }
+        let expected = std::env::var("BUILD_VERSION")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+        assert_eq!(PKG_VERSION, expected);
     }
 
     #[test]
@@ -633,9 +650,9 @@ mod tests {
 
         assert_eq!(value["component"], "cli");
         assert_eq!(value["release_version"], PKG_VERSION);
-        assert_eq!(value["git_commit"], GIT_VERSION);
-        assert_eq!(value["git_tag"], GIT_TAG);
-        assert_eq!(value["git_branch"], GIT_BRANCH);
+        assert_eq!(value["git_commit"], git_info().commit);
+        assert_eq!(value["git_tag"], git_info().tag);
+        assert_eq!(value["git_branch"], git_info().branch);
         assert_eq!(value["protocol_version"], PROTOCOL_VERSION);
         assert_eq!(value["min_protocol_version"], MIN_PROTOCOL_VERSION);
         assert!(value["capabilities"].as_array().unwrap().is_empty());
@@ -855,18 +872,9 @@ mod tests {
     }
 
     #[test]
-    fn git_describe_captured_at_build_time_is_parseable() {
-        let raw = git_describe();
-        // Outside a git checkout (or when git is unavailable) build.rs falls
-        // back to the literal "unknown"; the runtime helper must then fall
-        // back to 0.0.0-dev instead of failing.
-        if raw.is_empty() || raw == "unknown" {
-            assert_eq!(git_describe_version().to_string(), "0.0.0-dev");
-            return;
-        }
-        // Built inside a git checkout: the value must be parseable (a tagged
-        // form, a bare commit, or any of those with a `-dirty` suffix).
-        assert!(parse_git_describe(&raw).is_ok(), "unparseable: {}", raw);
+    fn git_describe_without_a_provider_uses_dev_version() {
+        assert_eq!(git_describe(), "unknown");
+        assert_eq!(git_describe_version().to_string(), "0.0.0-dev");
     }
 
     #[test]

@@ -1,0 +1,356 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>代码评审报告</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f4f3ee; --panel: #fffefa; --text: #292824; --muted: #77736b;
+    --border: #e6e3dc; --accent: #c66b4e; --accent-soft: #f7eee8;
+    --add: #edf5ed; --del: #fbefed; --add-ink: #507a56; --del-ink: #ad514b;
+    --syntax-keyword: #a44f35; --syntax-string: #527a56; --syntax-number: #8660a4;
+    --syntax-type: #74528c; --syntax-function: #39786c; --syntax-comment: #918a7f;
+    --code: #fffefa; --shadow: 0 8px 28px #55452b0b;
+    --serif: Iowan Old Style, "Palatino Linotype", "Book Antiqua", Georgia, serif;
+    font-family: Inter, ui-sans-serif, system-ui, -apple-system, sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #1e1d1a; --panel: #262521; --text: #eeeae2; --muted: #aaa59b;
+      --border: #3d3a33; --accent: #e39a7d; --accent-soft: #392c26;
+      --add: #26352a; --del: #3b2a28; --add-ink: #9ac09a; --del-ink: #e3998f;
+      --syntax-keyword: #e7a182; --syntax-string: #a7c58d; --syntax-number: #d0a1e2;
+      --syntax-type: #c1a0d2; --syntax-function: #91c9bc; --syntax-comment: #918a7f;
+      --code: #24231f; --shadow: 0 8px 28px #0002;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); }
+  button, summary { font: inherit; }
+  button { color: inherit; cursor: pointer; }
+  button:focus-visible, summary:focus-visible, .hunk:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .header { padding: 30px 36px 26px; background: var(--panel); border-bottom: 1px solid var(--border); }
+  .header-top { display: flex; justify-content: space-between; gap: 20px; align-items: flex-start; }
+  .eyebrow { color: var(--accent); font-size: 11px; font-weight: 800; letter-spacing: .14em; text-transform: uppercase; }
+  h1 { margin: 9px 0 12px; font: 500 clamp(25px, 2.5vw, 36px)/1.18 var(--serif); letter-spacing: -.025em; overflow-wrap: anywhere; }
+  .verdict { border-radius: 999px; background: var(--accent-soft); color: var(--accent); padding: 8px 13px; font-weight: 650; font-size: 12px; white-space: nowrap; }
+  .baseline, .overview { color: var(--muted); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; white-space: pre-wrap; }
+  .overview { color: var(--text); max-width: 1100px; margin-top: 12px; }
+  .layout { display: grid; grid-template-columns: minmax(190px, 240px) minmax(0, 1fr) minmax(260px, 340px); gap: 18px; padding: 18px; align-items: start; }
+  .panel { min-width: 0; border: 1px solid var(--border); background: var(--panel); border-radius: 14px; box-shadow: var(--shadow); }
+  .panel-heading { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 16px 18px; border-bottom: 1px solid var(--border); font-size: 11px; font-weight: 750; text-transform: uppercase; letter-spacing: .1em; }
+  .count { color: var(--muted); font-weight: 600; letter-spacing: 0; text-transform: none; }
+  .tree { padding: 8px; max-height: calc(100vh - 230px); overflow: auto; font-size: 13px; }
+  .tree ul { list-style: none; margin: 0; padding-left: 12px; }
+  .tree > ul { padding-left: 0; }
+  .tree summary { cursor: pointer; color: var(--muted); padding: 6px 4px; overflow-wrap: anywhere; }
+  .file-button { display: flex; align-items: start; justify-content: space-between; gap: 6px; border: 0; background: transparent; padding: 7px 8px; width: 100%; text-align: left; border-radius: 7px; overflow-wrap: anywhere; }
+  .file-button:hover, .file-button.active { background: var(--accent-soft); color: var(--accent); }
+  .status { flex-shrink: 0; font-size: 10px; font-weight: 800; color: var(--muted); padding-top: 2px; }
+  .file-title { overflow-wrap: anywhere; text-transform: none; letter-spacing: 0; font-size: 14px; }
+  .stats { font-size: 12px; white-space: nowrap; letter-spacing: 0; }
+  .plus { color: var(--add-ink); } .minus { color: var(--del-ink); }
+  .diff { overflow: auto; padding: 0 0 8px; }
+  .notice { color: var(--muted); font-size: 13px; line-height: 1.6; padding: 14px; overflow-wrap: anywhere; }
+  .hunk { overflow: hidden; cursor: pointer; }
+  .hunk + .hunk { border-top: 1px solid var(--border); }
+  .hunk.selected .hunk-header { color: var(--accent); }
+  .hunk-header { background: #f3f1eb; color: var(--muted); font: 12px ui-monospace, SFMono-Regular, Consolas, monospace; padding: 8px 14px; }
+  @media (prefers-color-scheme: dark) { .hunk-header { background: #302e28; } }
+  .lines { overflow-x: auto; background: var(--code); }
+  .line { display: grid; grid-template-columns: 50px 50px 24px minmax(max-content, 1fr); min-width: max-content; font: 12px/1.7 ui-monospace, SFMono-Regular, Consolas, monospace; }
+  .line.add { background: var(--add); } .line.delete { background: var(--del); }
+  .number { text-align: right; color: var(--muted); padding: 0 8px; user-select: none; }
+  .marker { color: var(--muted); text-align: center; }
+  .line code { white-space: pre; padding-right: 20px; }
+  .syntax-keyword { color: var(--syntax-keyword); font-weight: 700; }
+  .syntax-string { color: var(--syntax-string); }
+  .syntax-literal { color: var(--syntax-keyword); font-weight: 700; }
+  .syntax-number { color: var(--syntax-number); }
+  .syntax-type { color: var(--syntax-type); }
+  .syntax-function { color: var(--syntax-function); }
+  .syntax-comment { color: var(--syntax-comment); font-style: italic; }
+  .explanation-term { color: var(--accent); background: var(--accent-soft); border-radius: 4px; padding: 0 3px; font: .92em ui-monospace, SFMono-Regular, Consolas, monospace; }
+  .explanation-keyword { color: var(--accent); background: var(--accent-soft); border-radius: 4px; padding: 0 3px; font-weight: 700; }
+  .no-newline { color: var(--muted); font-style: italic; }
+  .context-expansion { background: var(--panel); }
+  .context-control { width: 100%; border: 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); background: #f7f5f0; color: var(--muted); padding: 7px 12px; font-size: 12px; text-align: center; transition: background .15s, color .15s; }
+  .context-control:hover { background: var(--accent-soft); color: var(--accent); }
+  .context-control::before { content: "⌃"; margin-right: 8px; color: var(--accent); }
+  .context-control[data-direction="below"]::before, .context-control[data-direction="between"]::before { content: "⌄"; }
+  @media (prefers-color-scheme: dark) { .context-control { background: #2b2924; } }
+  .inspector { display: grid; grid-template-rows: minmax(180px, 1fr) minmax(260px, 2fr); min-height: 570px; position: sticky; top: 16px; }
+  .inspector section + section { border-top: 1px solid var(--border); }
+  .inspector-body { padding: 16px; font-size: 14px; line-height: 1.75; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .hint { color: var(--muted); }
+  @media (max-width: 1050px) {
+    .layout { grid-template-columns: 200px minmax(0, 1fr); }
+    .inspector { grid-column: 2; position: static; grid-template-columns: 1fr 1fr; grid-template-rows: auto; min-height: 0; }
+    .inspector section + section { border-top: 0; border-left: 1px solid var(--border); }
+  }
+  @media (max-width: 650px) {
+    .header { padding: 22px 18px; } .header-top { flex-direction: column; gap: 0; }
+    .layout { display: flex; flex-direction: column; padding: 10px; gap: 10px; }
+    .layout > * { width: 100%; } .tree { max-height: 220px; }
+    .inspector { display: block; } .inspector section + section { border-left: 0; border-top: 1px solid var(--border); }
+  }
+</style>
+</head>
+<body>
+<header class="header">
+  <div class="header-top"><div><div class="eyebrow" id="review-kind">代码评审</div><h1 id="title"></h1></div><div class="verdict" id="verdict"></div></div>
+  <div class="baseline" id="baseline"></div>
+  <div class="overview" id="overview"></div>
+</header>
+<main class="layout">
+  <nav class="panel" aria-label="已修改文件">
+    <div class="panel-heading"><span>已修改文件</span><span class="count" id="file-count"></span></div>
+    <div class="tree" id="tree"></div>
+  </nav>
+  <article class="panel">
+    <div class="panel-heading"><span class="file-title" id="file-title">请选择文件</span><span class="stats" id="stats"></span></div>
+    <div class="diff" id="diff"></div>
+  </article>
+  <aside class="panel inspector">
+    <section><div class="panel-heading">文件改动概览</div><div class="inspector-body" id="file-summary"></div></section>
+    <section><div class="panel-heading">所选改动说明</div><div class="inspector-body hint" id="hunk-summary">点击一段差异，查看这部分改动的说明。</div></section>
+  </aside>
+</main>
+<script type="application/json" id="report-data">__REPORT_DATA__</script>
+<script>
+const report = JSON.parse(document.getElementById("report-data").textContent);
+const review = report.review;
+const files = report.diff.files;
+const byId = id => document.getElementById(id);
+const make = (tag, className, text) => {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  if (text !== undefined) element.textContent = text;
+  return element;
+};
+const codeTokenPattern = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\/\/.*|\/\*.*?\*\/|--.*|\b\d+(?:\.\d+)?\b|[A-Za-z_$][\w$]*|./g;
+const codeKeywords = new Set([
+  "as", "async", "await", "break", "case", "catch", "class", "const", "continue",
+  "crate", "default", "delete", "do", "dyn", "else", "enum", "export", "extends",
+  "extern", "finally", "fn", "for", "function", "if", "implements", "import",
+  "in", "instanceof", "interface", "impl", "let", "loop", "match", "mod", "move",
+  "mut", "new", "package", "priv", "private", "protected", "pub", "public", "ref",
+  "return", "self", "Self", "static", "struct", "super", "switch", "this", "throw",
+  "trait", "try", "type", "typeof", "unsafe", "use", "var", "void", "where", "while",
+]);
+const codeLiterals = new Set(["false", "nil", "None", "null", "Ok", "Err", "Some", "true"]);
+function appendSyntaxHighlighted(code, source, filePath) {
+  const hashComments = /\.(?:py|rb|sh|bash|toml|ya?ml|pl)$/i.test(filePath);
+  let cursor = 0;
+  for (const match of source.matchAll(codeTokenPattern)) {
+    const token = match[0];
+    const start = match.index;
+    if (start > cursor) code.append(document.createTextNode(source.slice(cursor, start)));
+    let className = "";
+    if (hashComments && token === "#" && source[start + 1] !== "[") {
+      code.append(make("span", "syntax-comment", source.slice(start)));
+      cursor = source.length;
+      break;
+    }
+    if (/^(?:"|'|`)/.test(token)) className = "syntax-string";
+    else if (/^(?:\/\/|\/\*|--)/.test(token)) className = "syntax-comment";
+    else if (/^\d/.test(token)) className = "syntax-number";
+    else if (codeKeywords.has(token)) className = "syntax-keyword";
+    else if (codeLiterals.has(token)) className = "syntax-literal";
+    else if (/^[A-Z]/.test(token)) className = "syntax-type";
+    else if (/^[A-Za-z_$]/.test(token) && /^\s*(?:\(|!)/.test(source.slice(start + token.length))) className = "syntax-function";
+    code.append(className ? make("span", className, token) : document.createTextNode(token));
+    cursor = start + token.length;
+  }
+  if (cursor < source.length) code.append(document.createTextNode(source.slice(cursor)));
+}
+const explanationPattern = /未发现代码问题|预期行为|连接生命周期|可选字段|补充验证|不改变|兼容|默认|新增|删除|风险|影响|验证|待确认|建议|[A-Za-z_$][A-Za-z0-9_$]*(?:(?:::|->|\.)[A-Za-z_$][A-Za-z0-9_$]*)*(?:\(\))?/gu;
+function appendHighlightedExplanation(element, text) {
+  let cursor = 0;
+  for (const match of text.matchAll(explanationPattern)) {
+    const token = match[0];
+    const start = match.index;
+    if (start > cursor) element.append(document.createTextNode(text.slice(cursor, start)));
+    const isChineseKeyword = /[\u3400-\u9fff]/.test(token);
+    const isIdentifier = /[_:.]|[A-Z]/.test(token);
+    element.append(isChineseKeyword || isIdentifier
+      ? make("span", isChineseKeyword ? "explanation-keyword" : "explanation-term", token)
+      : document.createTextNode(token));
+    cursor = start + token.length;
+  }
+  if (cursor < text.length) element.append(document.createTextNode(text.slice(cursor)));
+}
+const title = `${review.pr ? `#${review.pr} ` : ""}${review.title}`;
+document.title = `${title} · 代码评审`;
+byId("title").textContent = title;
+byId("review-kind").textContent = review.pr ? "拉取请求评审" : "本地提交评审";
+byId("verdict").textContent = review.verdict;
+byId("baseline").textContent = `${review.base_label}（共同基线 ${report.diff.base}）  ←  ${review.head_label}（${report.diff.head}）`;
+byId("overview").textContent = review.overview;
+byId("file-count").textContent = `${files.length} 个文件`;
+
+const root = {dirs: new Map(), files: []};
+files.forEach(file => {
+  const parts = file.path.split("/");
+  const name = parts.pop();
+  let node = root;
+  parts.forEach(part => {
+    if (!node.dirs.has(part)) node.dirs.set(part, {dirs: new Map(), files: []});
+    node = node.dirs.get(part);
+  });
+  node.files.push({name, file});
+});
+const buttons = new Map();
+function renderTree(node) {
+  const list = make("ul");
+  [...node.dirs.entries()].sort(([left], [right]) => left.localeCompare(right)).forEach(([name, child]) => {
+    const item = make("li");
+    const folder = make("details");
+    folder.open = true;
+    folder.append(make("summary", "", name), renderTree(child));
+    item.append(folder);
+    list.append(item);
+  });
+  node.files.forEach(({name, file}) => {
+    const item = make("li");
+    const button = make("button", "file-button");
+    button.type = "button";
+    button.title = file.path;
+    const status = file.status[0] === "A" ? "新增" : file.status[0] === "D" ? "删除" : file.status[0] === "R" ? "重命名" : file.status[0] === "C" ? "复制" : "修改";
+    button.append(make("span", "", name), make("span", "status", status));
+    button.addEventListener("click", () => selectFile(file));
+    buttons.set(file.path, button);
+    item.append(button);
+    list.append(item);
+  });
+  return list;
+}
+byId("tree").append(renderTree(root));
+
+function selectHunk(file, hunk, element) {
+  document.querySelectorAll(".hunk.selected").forEach(node => node.classList.remove("selected"));
+  element.classList.add("selected");
+  const summary = byId("hunk-summary");
+  summary.classList.remove("hint");
+  summary.replaceChildren();
+  appendHighlightedExplanation(summary, review.files[file.path].hunks[hunk.id]);
+}
+const contextBatchSize = 20;
+function contextRows(file, oldStart, newStart, count) {
+  const rows = make("div", "lines context-lines");
+  for (let offset = 0; offset < count; offset++) {
+    const oldLine = oldStart + offset;
+    const newLine = newStart + offset;
+    const row = make("div", "line context");
+    const source = file.old_lines[oldLine].replace(/\r?\n$/, "");
+    const code = make("code");
+    appendSyntaxHighlighted(code, source, file.path);
+    row.append(
+      make("span", "number", oldLine + 1),
+      make("span", "number", newLine + 1),
+      make("span", "marker", " "),
+      code,
+    );
+    rows.append(row);
+  }
+  return rows;
+}
+function expansionLabel(direction, remaining) {
+  const amount = Math.min(contextBatchSize, remaining);
+  if (direction === "above") return `展开前 ${amount} 行`;
+  if (direction === "below") return `展开后 ${amount} 行`;
+  return `展开接下来 ${amount} 行`;
+}
+function addContextExpansion(file, container, oldStart, newStart, remaining, direction) {
+  if (remaining <= 0 || !file.old_lines || !file.new_lines) return;
+  const wrapper = make("div", "context-expansion");
+  const button = make("button", "context-control", expansionLabel(direction, remaining));
+  button.type = "button";
+  button.dataset.direction = direction;
+  const expanded = make("div");
+  let state = {oldStart, newStart, remaining};
+  button.addEventListener("click", () => {
+    const count = Math.min(contextBatchSize, state.remaining);
+    if (direction === "above") {
+      const oldChunkStart = state.oldStart + state.remaining - count;
+      const newChunkStart = state.newStart + state.remaining - count;
+      expanded.prepend(contextRows(file, oldChunkStart, newChunkStart, count));
+    } else {
+      expanded.append(contextRows(file, state.oldStart, state.newStart, count));
+      state.oldStart += count;
+      state.newStart += count;
+    }
+    state.remaining -= count;
+    if (state.remaining === 0) button.remove();
+    else button.textContent = expansionLabel(direction, state.remaining);
+  });
+  wrapper.append(button, expanded);
+  container.append(wrapper);
+}
+function selectFile(file) {
+  buttons.forEach(button => button.classList.remove("active"));
+  buttons.get(file.path).classList.add("active");
+  byId("file-title").textContent = file.old_path === file.path ? file.path : `${file.old_path} → ${file.path}`;
+  const stats = byId("stats");
+  stats.replaceChildren();
+  if (!file.notice) stats.append(make("span", "plus", `新增 ${file.additions} 行`), document.createTextNode(" · "), make("span", "minus", `删除 ${file.deletions} 行`));
+  const fileSummary = byId("file-summary");
+  fileSummary.replaceChildren();
+  appendHighlightedExplanation(fileSummary, review.files[file.path].summary);
+  const summary = byId("hunk-summary");
+  summary.textContent = "点击一段差异，查看这部分改动的说明。";
+  summary.classList.add("hint");
+  const diff = byId("diff");
+  diff.replaceChildren();
+  const describeEntry = entry => entry ? `${entry.mode} ${entry.kind} ${entry.object_id}` : "（不存在）";
+  if (!file.old_info || !file.new_info || file.old_info.mode !== file.new_info.mode || file.old_info.kind !== "blob" || file.new_info.kind !== "blob") {
+    diff.append(make("div", "notice", `修改前：${describeEntry(file.old_info)}\n修改后：${describeEntry(file.new_info)}`));
+  }
+  if (file.notice) diff.append(make("div", "notice", file.notice));
+  if (!file.hunks.length && !file.notice) diff.append(make("div", "notice", "没有文本差异（例如仅重命名或修改文件模式）。"));
+  let oldCursor = 0;
+  let newCursor = 0;
+  file.hunks.forEach(hunk => {
+    const oldStart = hunk.old_count ? hunk.old_start - 1 : hunk.old_start;
+    const newStart = hunk.new_count ? hunk.new_start - 1 : hunk.new_start;
+    const hiddenBefore = Math.min(oldStart - oldCursor, newStart - newCursor);
+    addContextExpansion(file, diff, oldStart - hiddenBefore, newStart - hiddenBefore, hiddenBefore, oldCursor === 0 ? "above" : "between");
+    const block = make("section", "hunk");
+    block.tabIndex = 0;
+    block.setAttribute("role", "button");
+    block.setAttribute("aria-label", `差异区块：旧文件第 ${hunk.old_start} 行，新文件第 ${hunk.new_start} 行`);
+    block.append(make("div", "hunk-header", `@@ -${hunk.old_start},${hunk.old_count} +${hunk.new_start},${hunk.new_count} @@`));
+    const lines = make("div", "lines");
+    hunk.lines.forEach(line => {
+      const row = make("div", `line ${line.kind}`);
+      const code = make("code");
+      appendSyntaxHighlighted(code, line.text.replace(/\r?\n$/, ""), file.path);
+      if (!/[\r\n]$/.test(line.text)) code.append(make("span", "no-newline", "  [文件末尾没有换行符]"));
+      row.append(make("span", "number", line.old ?? ""), make("span", "number", line.new ?? ""),
+        make("span", "marker", line.kind === "add" ? "+" : line.kind === "delete" ? "−" : " "), code);
+      lines.append(row);
+    });
+    block.append(lines);
+    block.addEventListener("click", () => selectHunk(file, hunk, block));
+    block.addEventListener("keydown", event => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        selectHunk(file, hunk, block);
+      }
+    });
+    diff.append(block);
+    oldCursor = oldStart + hunk.old_count;
+    newCursor = newStart + hunk.new_count;
+  });
+  if (file.hunks.length && file.old_lines && file.new_lines) {
+    const hiddenAfter = Math.min(file.old_lines.length - oldCursor, file.new_lines.length - newCursor);
+    addContextExpansion(file, diff, oldCursor, newCursor, hiddenAfter, "below");
+  }
+}
+if (files.length) selectFile(files[0]);
+else byId("diff").append(make("div", "notice", "没有发生修改的文件。"));
+</script>
+</body>
+</html>

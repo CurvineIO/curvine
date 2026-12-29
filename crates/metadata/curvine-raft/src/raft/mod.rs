@@ -50,7 +50,7 @@ pub use self::follower_readiness::*;
 pub mod snapshot;
 
 mod raft_utils;
-pub use self::raft_utils::RaftUtils;
+pub use self::raft_utils::{OwedEntriesWriter, RaftUtils, OWED_ENTRIES_FILE, OWED_ENTRIES_PAGE};
 
 pub type NodeId = u64;
 

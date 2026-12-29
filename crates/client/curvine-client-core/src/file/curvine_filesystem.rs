@@ -79,7 +79,7 @@ impl CurvineFileSystem {
         info!(
             "Create new filesystem, version: {}, masters: {}, threads: {}-{}, \
             buffer(rw): {}-{}, conn timeout(ms): {}-{}, rpc timeout(ms): {}-{}, data timeout(ms): {}",
-            curvine_sys::version::VERSION,
+            curvine_sys::version::full_version(),
             fs.conf().masters_string(),
             rt.io_threads(),
             rt.worker_threads(),
@@ -97,6 +97,21 @@ impl CurvineFileSystem {
 
     pub fn conf(&self) -> &ClusterConf {
         &self.fs_context.conf
+    }
+
+    /// Record the local mount path this client session serves.
+    ///
+    /// Set by the FUSE mount point, which is the only component that knows a
+    /// local path; every client heartbeat then reports it so the master can
+    /// attribute the session to a mount (#2930). SDK and CLI sessions never
+    /// call it and keep reporting no mount point.
+    pub fn set_session_mount_point(&self, mount_point: impl Into<String>) {
+        self.fs_context.set_session_mount_point(mount_point);
+    }
+
+    /// Local mount path reported on the client heartbeat, if any.
+    pub fn session_mount_point(&self) -> Option<String> {
+        self.fs_context.session_mount_point()
     }
 
     pub fn rpc_conf(&self) -> &ClientConf {
@@ -432,13 +447,14 @@ impl CurvineFileSystem {
         &self,
         cv_path: &Path,
         source_mount_id: u32,
+        bind_sub_path: &str,
         opts: MountOptions,
     ) -> FsResult<()> {
         if cv_path.is_root() {
             return err_box!("bind path can not be root");
         }
         self.fs_client
-            .bind_mount(cv_path, source_mount_id, opts)
+            .bind_mount(cv_path, source_mount_id, bind_sub_path, opts)
             .await?;
         Ok(())
     }

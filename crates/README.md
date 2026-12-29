@@ -30,6 +30,7 @@ A crate depends only on crates in its own row or in rows above it: `core` uses o
 | `core/rpc` | `curvine-rpc` | RPC primitives | Yes |
 | `core/curvine-io` | `curvine-io` | Block I/O, local files, data slices, cache manager | Yes |
 | `core/curvine-sys` | `curvine-sys` | OS and libc helpers: build version (`curvine_sys::version`), pipes, signals, raw buffers, FFI utilities | Yes |
+| `core/curvine-build-info` | `curvine-build-info` | Git identity linked by the server, CLI and Rust client facades. SDKs inherit it through `curvine-client`. Keep shared crates on `curvine-sys` so commits do not invalidate them. | Yes |
 | `core/curvine-alloc` | `curvine-alloc` | Global allocator for binaries: jemalloc, mimalloc or system, chosen by feature | Yes |
 | `core/curvine-metrics` | `curvine-metrics` | Prometheus metrics primitives | Yes |
 | `core/curvine-fault` | `curvine-fault` | Fault-injection framework, enabled by the `fault-injection` feature | Yes |
@@ -83,6 +84,18 @@ A crate depends only on crates in its own row or in rows above it: `core` uses o
 
 - **Opt-in packages.** `curvine-tests` and `curvine-lancedb` are left out on purpose. `curvine-tests` pulls in whole-cluster integration, FUSE and optional external storage dependencies, see [curvine-tests/README.md](../curvine-tests/README.md). `curvine-lancedb` pulls in heavy Lance and Arrow dependencies, see [curvine-lancedb/README.md](../curvine-lancedb/README.md).
 - **Feature-gated crates.** The crates marked "No" in the table above are still compiled whenever a default member uses them. `curvine-rocksdb` comes in through `curvine-raft` and `curvine-storage-local`. The UFS adapters come in through `curvine-unified-fs` features, SPDK through the `spdk` features, and the SDK bindings through the `java-sdk` and `python-sdk` features of `curvine-libsdk`. Only `python-sdk` is opt-in: `java-sdk` is one of `curvine-libsdk`'s default features, so the default build already includes the JNI binding. To build or test one of them directly, pass the features it needs, for example `cargo test -p curvine-ufs-opendal --features opendal-s3`.
+
+## Build identity
+
+Use `curvine_client::version` in client applications. The server, CLI and Rust client
+link `curvine-build-info` once, including when the client is used through an SDK.
+No initialization or runtime Git checkout is required.
+
+Shared libraries use `curvine_sys::version`. Call `full_version()` for the former
+`VERSION` string and `git_info()` for the former `GIT_VERSION`, `GIT_TAG`,
+`GIT_BRANCH` and `GIT_DESCRIBE` values (`commit`, `tag`, `branch` and `describe`).
+Without a linked provider, standalone library builds report the release number
+and an unknown commit. `PKG_VERSION` still honors a nonempty `BUILD_VERSION`.
 
 ## Dependency boundaries
 

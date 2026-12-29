@@ -14,6 +14,7 @@ type SortField =
   | 'hostname'
   | 'ip_addr'
   | 'heartbeat'
+  | 'startup'
   | 'capacity'
   | 'available'
   | 'used'
@@ -26,6 +27,7 @@ const COLUMNS: { field: SortField; label: string; className?: string }[] = [
   { field: 'worker_id', label: 'Worker ID' },
   { field: 'hostname', label: 'Hostname' },
   { field: 'ip_addr', label: 'IP address' },
+  { field: 'startup', label: 'Started' },
   { field: 'heartbeat', label: 'Last heartbeat' },
   { field: 'capacity', label: 'Capacity', className: 'text-right' },
   { field: 'available', label: 'Available', className: 'text-right' },
@@ -52,6 +54,8 @@ function sortValue(worker: WorkerInfo, field: SortField): string | number {
       return worker.address.ip_addr || ''
     case 'heartbeat':
       return worker.last_update || 0
+    case 'startup':
+      return worker.startup_time_ms || 0
     case 'capacity':
       return worker.capacity || 0
     case 'available':
@@ -252,7 +256,7 @@ function WorkerTable({
 }) {
   return (
     <div className="overflow-x-auto">
-      <table className="w-full min-w-[900px] text-sm">
+      <table className="w-full min-w-[1000px] text-sm">
         <thead>
           <tr className="border-b bg-secondary/40">
             {COLUMNS.map(column => {
@@ -302,6 +306,9 @@ function WorkerTable({
                   <span className="font-mono text-xs text-muted-foreground">:{worker.address.rpc_port}</span>
                 </td>
                 <td className="px-4 py-3 font-mono text-sm">{worker.address.ip_addr}</td>
+                <td className="px-4 py-3 font-mono text-xs text-muted-foreground">
+                  {formatTimestamp(worker.startup_time_ms)}
+                </td>
                 <td className="px-4 py-3 font-mono text-xs text-muted-foreground">
                   {formatTimestamp(worker.last_update)}
                 </td>

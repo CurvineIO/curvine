@@ -14,6 +14,7 @@
 
 use crate::proto::raft::SnapshotData;
 use crate::raft::RaftResult;
+use curvine_core_error::err_box;
 use raft::eraftpb::{ConfState, Entry, HardState, Snapshot};
 use raft::{Error, Storage};
 
@@ -30,6 +31,18 @@ pub trait LogStorage: Storage + Clone + Send + Sync + 'static {
     }
 
     fn scan_entries(&self, low: u64, high: u64) -> RaftResult<Vec<Entry>>;
+
+    /// Persist journal entries a snapshot covers but that lie below
+    /// `first_index`. They are the only copy of the `(ufs_applied, snapshot]`
+    /// range a member received over the wire, so the UFS replayer can still
+    /// reach them through `scan_entries`; raft itself must not see them, and
+    /// the store's index range is left untouched.
+    fn put_covered_entries(&self, _entries: &[Entry]) -> RaftResult<()> {
+        err_box!(
+            "log storage cannot persist the journal entries covered by a snapshot; \
+             UFS replay would stall after installing it"
+        )
+    }
 
     /// Set the hard state of raft node, which contains the following information:
     /// 1. current_term, raft record the last recorded term
@@ -68,6 +81,18 @@ pub trait LogStorage: Storage + Clone + Send + Sync + 'static {
                 Ok(true)
             }
         }
+    }
+
+    /// Install `data` as the registered snapshot, keeping the raft metadata
+    /// (index, term, conf state) of an existing registration. Used when a member
+    /// takes ownership of a checkpoint another member created: the registered
+    /// snapshot must point at a local copy, never at a peer's directory.
+    ///
+    /// Returns the previously registered payload so the caller can reclaim its
+    /// files (when it owned them), or `None` when `data` is older than the
+    /// snapshot already registered and nothing changed.
+    fn replace_snapshot_data(&self, _data: SnapshotData) -> RaftResult<Option<SnapshotData>> {
+        err_box!("log storage cannot replace the registered snapshot payload")
     }
 
     /// The state machine used to apply snapshots to nodes.

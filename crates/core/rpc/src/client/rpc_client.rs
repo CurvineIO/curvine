@@ -26,6 +26,7 @@ use log::warn;
 use socket2::SockRef;
 use std::io::ErrorKind;
 use std::mem::MaybeUninit;
+use std::net::Shutdown;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::Sender;
@@ -52,6 +53,36 @@ impl Clone for BoxSender {
 pub struct RpcClient {
     sender: BoxSender,
     state: Arc<ClientState>,
+}
+
+// Raw frames may be partially transmitted or consumed at an await point.
+// Cancellation bypasses normal error handling, so only a completed operation
+// may leave the connection reusable. Buffered clients have their own dispatcher
+// and must not poison a shared connection when one caller is cancelled.
+struct InFlightGuard<'a> {
+    client: &'a RpcClient,
+    armed: bool,
+}
+
+impl<'a> InFlightGuard<'a> {
+    fn new(client: &'a RpcClient) -> Self {
+        Self {
+            client,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.client.set_closed();
+        }
+    }
 }
 
 impl RpcClient {
@@ -91,6 +122,7 @@ impl RpcClient {
     }
 
     pub async fn rpc(&self, msg: impl RefMessage) -> IOResult<Message> {
+        self.check_open()?;
         let req_id = msg.req_id();
         let seq_id = msg.seq_id();
 
@@ -117,10 +149,10 @@ impl RpcClient {
         let BoxSender::Frame(f) = &self.sender else {
             return err_box!("pipelined send needs a raw client");
         };
-        if let Err(e) = f.as_mut().send(msg).await {
-            self.set_closed();
-            return Err(e);
-        }
+        self.check_open()?;
+        let mut guard = InFlightGuard::new(self);
+        f.as_mut().send(msg).await?;
+        guard.disarm();
         Ok(())
     }
 
@@ -129,33 +161,33 @@ impl RpcClient {
         let BoxSender::Frame(f) = &self.sender else {
             return err_box!("pipelined receive needs a raw client");
         };
-        let msg = match f.as_mut().receive().await {
-            Ok(msg) => msg,
-            Err(e) => {
-                self.set_closed();
-                return Err(e);
-            }
-        };
+        self.check_open()?;
+        let mut guard = InFlightGuard::new(self);
+        let msg = f.as_mut().receive().await?;
         if msg.is_empty() {
-            self.set_closed();
             return err_box!("Connection {} is closed", self.state.conn_info());
         }
         RawClient::check_response(req_id, seq_id, &msg)?;
+        guard.disarm();
         Ok(msg)
     }
 
     /// Send several memory buffers as one request on an exclusively owned raw connection.
     pub async fn rpc_gathered(
-        mut self,
+        self,
         dur: Duration,
         msg: &Message,
         chunks: &[curvine_io::DataSlice],
     ) -> IOResult<(Self, Message)> {
         let reply = timeout(dur, async {
-            let BoxSender::Frame(f) = &mut self.sender else {
+            let BoxSender::Frame(f) = &self.sender else {
                 return err_box!("gathered send needs a raw client");
             };
+            // A cancelled or failed gathered send leaves a partial frame on the
+            // wire; poison the connection exactly like `send` does.
+            let mut guard = InFlightGuard::new(&self);
             f.as_mut().send_gathered(msg, chunks).await?;
+            guard.disarm();
             self.receive(msg.req_id(), msg.seq_id()).await
         })
         .await??;
@@ -270,8 +302,21 @@ impl RpcClient {
         true
     }
 
+    fn check_open(&self) -> IOResult<()> {
+        if self.is_closed() {
+            return err_box!("Connection {} is closed", self.state.conn_info());
+        }
+        Ok(())
+    }
+
     pub fn set_closed(&self) {
-        self.state.set_closed()
+        self.state.set_closed();
+        if let BoxSender::Frame(frame) = &self.sender {
+            // Marking state alone leaves the peer waiting for the rest of a
+            // frame until this client is dropped. Shut down both directions
+            // now, including when a cancelled client has not reached the pool.
+            let _ = SockRef::from(frame.as_ref().io()).shutdown(Shutdown::Both);
+        }
     }
 
     pub(crate) fn same_connection(&self, other: &Self) -> bool {

@@ -23,17 +23,25 @@ use curvine_io::{CacheManager, DataSlice, ReadAheadTask};
 use curvine_model::{ExtendedBlock, WorkerAddress};
 use curvine_runtime::common::Utils;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
-use curvine_sys::RawPtr;
 use std::sync::Arc;
+
+// Keep the local file descriptor and RPC read lease together so a detached
+// blocking read owns both until it exits, rather than lending a raw pointer.
+struct LocalReadSession {
+    // Drop the local descriptor before closing or releasing the RPC connection.
+    file: LocalFile,
+    client: BlockClient,
+}
 
 pub struct BlockReaderLocal {
     rt: Arc<Runtime>,
-    client: BlockClient,
+    session: Option<LocalReadSession>,
     os_cache: CacheManager,
     last_task: Option<ReadAheadTask>,
     block: ExtendedBlock,
-    file: RawPtr<LocalFile>,
     worker_address: WorkerAddress,
+    // Last acknowledged position: never read file state from a live task.
+    pos: i64,
     len: i64,
     req_id: i64,
     seq_id: i32,
@@ -58,8 +66,6 @@ trait ReadSessionCleanup {
         req_id: i64,
         seq_id: i32,
     ) -> FsResult<()>;
-
-    fn prevent_pool_reuse(&mut self);
 }
 
 impl ReadSessionCleanup for BlockClient {
@@ -70,10 +76,6 @@ impl ReadSessionCleanup for BlockClient {
         seq_id: i32,
     ) -> FsResult<()> {
         self.read_commit(block, req_id, seq_id).await
-    }
-
-    fn prevent_pool_reuse(&mut self) {
-        self.clear_pool();
     }
 }
 
@@ -96,10 +98,9 @@ where
     match open_local(&path) {
         Ok(file) => Ok(AdoptedRead::Local { client, file }),
         Err(e) => {
-            // Release the Worker read context promptly, but never allow a failed
-            // local open to return an uncertain session to the connection pool.
+            // Release the Worker read context promptly; dropping `client`
+            // closes the connection without returning it to the pool.
             let _ = client.finish_read(block, req_id, seq_id + 1).await;
-            client.prevent_pool_reuse();
             Err(e)
         }
     }
@@ -159,14 +160,15 @@ impl BlockReaderLocal {
             AdoptedRead::Remote(reader) => return Ok(LocalReaderOpen::Remote(reader)),
         };
 
+        let pos = file.pos();
         let reader = Self {
             rt: fs_context.clone_runtime(),
-            client,
+            session: Some(LocalReadSession { file, client }),
             os_cache: fs_context.clone_os_cache(),
             last_task: None,
             block,
-            file: RawPtr::from_owned(file),
             worker_address: addr.clone(),
+            pos,
             len,
             req_id,
             seq_id,
@@ -182,8 +184,14 @@ impl BlockReaderLocal {
         self.seq_id
     }
 
+    fn take_session(&mut self) -> FsResult<LocalReadSession> {
+        self.session.take().ok_or_else(|| {
+            FsError::common("Local reader is unavailable after a cancelled or failed operation")
+        })
+    }
+
     pub fn pos(&self) -> i64 {
-        self.file.pos()
+        self.pos
     }
 
     pub fn len(&self) -> i64 {
@@ -195,11 +203,15 @@ impl BlockReaderLocal {
     }
 
     pub fn remaining(&self) -> i64 {
-        self.len - self.file.pos()
+        self.len - self.pos
     }
 
     pub fn seek(&mut self, pos: i64) -> FsResult<i64> {
-        Ok(self.file.as_mut().seek(pos)?)
+        let mut session = self.take_session()?;
+        let new_pos = session.file.seek(pos)?;
+        self.pos = session.file.pos();
+        self.session = Some(session);
+        Ok(new_pos)
     }
 
     fn get_chunk(&mut self) -> FsResult<BytesMut> {
@@ -217,39 +229,50 @@ impl BlockReaderLocal {
 
     pub async fn read(&mut self) -> FsResult<DataSlice> {
         let mut chunk = self.get_chunk()?;
-        let file = self.file.clone();
+        let mut session = self.take_session()?;
 
         // Perform read-out.
-        self.last_task = file
-            .as_mut()
+        self.last_task = session
+            .file
             .read_ahead(&self.os_cache, self.last_task.take());
 
-        let chunk = self
+        let (session, result) = self
             .rt
             .spawn_blocking(move || {
-                file.as_mut().read_all(&mut chunk)?;
-                Ok::<BytesMut, FsError>(chunk)
+                let result = session.file.read_all(&mut chunk).map(|()| chunk);
+                (session, result)
             })
-            .await??;
+            .await?;
+        // On cancellation or JoinError the task owns (and ultimately drops)
+        // the session; on I/O error drop it here. Neither path permits reuse.
+        let chunk = result?;
+        self.pos = session.file.pos();
+        self.session = Some(session);
         Ok(DataSlice::buffer(chunk))
     }
 
     pub fn blocking_read(&mut self) -> FsResult<DataSlice> {
         let mut chunk = self.get_chunk()?;
-        self.last_task = self
+        let mut session = self.take_session()?;
+        self.last_task = session
             .file
-            .as_mut()
             .read_ahead(&self.os_cache, self.last_task.take());
-        self.file.as_mut().read_all(&mut chunk)?;
+        session.file.read_all(&mut chunk)?;
+        self.pos = session.file.pos();
+        self.session = Some(session);
         Ok(DataSlice::buffer(chunk))
     }
 
     // Reading is completed and the server needs to be notified.
     pub async fn complete(&mut self) -> FsResult<()> {
+        let session = self.take_session()?;
         let next_seq_id = self.next_seq_id();
-        self.client
+        session
+            .client
             .read_commit(&self.block, self.req_id, next_seq_id)
             .await?;
+        drop(session.file);
+        session.client.release();
         Ok(())
     }
 
@@ -275,7 +298,6 @@ mod tests {
     struct FakeClient {
         id: u64,
         finish_called: Arc<AtomicBool>,
-        prevent_pool_reuse_called: Arc<AtomicBool>,
         fail_finish: bool,
     }
 
@@ -284,7 +306,6 @@ mod tests {
             Self {
                 id,
                 finish_called: Arc::new(AtomicBool::new(false)),
-                prevent_pool_reuse_called: Arc::new(AtomicBool::new(false)),
                 fail_finish: false,
             }
         }
@@ -303,10 +324,6 @@ mod tests {
             } else {
                 Ok(())
             }
-        }
-
-        fn prevent_pool_reuse(&mut self) {
-            self.prevent_pool_reuse_called.store(true, Ordering::SeqCst);
         }
     }
 
@@ -332,18 +349,16 @@ mod tests {
             AdoptedRead::Remote(client) => {
                 assert_eq!(client.id, 42);
                 assert!(!client.finish_called.load(Ordering::SeqCst));
-                assert!(!client.prevent_pool_reuse_called.load(Ordering::SeqCst));
             }
             AdoptedRead::Local { .. } => panic!("missing path must adopt remote mode"),
         }
     }
 
     #[tokio::test]
-    async fn local_open_failure_finishes_session_and_prevents_pool_reuse() {
+    async fn local_open_failure_finishes_session_and_drops_client() {
         let mut client = FakeClient::new(42);
         client.fail_finish = true;
         let finish_called = client.finish_called.clone();
-        let prevent_pool_reuse_called = client.prevent_pool_reuse_called.clone();
         let result = adopt_opened_session(
             client,
             Some("/missing/block".to_string()),
@@ -357,6 +372,5 @@ mod tests {
 
         assert!(matches!(result, Err("injected local open failure")));
         assert!(finish_called.load(Ordering::SeqCst));
-        assert!(prevent_pool_reuse_called.load(Ordering::SeqCst));
     }
 }

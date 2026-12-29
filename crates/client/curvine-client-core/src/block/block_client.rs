@@ -19,8 +19,8 @@ use crate::block::{
 };
 use crate::file::FsContext;
 use curvine_config::ClientConf;
+use curvine_core_error::try_option_ref;
 use curvine_core_error::ErrorExt;
-use curvine_core_error::{try_option_ref, CommonResult};
 use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_fs_api::Path;
@@ -54,6 +54,14 @@ pub struct BlockClient {
     component_info: ComponentInfoProto,
 }
 
+impl Drop for BlockClient {
+    fn drop(&mut self) {
+        // Returning a client moves it into the pool. Only destruction ends its
+        // lifetime, including direct connections and abandoned sessions.
+        FsContext::get_metrics().block_connections.discarded.inc();
+    }
+}
+
 impl BlockClient {
     pub fn new(client: RpcClient, worker_addr: WorkerAddress, context: &FsContext) -> Self {
         Self {
@@ -76,7 +84,7 @@ impl BlockClient {
     }
 
     pub fn clear_pool(&mut self) {
-        self.pool.take();
+        self.pool = None;
     }
 
     pub fn worker_addr(&self) -> &WorkerAddress {
@@ -99,6 +107,15 @@ impl BlockClient {
         self.client
             .as_ref()
             .is_some_and(|client| client.is_active())
+    }
+
+    /// Return this connection to its pool after a cleanly completed session.
+    /// Dropping a `BlockClient` without calling `release()` closes the connection.
+    pub fn release(mut self) {
+        if let Some(pool) = self.pool.clone() {
+            self.replication_token = None;
+            pool.release(self);
+        }
     }
 
     pub fn with_replication_token(mut self, block_id: i64, token: String) -> Self {
@@ -236,7 +253,7 @@ impl BlockClient {
         req_id: i64,
         seq_id: i32,
         header: Option<DataHeaderProto>,
-    ) -> CommonResult<()> {
+    ) -> FsResult<()> {
         self.rpc(Self::data_frame(buf, req_id, seq_id, header))
             .await?;
         Ok(())
@@ -284,7 +301,7 @@ impl BlockClient {
         Ok(())
     }
 
-    pub async fn write_flush(&self, pos: i64, req_id: i64, seq_id: i32) -> CommonResult<()> {
+    pub async fn write_flush(&self, pos: i64, req_id: i64, seq_id: i32) -> FsResult<()> {
         let header = DataHeaderProto {
             offset: pos,
             flush: true,
@@ -501,7 +518,7 @@ impl BlockClient {
         files: &[(&Path, &str)],
         req_id: i64,
         seq_id: i32,
-    ) -> CommonResult<()> {
+    ) -> FsResult<()> {
         let file_data: Vec<_> = files
             .iter()
             .map(|(path, content)| FileWriteData {
@@ -530,26 +547,5 @@ impl BlockClient {
 
         let _ = self.rpc(msg).await?;
         Ok(())
-    }
-}
-
-impl Drop for BlockClient {
-    fn drop(&mut self) {
-        if let Some(pool) = self.pool.take() {
-            if let Some(moved_client) = self.client.take() {
-                let client = BlockClient {
-                    replication_token: None,
-                    client: Some(moved_client),
-                    client_name: std::mem::take(&mut self.client_name),
-                    timeout: self.timeout,
-                    pool: Some(pool.clone()),
-                    worker_addr: std::mem::take(&mut self.worker_addr),
-                    uptime: self.uptime,
-                    component_info: std::mem::take(&mut self.component_info),
-                };
-
-                pool.release(client);
-            }
-        }
     }
 }

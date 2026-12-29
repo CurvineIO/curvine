@@ -11,7 +11,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -120,10 +122,31 @@ func mountInfoContains(data []byte, target string) (bool, error) {
 	return mounts[target], err
 }
 
+type mountInfoEntry struct {
+	id       string
+	dev      string
+	root     string
+	readOnly bool
+}
+
 func parseMountInfo(data []byte) (map[string]bool, error) {
+	entries, err := parseMountInfoEntries(data)
+	if err != nil {
+		return nil, err
+	}
+	mounts := make(map[string]bool, len(entries))
+	for path, list := range entries {
+		if len(list) > 0 {
+			mounts[path] = true
+		}
+	}
+	return mounts, nil
+}
+
+func parseMountInfoEntries(data []byte) (map[string][]mountInfoEntry, error) {
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 	scanner.Buffer(make([]byte, 4096), 1024*1024)
-	mounts := make(map[string]bool)
+	entries := make(map[string][]mountInfoEntry)
 	for scanner.Scan() {
 		// Linux escapes ASCII whitespace in paths, but leaves Unicode whitespace
 		// untouched. strings.Fields would split valid roots and mountpoints.
@@ -145,6 +168,10 @@ func parseMountInfo(data []byte) (map[string]bool, error) {
 		if separator < 6 || len(fields) < separator+4 {
 			return nil, fmt.Errorf("malformed mountinfo record")
 		}
+		root, err := unescapeMountPath(fields[3])
+		if err != nil {
+			return nil, err
+		}
 		path, err := unescapeMountPath(fields[4])
 		if err != nil {
 			return nil, err
@@ -152,7 +179,19 @@ func parseMountInfo(data []byte) (map[string]bool, error) {
 		if !filepath.IsAbs(path) {
 			return nil, fmt.Errorf("non-absolute mountinfo path")
 		}
-		mounts[filepath.Clean(path)] = true
+		readOnly := false
+		for _, option := range strings.Split(fields[5], ",") {
+			if option == "ro" {
+				readOnly = true
+			}
+		}
+		cleanPath := filepath.Clean(path)
+		entries[cleanPath] = append(entries[cleanPath], mountInfoEntry{
+			id:       fields[0],
+			dev:      fields[2],
+			root:     filepath.Clean(root),
+			readOnly: readOnly,
+		})
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("scan mountinfo: %w", err)
@@ -162,7 +201,7 @@ func parseMountInfo(data []byte) (map[string]bool, error) {
 	if len(bytes.TrimSpace(data)) == 0 {
 		return nil, fmt.Errorf("empty mountinfo")
 	}
-	return mounts, nil
+	return entries, nil
 }
 
 func unescapeMountPath(path string) (string, error) {
@@ -183,6 +222,90 @@ func unescapeMountPath(path string) (string, error) {
 		i += 3
 	}
 	return out.String(), nil
+}
+
+// targetBindMatches reports whether targetPath already carries exactly one bind
+// of mntPath's current filesystem at expectedRoot with the requested read-only
+// state. Matching by device and sub-path avoids stat-ing a possibly disconnected
+// FUSE target and distinguishes a stale bind to a restaged-away daemon from a
+// healthy one bound to the current mount.
+func targetBindMatches(targetPath, mntPath, expectedRoot string, readOnly bool) (bool, error) {
+	data, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return false, fmt.Errorf("read mountinfo: %w", err)
+	}
+	return targetBindMatchesData(data, targetPath, mntPath, expectedRoot, readOnly)
+}
+
+func targetBindMatchesData(data []byte, targetPath, mntPath, expectedRoot string, readOnly bool) (bool, error) {
+	entries, err := parseMountInfoEntries(data)
+	if err != nil {
+		return false, err
+	}
+	mounts := make(map[string]bool, len(entries))
+	for path := range entries {
+		mounts[path] = true
+	}
+	cleanup := newMountCleanup()
+	lookup := func(path string) ([]mountInfoEntry, error) {
+		resolved, err := cleanup.resolveMountPath(context.Background(), path, mounts)
+		if err != nil {
+			if errors.Is(err, fs.ErrPermission) {
+				return nil, nil
+			}
+			return nil, err
+		}
+		return entries[resolved], nil
+	}
+	targetEntries, err := lookup(targetPath)
+	if err != nil {
+		return false, err
+	}
+	mountEntries, err := lookup(mntPath)
+	if err != nil {
+		return false, err
+	}
+	if len(targetEntries) != 1 || len(mountEntries) != 1 {
+		return false, nil
+	}
+	targetEntry := targetEntries[0]
+	mountEntry := mountEntries[0]
+	if targetEntry.dev != mountEntry.dev {
+		return false, nil
+	}
+	if targetEntry.root != filepath.Clean(expectedRoot) {
+		return false, nil
+	}
+	return targetEntry.readOnly == readOnly, nil
+}
+
+var errBindSourceOutsideMount = errors.New("bind source resolves outside mount")
+
+func relativeEscapesBase(rel string) bool {
+	return rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func mountRootFromRel(rel string) string {
+	if rel == "." || rel == "" {
+		return "/"
+	}
+	return "/" + filepath.ToSlash(rel)
+}
+
+// resolveTargetLockKey returns the mount-namespace identity used to select a
+// shared target lock stripe. It uses mountinfo-aware resolution so aliases and
+// '..' collapse to the same key without stat-ing a disconnected FUSE mount.
+func resolveTargetLockKey(ctx context.Context, target string) (string, error) {
+	cleanup := newMountCleanup()
+	data, err := cleanup.readInfo()
+	if err != nil {
+		return "", fmt.Errorf("read mountinfo: %w", err)
+	}
+	mounts, err := parseMountInfo(data)
+	if err != nil {
+		return "", err
+	}
+	return cleanup.resolveMountPath(ctx, target, mounts)
 }
 
 // Resolve aliases component by component, checking mountinfo before lstat. A

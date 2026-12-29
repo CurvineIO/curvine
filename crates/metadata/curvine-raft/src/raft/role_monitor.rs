@@ -31,6 +31,7 @@ pub enum RoleState {
 }
 
 // Asynchronous Task Status Monitor.
+#[derive(Clone)]
 pub struct RoleMonitor {
     state: StateMonitor,
     follower_readiness: FollowerReadinessMonitor,
@@ -60,6 +61,11 @@ impl RoleMonitor {
                 self.state.advance_state(now, false);
             }
         }
+    }
+
+    /// Advance the role from an external consensus stack's published state.
+    pub fn advance_role_state(&self, role: RoleState) {
+        self.state.advance_state(role, true);
     }
 
     /// Read/write handle shared with the journal FSM and master RPC layer.
@@ -96,6 +102,13 @@ impl RoleMonitor {
         self.state.read_ctl()
     }
 
+    /// The role state together with its change notifications, so a facade
+    /// publishing the same role (the master monitor) observes this node
+    /// exactly like the raft stack does.
+    pub fn state_monitor(&self) -> StateMonitor {
+        self.state.clone()
+    }
+
     pub fn state(&self) -> RoleState {
         self.state.state()
     }
@@ -106,6 +119,12 @@ impl RoleMonitor {
 }
 
 pub struct RoleStateListener(StateListener);
+
+impl From<StateListener> for RoleStateListener {
+    fn from(listener: StateListener) -> Self {
+        Self(listener)
+    }
+}
 
 impl RoleStateListener {
     pub async fn wait_leader(&mut self) -> CommonResult<()> {
@@ -119,11 +138,13 @@ impl RoleStateListener {
     // Wait for the node to become a leader or follower.
     pub async fn wait_role(&mut self) -> CommonResult<()> {
         loop {
-            let cur = RoleState::from(self.0.next_state().await?);
+            let cur = RoleState::from(self.0.current());
             if cur == RoleState::Leader || cur == RoleState::Follower {
                 return Ok(());
-            } else {
-                continue;
+            }
+            let next = RoleState::from(self.0.next_state().await?);
+            if next == RoleState::Leader || next == RoleState::Follower {
+                return Ok(());
             }
         }
     }

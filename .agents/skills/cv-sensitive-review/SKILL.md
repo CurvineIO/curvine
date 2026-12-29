@@ -60,6 +60,11 @@ input for cleanup tracking. Git may list paths that hold no bytes to scan — a 
 symlink to a directory, a fifo, a device node: those are skipped, while a missing path or a
 broken symlink is still a scan error.
 
+Edits to the diff rules (`--staged` / `--range` rename, copy and typechange handling) ship
+with `bash .agents/skills/cv-sensitive-review/scripts/selftest.sh`: it builds throwaway
+repositories and asserts each verdict, so the rules can be re-verified instead of checked
+by hand.
+
 Export org-internal markers once per shell — the gate is only as good as these:
 
 ```bash
