@@ -375,7 +375,10 @@ impl CompioSpliceResponse {
             drop((reading, range.operation, range.in_flight));
             let data = data?;
             progress.file_read();
-            // The pipe holds the prefix, and is discarded with it.
+            // Nothing else is sent from the pipe. It still holds the prefix, so
+            // this discards it, and frees its slot for other reads while the
+            // peer takes the response.
+            drop(self);
             send_all(&socket, &prefix, libc::MSG_MORE, progress).await?;
             return send_all(&socket, &data, 0, progress).await;
         }
@@ -1178,6 +1181,30 @@ mod tests {
                 assert!(file.buffered && file.error.is_none(), "{file:?}");
                 assert_eq!(pool.idle_pipes(), 0, "the prefix stayed in the pipe");
             }
+        });
+    }
+
+    #[test]
+    fn a_response_sent_from_a_buffer_does_not_keep_its_pipe() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let (pool, reads) = (pool(1), reads(1024));
+        // Readable, and cannot be spliced.
+        let io = connection(&reads, &pool, Path::new("/proc/self/maps"));
+
+        runtime.block_on(async {
+            let (socket, peer) = socket_pair(4096);
+            fill(&socket);
+            let send = send_linked(&io, socket, 0, 16);
+            futures::pin_mut!(send);
+            assert!(waits(send.as_mut()).await, "the peer reads nothing");
+
+            assert!(pool.acquire(1).unwrap().is_some(), "the pipe is held");
+
+            let peer = receive_late(peer);
+            send.await.unwrap();
+            peer.join().unwrap();
         });
     }
 
