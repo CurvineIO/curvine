@@ -58,6 +58,7 @@ pub struct CompioConnectionIo {
     /// The shard's pipes, when splice is enabled.
     splice: Option<Rc<SplicePool>>,
     linked_splice: bool,
+    cached_splice: bool,
     metrics: Option<ShardMetrics>,
 }
 
@@ -70,6 +71,7 @@ impl CompioConnectionIo {
             read_time: Cell::new(Duration::ZERO),
             splice: None,
             linked_splice: false,
+            cached_splice: false,
             metrics: None,
         }
     }
@@ -81,6 +83,11 @@ impl CompioConnectionIo {
 
     pub(super) fn with_linked_splice(mut self, linked: bool) -> Self {
         self.linked_splice = linked;
+        self
+    }
+
+    pub(super) fn with_cached_splice(mut self, cached: bool) -> Self {
+        self.cached_splice = cached;
         self
     }
 
@@ -185,7 +192,8 @@ impl CompioConnectionIo {
         let _in_flight = metrics.map(|metrics| InFlight::new(&metrics.read_ops));
         let _reading = StageTimer::start(metrics.map(|metrics| &metrics.io));
         let started = Instant::now();
-        let staged = CompioSpliceResponse::stage(pipe, &prefix, &file, offset, len).await;
+        let cached = self.cached_splice && file.is_cached(offset, len);
+        let staged = CompioSpliceResponse::stage(pipe, &prefix, &file, offset, len, cached).await;
         self.read_time.set(started.elapsed());
         match staged {
             Ok(staged) => {

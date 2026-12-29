@@ -78,7 +78,7 @@ pub(super) fn splice_capacity(prefix_len: usize, offset: u64, len: usize) -> Opt
         .filter(|bytes| *bytes <= MAX_PIPE_BYTES)
 }
 
-fn page_size() -> usize {
+pub(super) fn page_size() -> usize {
     // SAFETY: `sysconf` reads a constant of the running system.
     let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     usize::try_from(size).unwrap_or(4096)
@@ -210,23 +210,37 @@ pub struct CompioSpliceResponse {
     /// Bytes of the frame still in the pipe.
     remaining: usize,
     link: Option<Linked>,
+    from_cache: bool,
 }
 
 impl CompioSpliceResponse {
     /// Put `prefix` and then `len` bytes of `file` at `offset` into the pipe,
     /// which must be large enough for both.
+    ///
+    /// `cached` says that the range is in the page cache: it is then spliced
+    /// with a direct call, without the hand-off to a kernel worker thread that
+    /// the ring makes. What that call leaves goes through the ring.
     pub(super) async fn stage(
         mut lease: SpliceLease,
         prefix: &[u8],
         file: &CompioLocalFile,
         offset: u64,
         len: usize,
+        cached: bool,
     ) -> io::Result<Self> {
         let pipe = lease.writer();
         // The pipe is empty and larger than the prefix, so this does not block.
         (&*pipe).write_all(prefix)?;
 
         let mut staged = 0;
+        if cached {
+            match file.splice_now(&pipe, offset, len) {
+                Ok(moved) => staged = moved,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let from_cache = staged == len;
         while staged < len {
             let offset = offset.saturating_add(staged as u64);
             match file.splice_to(pipe.clone(), offset, len - staged).await {
@@ -243,6 +257,7 @@ impl CompioSpliceResponse {
             lease,
             remaining: prefix.len() + len,
             link: None,
+            from_cache,
         })
     }
 
@@ -261,7 +276,14 @@ impl CompioSpliceResponse {
                 prefix,
                 report: CompioFileReport::default(),
             }),
+            from_cache: false,
         })
+    }
+
+    /// Whether the file bytes went into the pipe by a direct call alone, as they
+    /// were in the page cache.
+    pub fn from_cache(&self) -> bool {
+        self.from_cache
     }
 
     /// Where [`Self::send`] reports how the file was read. `None` unless the
@@ -732,6 +754,95 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    /// Drop `file` from the page cache.
+    fn evict(file: &File) {
+        file.sync_all().unwrap();
+        // SAFETY: `file` is open; the call takes no memory.
+        let result =
+            unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        assert_eq!(result, 0);
+    }
+
+    /// A file of `len` bytes, just written, or `None` where the kernel does not
+    /// tell what of it is cached or cannot drop it: before Linux 6.5, and on
+    /// overlayfs or tmpfs.
+    fn evictable_file(len: usize) -> Option<(std::path::PathBuf, Vec<u8>)> {
+        let (path, content) = pattern_file(len);
+        let file = CompioLocalFile::new(File::open(&path).unwrap());
+        let seen = file.is_cached(0, len);
+        evict(&File::open(&path).unwrap());
+        if !seen || file.is_cached(0, len) {
+            eprintln!(
+                "skipped: the page cache of {} cannot be told",
+                path.display()
+            );
+            std::fs::remove_file(path).unwrap();
+            return None;
+        }
+        std::fs::write(&path, &content).unwrap();
+        Some((path, content))
+    }
+
+    #[test]
+    fn a_cached_range_is_told_from_one_that_is_not() {
+        let page = page_size();
+        let Some((path, _)) = evictable_file(64 * page) else {
+            return;
+        };
+        let handle = File::open(&path).unwrap();
+        let file = CompioLocalFile::new(File::open(&path).unwrap());
+
+        assert!(file.is_cached(0, 64 * page));
+        // A range that starts and ends inside pages.
+        assert!(file.is_cached(page as u64 - 1, 2));
+        assert!(!file.is_cached(0, 0));
+        assert!(!file.is_cached(0, 65 * page), "past the end of the file");
+
+        evict(&handle);
+        assert!(!file.is_cached(0, 64 * page));
+        // Loads the first page alone.
+        // SAFETY: `handle` is open; the call takes no memory.
+        unsafe { libc::posix_fadvise(handle.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
+        std::os::unix::fs::FileExt::read_exact_at(&handle, &mut [0], 0).unwrap();
+        assert!(file.is_cached(0, 1));
+        assert!(!file.is_cached(0, 64 * page), "partly cached");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_cached_range_is_staged_with_a_direct_call() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let (offset, len) = (1234, 256 * 1024);
+        let Some((path, content)) = evictable_file(300 * 1024) else {
+            return;
+        };
+        let (pool, reads) = (pool(1), reads(1 << 20));
+        let io = connection(&reads, &pool, &path).with_cached_splice(true);
+        let through_the_ring = connection(&reads, &pool, &path);
+        let prefix = splice_prefix(&response(), len, FRAME).unwrap().unwrap();
+        let expected = [&prefix[..], &content[1234..1234 + len]].concat();
+
+        runtime.block_on(async {
+            for (io, evicted, from_cache) in [
+                (&io, false, true),
+                (&through_the_ring, false, false),
+                (&io, true, false),
+            ] {
+                if evicted {
+                    evict(&File::open(&path).unwrap());
+                }
+                let staged = io.splice_local_file(&response(), offset, len).await;
+                let staged = staged.unwrap().expect("spliced");
+                assert_eq!(staged.from_cache(), from_cache, "evicted: {evicted}");
+                assert_eq!(drain(&staged), expected);
+                io.release_reads();
+            }
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn recoverable_splice_errors_are_classified_as_fallback() {
         for code in [
@@ -769,7 +880,7 @@ mod tests {
             let capacity = unsafe { libc::fcntl(writer, libc::F_SETPIPE_SZ, 1) };
             assert_eq!(capacity as usize, page_size());
 
-            let stage = CompioSpliceResponse::stage(lease, b"prefix", &file, 0, page_size());
+            let stage = CompioSpliceResponse::stage(lease, b"prefix", &file, 0, page_size(), false);
             let staged = compio::time::timeout(Duration::from_secs(10), stage).await;
             let Err(error) = staged.expect("it kept trying") else {
                 panic!("staged into a full pipe");

@@ -561,6 +561,7 @@ mod tests {
             max_read_bytes_per_shard: "64MB".to_string(),
             splice_read: true,
             linked_splice_read: true,
+            cached_splice_read: true,
         };
 
         let encoded = toml::to_string(&conf).unwrap();
