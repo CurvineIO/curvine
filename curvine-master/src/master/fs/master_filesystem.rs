@@ -4985,6 +4985,22 @@ impl MasterFilesystem {
             .get_client_owners_limited(client_id, kind, limit)?)
     }
 
+    /// At most `limit` highest-inode hints of `client_id`, optionally of one
+    /// `kind`. The reaper drains from the tail so each sorted `Vec` removal is
+    /// an O(1) pop instead of a shift.
+    pub fn get_client_owners_tail_limited(
+        &self,
+        client_id: &str,
+        kind: Option<OwnerKind>,
+        limit: usize,
+    ) -> FsResult<Vec<(OwnerKind, i64)>> {
+        Ok(self
+            .fs_dir
+            .read()
+            .store
+            .get_client_owners_tail_limited(client_id, kind, limit)?)
+    }
+
     /// One bounded slice of the lock hints of every client, for the reaper's
     /// orphan pass. See `ClientOwnerIndex::scan_lock_owners`.
     #[allow(clippy::type_complexity)]

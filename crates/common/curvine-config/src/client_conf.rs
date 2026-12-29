@@ -213,7 +213,9 @@ pub struct ClientConf {
     // Whether to enable pre-reading
     #[client_cli]
     pub enable_read_ahead: bool,
-    // Default is 0, the value is read_chunk_size * read_chunk_num
+    // When read_ahead_len_str is 0 or negative, this is derived as
+    // min(read_chunk_size * read_chunk_num, MAX_READ_AHEAD). A positive explicit
+    // value is preserved here and rejected above MAX_READ_AHEAD by ReadHandler::open.
     #[serde(skip)]
     pub read_ahead_len: i64,
     #[serde(alias = "read_ahead_len")]

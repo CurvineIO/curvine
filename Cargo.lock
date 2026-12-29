@@ -2330,7 +2330,6 @@ dependencies = [
  "curvine-sys",
  "if-addrs",
  "log",
- "regex",
  "serde",
  "serde_json",
  "toml",
@@ -2786,6 +2785,16 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+]
+
+[[package]]
+name = "curvine-rdma"
+version = "0.6.1-alpha"
+dependencies = [
+ "curvine-error",
+ "curvine-io",
+ "thiserror 1.0.69",
+ "tokio",
 ]
 
 [[package]]

@@ -1082,6 +1082,9 @@ impl TransferStore for MemoryTransferStore {
             || task.worker_id != deferral.worker_id
             || task.worker_session_id != deferral.worker_session_id
             || task.state != TransferTaskState::Running
+            || task.updated_at != deferral.observed_updated_at
+            || task.last_report_at != deferral.observed_last_report_at
+            || task.stale_deadline_at != deferral.observed_stale_deadline_at
         {
             return Ok(false);
         }

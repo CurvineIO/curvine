@@ -38,13 +38,13 @@ const RULE_ID: &str = "write-replace-worker-refuse-open";
 struct RefuseFirstOpen;
 
 impl RefuseFirstOpen {
-    fn arm() -> CommonResult<Self> {
+    fn arm_times(times: u64) -> CommonResult<Self> {
         FaultRuntime::process().configure(
             RULE_ID,
             FaultRuleBuilder::named("worker.rpc.before_dispatch")
                 .matches("rpc_code", RpcCode::WriteBlock as i32)?
                 .matches("request_status", i8::from(RequestStatus::Open))?
-                .times(1)?
+                .times(times)?
                 .return_error("worker refuses block open")?,
         )?;
         Ok(Self)
@@ -94,6 +94,15 @@ fn write_with_refused_open_at(
     attempts: u32,
     transient_threshold: Option<usize>,
 ) -> CommonResult<Outcome> {
+    write_with_refused_opens_at(workers, attempts, transient_threshold, 1)
+}
+
+fn write_with_refused_opens_at(
+    workers: u16,
+    attempts: u32,
+    transient_threshold: Option<usize>,
+    refuse_opens: u64,
+) -> CommonResult<Outcome> {
     let testing = Testing::builder()
         .default()
         .masters(1)
@@ -119,7 +128,7 @@ fn write_with_refused_open_at(
     let data: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
 
     let before = replacement_counts();
-    let guard = RefuseFirstOpen::arm()?;
+    let guard = RefuseFirstOpen::arm_times(refuse_opens)?;
     let blocks = rt.block_on(write_file(&fs, &path, &data))?;
     drop(guard);
     let after = replacement_counts();
@@ -183,6 +192,29 @@ fn refused_open_is_replaced_and_the_block_keeps_three_replicas() -> CommonResult
         outcome.locs
     );
     assert_eq!(outcome.replacements, [1, 0, 0], "{:?}", REPLACEMENT_LABELS);
+    Ok(())
+}
+
+#[test]
+fn all_initial_refused_opens_are_replaced() -> CommonResult<()> {
+    let outcome = write_with_refused_opens_at(8, 2, Some(1), 3)?;
+    assert_eq!(
+        outcome.locs.len(),
+        3,
+        "all failed initial opens must be replaced: {:?}",
+        outcome.locs
+    );
+    assert_eq!(outcome.replacements, [1, 0, 0], "{:?}", REPLACEMENT_LABELS);
+    assert_eq!(outcome.failed.len(), 3, "three initial workers failed");
+    assert!(
+        outcome
+            .failed
+            .iter()
+            .all(|worker| !outcome.locs.contains(worker)),
+        "failed initial workers must not hold the block: {:?} vs {:?}",
+        outcome.failed,
+        outcome.locs
+    );
     Ok(())
 }
 

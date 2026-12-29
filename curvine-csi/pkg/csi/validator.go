@@ -57,6 +57,11 @@ func ValidateStorageClassParams(params map[string]string, requestID string) (*St
 		klog.Errorf("RequestID: %s, Invalid fs-path: %v", requestID, err)
 		return nil, status.Errorf(codes.InvalidArgument, "Invalid fs-path: %v", err)
 	}
+	fsPath, err := NormalizeCurvinePath(fsPath)
+	if err != nil {
+		klog.Errorf("RequestID: %s, Invalid fs-path: %v", requestID, err)
+		return nil, status.Errorf(codes.InvalidArgument, "Invalid fs-path: %v", err)
+	}
 
 	pathType, ok := params["path-type"]
 	if !ok || pathType == "" {

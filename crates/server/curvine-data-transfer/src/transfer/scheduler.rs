@@ -44,6 +44,10 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 const PLANNING_REQUEUE_DELAY_MS: i64 = 1_000;
+
+fn probe_now(base_now: i64, started: std::time::Instant) -> i64 {
+    base_now.saturating_add(i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX))
+}
 /// Planned-task rows written per metadata-store transaction. A million-file
 /// plan is thousands of short transactions instead of one huge one.
 const PLAN_PERSIST_BATCH: usize = 5_000;
@@ -1233,6 +1237,7 @@ where
     ) -> FsResult<()> {
         let now = now_ms();
         let confirmed_stale = self.probe_stale_running_tasks(&job, now).await?;
+        let now = now_ms();
         if !confirmed_stale.is_empty() {
             let _ = self.store.mark_stale_attempts(
                 &job.job_id,
@@ -1338,9 +1343,10 @@ where
             return Ok(Vec::new());
         }
         let workers = self.cache.live_workers();
+        let started = std::time::Instant::now();
         let probes = stream::iter(tasks.into_iter().map(|task| {
             let workers = &workers;
-            async move { self.probe_stale_task(task, workers, now).await }
+            async move { self.probe_stale_task(task, workers, now, started).await }
         }))
         .buffer_unordered(limit)
         .collect::<Vec<_>>()
@@ -1376,7 +1382,8 @@ where
         &self,
         task: TransferTaskRecord,
         workers: &FsResult<Vec<WorkerInfo>>,
-        now: i64,
+        base_now: i64,
+        started: std::time::Instant,
     ) -> FsResult<Option<String>> {
         let worker = match workers {
             Ok(workers) => workers
@@ -1389,7 +1396,7 @@ where
             Err(err) => {
                 return self.defer_stale_task_retry(
                     &task,
-                    now,
+                    probe_now(base_now, started),
                     "cluster worker snapshot unavailable",
                     err,
                 );
@@ -1398,14 +1405,19 @@ where
         let Some(worker) = worker else {
             return self.unconfirmed_stale_probe(
                 &task,
-                now,
+                probe_now(base_now, started),
                 "worker is no longer in the live cluster snapshot",
             );
         };
         let client = match self.factory.get_worker_client(&worker.address).await {
             Ok(client) => client,
             Err(err) => {
-                return self.defer_stale_task_retry(&task, now, "cannot connect to worker", &err);
+                return self.defer_stale_task_retry(
+                    &task,
+                    probe_now(base_now, started),
+                    "cannot connect to worker",
+                    &err,
+                );
             }
         };
         let response = match client
@@ -1422,12 +1434,13 @@ where
             Err(err) => {
                 return self.defer_stale_task_retry(
                     &task,
-                    now,
+                    probe_now(base_now, started),
                     "worker did not answer task probe",
                     &err,
                 );
             }
         };
+        let now = probe_now(base_now, started);
         if !response.found {
             return self.unconfirmed_stale_probe(
                 &task,
@@ -1537,6 +1550,9 @@ where
                 progress,
                 stale_deadline_at: now.saturating_add(duration_ms(self.conf.task_stale_timeout)),
                 now_ms: now,
+                observed_updated_at: task.updated_at,
+                observed_last_report_at: task.last_report_at,
+                observed_stale_deadline_at: task.stale_deadline_at,
             })
         })?;
         if deferred {
@@ -2639,6 +2655,10 @@ mod tests {
         tasks.remove(0)
     }
 
+    fn next_stale_probe_at(fixture: &ProbeFixture) -> i64 {
+        running_task(fixture).stale_deadline_at + 1
+    }
+
     fn mark_stale(
         fixture: &ProbeFixture,
         now: i64,
@@ -2666,7 +2686,8 @@ mod tests {
         task.last_report_at = now - 60_000;
         fixture.store.insert_tasks(vec![task]).unwrap();
         fixture.rt.block_on(async {
-            for probe_now in [now, now + 60_001] {
+            let mut probe_now = now;
+            for _ in 0..2 {
                 let confirmed = fixture
                     .scheduler
                     .probe_stale_running_tasks(&fixture.job, probe_now)
@@ -2687,9 +2708,9 @@ mod tests {
                     now - 60_000,
                     "a deferral must preserve the last accepted report time"
                 );
+                probe_now = next_stale_probe_at(&fixture);
             }
 
-            let probe_now = now + 120_002;
             let confirmed = fixture
                 .scheduler
                 .probe_stale_running_tasks(&fixture.job, probe_now)
@@ -2723,7 +2744,8 @@ mod tests {
         task.last_report_at = now - 60_000;
         fixture.store.insert_tasks(vec![task]).unwrap();
         fixture.rt.block_on(async {
-            for probe_now in [now, now + 60_001] {
+            let mut probe_now = now;
+            for _ in 0..2 {
                 let confirmed = fixture
                     .scheduler
                     .probe_stale_running_tasks(&fixture.job, probe_now)
@@ -2737,8 +2759,8 @@ mod tests {
                     running_task(&fixture).stale_deadline_at > probe_now,
                     "connect failures must defer within the bound"
                 );
+                probe_now = next_stale_probe_at(&fixture);
             }
-            let probe_now = now + 120_002;
             let confirmed = fixture
                 .scheduler
                 .probe_stale_running_tasks(&fixture.job, probe_now)
@@ -2774,7 +2796,8 @@ mod tests {
         task.last_report_at = now - 60_000;
         fixture.store.insert_tasks(vec![task]).unwrap();
         fixture.rt.block_on(async {
-            for probe_now in [now, now + 60_001] {
+            let mut probe_now = now;
+            for _ in 0..2 {
                 let confirmed = fixture
                     .scheduler
                     .probe_stale_running_tasks(&fixture.job, probe_now)
@@ -2790,8 +2813,8 @@ mod tests {
                     "snapshot failures must defer within the bound"
                 );
                 assert_eq!(running.last_report_at, now - 60_000);
+                probe_now = next_stale_probe_at(&fixture);
             }
-            let probe_now = now + 120_002;
             let confirmed = fixture
                 .scheduler
                 .probe_stale_running_tasks(&fixture.job, probe_now)
@@ -2822,22 +2845,23 @@ mod tests {
                 .is_empty());
 
             fixture.fail_probe.store(false, Ordering::Relaxed);
-            let recovered_at = now + 60_001;
+            let probe_now = next_stale_probe_at(&fixture);
             assert!(fixture
                 .scheduler
-                .probe_stale_running_tasks(&fixture.job, recovered_at)
+                .probe_stale_running_tasks(&fixture.job, probe_now)
                 .await
                 .unwrap()
                 .is_empty());
             let running = running_task(&fixture);
-            assert_eq!(
-                running.last_report_at, recovered_at,
+            assert!(
+                running.last_report_at >= probe_now,
                 "a successful probe must refresh the last report time"
             );
-            assert!(running.stale_deadline_at > recovered_at);
+            assert!(running.stale_deadline_at > running.last_report_at);
 
             fixture.fail_probe.store(true, Ordering::Relaxed);
-            for probe_now in [recovered_at + 60_001, recovered_at + 120_002] {
+            let mut probe_now = next_stale_probe_at(&fixture);
+            for _ in 0..2 {
                 let confirmed = fixture
                     .scheduler
                     .probe_stale_running_tasks(&fixture.job, probe_now)
@@ -2851,8 +2875,8 @@ mod tests {
                     running_task(&fixture).stale_deadline_at > probe_now,
                     "a failure after a successful probe must start a fresh deferral window"
                 );
+                probe_now = next_stale_probe_at(&fixture);
             }
-            let probe_now = recovered_at + 180_003;
             let confirmed = fixture
                 .scheduler
                 .probe_stale_running_tasks(&fixture.job, probe_now)
@@ -2873,7 +2897,8 @@ mod tests {
         task.last_report_at = now - 60_000;
         fixture.store.insert_tasks(vec![task]).unwrap();
         fixture.rt.block_on(async {
-            for probe_now in [now, now + 60_001] {
+            let mut probe_now = now;
+            for _ in 0..2 {
                 let confirmed = fixture
                     .scheduler
                     .probe_stale_running_tasks(&fixture.job, probe_now)
@@ -2886,8 +2911,8 @@ mod tests {
                 let running = running_task(&fixture);
                 assert!(running.stale_deadline_at > probe_now);
                 assert_eq!(running.last_report_at, now - 60_000);
+                probe_now = next_stale_probe_at(&fixture);
             }
-            let probe_now = now + 120_002;
             let confirmed = fixture
                 .scheduler
                 .probe_stale_running_tasks(&fixture.job, probe_now)
@@ -2909,7 +2934,8 @@ mod tests {
         task.last_report_at = now - 60_000;
         fixture.store.insert_tasks(vec![task]).unwrap();
         fixture.rt.block_on(async {
-            for probe_now in [now, now + 60_001] {
+            let mut probe_now = now;
+            for _ in 0..2 {
                 let confirmed = fixture
                     .scheduler
                     .probe_stale_running_tasks(&fixture.job, probe_now)
@@ -2922,8 +2948,8 @@ mod tests {
                 let running = running_task(&fixture);
                 assert!(running.stale_deadline_at > probe_now);
                 assert_eq!(running.last_report_at, now - 60_000);
+                probe_now = next_stale_probe_at(&fixture);
             }
-            let probe_now = now + 120_002;
             let confirmed = fixture
                 .scheduler
                 .probe_stale_running_tasks(&fixture.job, probe_now)
@@ -2935,6 +2961,12 @@ mod tests {
             let marked = mark_stale(&fixture, probe_now, &confirmed);
             assert_eq!(marked[0].task.retry_count, 1);
         });
+    }
+
+    #[test]
+    fn probe_clock_accounts_for_elapsed_time() {
+        let started = std::time::Instant::now() - Duration::from_millis(50);
+        assert!(super::probe_now(1_000, started) >= 1_050);
     }
 
     #[test]
@@ -3003,7 +3035,8 @@ mod tests {
                 .unwrap());
             assert_eq!(running_task(&fixture).last_report_at, reported_at);
 
-            for probe_now in [reported_at + 60_001, reported_at + 120_002] {
+            let mut probe_now = next_stale_probe_at(&fixture);
+            for _ in 0..2 {
                 let confirmed = fixture
                     .scheduler
                     .probe_stale_running_tasks(&fixture.job, probe_now)
@@ -3014,8 +3047,8 @@ mod tests {
                     "a plain worker report must reset the deferral window"
                 );
                 assert_eq!(running_task(&fixture).last_report_at, reported_at);
+                probe_now = next_stale_probe_at(&fixture);
             }
-            let probe_now = reported_at + 180_003;
             let confirmed = fixture
                 .scheduler
                 .probe_stale_running_tasks(&fixture.job, probe_now)
