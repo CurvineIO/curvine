@@ -148,6 +148,11 @@ func (n *nodeServiceStandalone) NodeStageVolume(ctx context.Context, request *cs
 	} else {
 		klog.Infof("RequestID: %s, Using fs-path from context: %s", requestID, fsPathToMount)
 	}
+	fsPathToMount, err := NormalizeCurvinePath(fsPathToMount)
+	if err != nil {
+		klog.Errorf("RequestID: %s, Invalid fs-path: %v", requestID, err)
+		return nil, status.Errorf(codes.InvalidArgument, "invalid fs-path: %v", err)
+	}
 
 	// Generate cluster-id from master-addrs (for logging)
 	clusterID := GenerateClusterID(masterAddrs)

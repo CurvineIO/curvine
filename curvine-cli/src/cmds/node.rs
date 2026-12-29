@@ -472,6 +472,7 @@ mod tests {
             "host-a:8997,host-b:8997",
         ])
         .unwrap();
+        assert_eq!(comma.nodes, strings(&["host-a:8997", "host-b:8997"]));
         assert_eq!(
             comma.extract_hostnames(&comma.nodes),
             strings(&["host-a", "host-b"])

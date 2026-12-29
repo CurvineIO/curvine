@@ -36,7 +36,7 @@ use super::pg_compat::CancelHandle;
 use super::postgres_store::repeat_store_error;
 use super::SchedulingPriority;
 use super::{
-    FailedRequeuePage, FailedTaskScan, PostgresTransferStore, TransferPlanBatch,
+    FailedRequeuePage, FailedTaskScan, PostgresTransferStore, StaleTaskDeferral, TransferPlanBatch,
     TransferPlannedTasks, TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate,
 };
 
@@ -624,6 +624,10 @@ impl TransferStore for AsyncPostgresWorker {
 
     fn update_task_report(&self, report: TransferTaskReport) -> FsResult<bool> {
         self.call(move |store| store.update_task_report(report))
+    }
+
+    fn defer_stale_task(&self, deferral: StaleTaskDeferral) -> FsResult<bool> {
+        self.call(move |store| store.defer_stale_task(deferral))
     }
 
     fn start_task_attempts(&self, starts: Vec<TaskAttemptStart>) -> Vec<FsResult<bool>> {
