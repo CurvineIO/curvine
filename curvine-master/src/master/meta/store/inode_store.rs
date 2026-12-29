@@ -224,6 +224,19 @@ impl InodeStore {
             .get_client_owners_limited(client_id, kind, limit))
     }
 
+    /// At most `limit` highest-inode hints of `client_id`, optionally of one
+    /// `kind`, for the reaper's O(1) tail removals.
+    pub fn get_client_owners_tail_limited(
+        &self,
+        client_id: &str,
+        kind: Option<OwnerKind>,
+        limit: usize,
+    ) -> CommonResult<Vec<(OwnerKind, i64)>> {
+        Ok(self
+            .client_owners
+            .get_client_owners_tail_limited(client_id, kind, limit))
+    }
+
     /// Resumable scan over the lock hints of every client (#1884).
     #[allow(clippy::type_complexity)]
     pub fn scan_lock_owners(
