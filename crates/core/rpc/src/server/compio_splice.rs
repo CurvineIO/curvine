@@ -844,6 +844,38 @@ mod tests {
     }
 
     #[test]
+    fn a_cached_range_is_not_linked() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let Some((path, content)) = evictable_file(64 * 1024) else {
+            return;
+        };
+        let (pool, reads) = (pool(1), reads(1 << 20));
+        let io = connection(&reads, &pool, &path).with_cached_splice(true);
+
+        runtime.block_on(async {
+            for evicted in [false, true] {
+                if evicted {
+                    evict(&File::open(&path).unwrap());
+                }
+                let staged = io.link_local_file(&response(), 0, 64 * 1024).await;
+                let staged = staged.unwrap().expect("spliced");
+                assert_eq!(staged.from_cache(), !evicted);
+                assert_eq!(staged.file_report().is_some(), evicted, "linked");
+
+                let (socket, peer) = socket_pair(ROOMY);
+                let progress = SendProgress::new();
+                let sent = staged.send(SharedFd::new(socket), &progress).await;
+                assert!(matches!(sent, Ok(SpliceSent::All)), "{sent:?}");
+                io.release_reads();
+                assert_eq!(received(peer), frame(&content, 0, 64 * 1024));
+            }
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn recoverable_splice_errors_are_classified_as_fallback() {
         for code in [
             libc::EINVAL,
