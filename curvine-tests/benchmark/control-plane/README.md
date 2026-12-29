@@ -1,5 +1,9 @@
 # Control-plane transport comparison
 
+The [master gRPC scheduling report](scheduling.md) compares upstream ORPC with gRPC before and after the transport optimizations. It includes [all nine trials](scheduling.jsonl).
+
+## Original migration results
+
 One master, one worker and one native client ran the same five workloads on ORPC baseline `691d0d76` and gRPC candidate `0c9e6221`. Each cell is the median of three fresh-cluster trials. The first five rows offered 16 concurrent operations and completed 2,048 per trial. The final two offered 10,000 concurrent operations in a single burst. All 181,440 timed operations succeeded. The raw samples include durations, failures and separate received and transmitted byte counts. [Raw measurements](results.jsonl)
 
 | Workload | ORPC ops/s | ORPC p50 ms | ORPC p99 ms | ORPC bytes/op | gRPC ops/s | gRPC p50 ms | gRPC p99 ms | gRPC bytes/op |
