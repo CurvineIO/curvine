@@ -135,9 +135,9 @@ impl JavaFilesystem {
         Ok(byte_arr)
     }
 
-    pub fn glob_status(&self, env: &mut JNIEnv, path: JString) -> FsResult<jarray> {
+    pub fn glob_entries(&self, env: &mut JNIEnv, path: JString) -> FsResult<jarray> {
         let path = JavaUtils::jstring_to_string(env, &path)?;
-        let status = self.inner.glob_status(path)?;
+        let status = self.inner.glob_entries(path)?;
 
         let byte_arr = JavaUtils::new_jarray(env, &status)?;
         Ok(byte_arr)

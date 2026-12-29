@@ -16,9 +16,9 @@ use crate::{UfsFileSystem, UfsWriter, UnifiedWriter};
 use bytes::{Bytes, BytesMut};
 use curvine_client_core::file::{CurvineFileSystem, FsWriter};
 use curvine_error::{FsError, FsResult};
-use curvine_fs_api::{FileSystem, Path, Writer};
+use curvine_fs_api::{Path, Writer};
 use curvine_io::DataSlice;
-use curvine_model::{CreateFileOpts, FileAllocOpts, FileStatus, OpenFlags, SetAttrOpts};
+use curvine_model::{CreateFileOpts, FileStatus, OpenFlags, SetAttrOpts};
 use curvine_runtime::runtime::RpcRuntime;
 use log::{debug, warn};
 use std::time::Duration;
@@ -378,7 +378,7 @@ impl Writer for WriteCacheWriter {
         }
 
         if self.mirror_active() {
-            match self.ufs.get_status(&self.ufs_path).await {
+            match self.ufs.get_status_hinted(&self.ufs_path, false).await {
                 Ok(status) => {
                     let opts = self.mirror_attr(opts, status.mtime);
                     self.complete_mirror(opts).await;
@@ -411,12 +411,6 @@ impl Writer for WriteCacheWriter {
             self.pos = pos;
         }
         Ok(())
-    }
-
-    async fn resize(&mut self, opts: FileAllocOpts) -> FsResult<()> {
-        self.flush_chunk().await?;
-        self.abandon_mirror("writer resized");
-        self.primary.resize(opts).await
     }
 }
 

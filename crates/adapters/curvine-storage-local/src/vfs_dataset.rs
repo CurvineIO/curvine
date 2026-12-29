@@ -1870,6 +1870,7 @@ mod test {
         let region = reader.read_region(false, logical_len as i32)?;
         match region {
             DataSlice::Buffer(bytes) => Ok(bytes.to_vec()),
+            DataSlice::Bytes(bytes) => Ok(bytes.to_vec()),
             other => panic!("expected buffered read, got {other:?}"),
         }
     }

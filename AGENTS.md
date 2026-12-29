@@ -75,6 +75,12 @@ Usage notes:
 </skill>
 
 <skill>
+<name>cv-review-report</name>
+<description>Generate a local, interactive HTML report explaining each file and diff hunk in a Curvine pull request review. Use when reviewing a PR or when asked to produce a human-readable PR review report.</description>
+<location>project</location>
+</skill>
+
+<skill>
 <name>cv-submit-pr-review</name>
 <description>Perform a direct code review of a Curvine PR against live base/head by reconstructing intent, reading tests first, mapping dirty crates, and checking correctness, safety, lifecycle, contracts, and performance on data I/O, RPC, and metadata paths. Use when user asks to review a PR's code, do a code review, or check a PR before merge.</description>
 <location>project</location>

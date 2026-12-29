@@ -16,9 +16,11 @@ use super::*;
 use crate::master::meta::inode::{InodeDir, InodeFile, InodeView};
 use crate::master::meta::BlockMeta;
 use curvine_model::{
-    AccessMode, BlockLocation, CommitBlock, FileLock, LockFlags, LockType, MountInfo, Provider,
-    SetAttrOpts, StorageType, TtlAction, WriteType,
+    AccessMode, BlockLocation, CommitBlock, FileLock, LockFlags, LockType, MountInfo, ProtoUtils,
+    Provider, SetAttrOpts, StorageType, TtlAction, WriteType,
 };
+use curvine_proto::{journal_entry_proto, JournalBatchProto, JournalEntryProto, MountEntryProto};
+use prost::Message;
 use std::collections::HashMap;
 
 fn mount_info() -> MountInfo {
@@ -42,6 +44,7 @@ fn mount_info() -> MountInfo {
         access_mode: AccessMode::ReadWrite,
         write_cache: true,
         bind_of: None,
+        bind_sub_path: None,
     }
 }
 
@@ -215,6 +218,29 @@ fn all_variant_batch() -> JournalBatch {
                 ino: 110,
                 client: "client-x".to_string(),
             }),
+            JournalEntry::BindMount(MountEntry {
+                op_id: 21,
+                rpc_id: 21,
+                info: MountInfo {
+                    cv_path: "/root-view".to_string(),
+                    ufs_path: "oss://bucket/data".to_string(),
+                    mount_id: 21,
+                    bind_of: Some(5),
+                    ..mount_info()
+                },
+            }),
+            JournalEntry::BindMount(MountEntry {
+                op_id: 22,
+                rpc_id: 22,
+                info: MountInfo {
+                    cv_path: "/sub-view".to_string(),
+                    ufs_path: "oss://bucket/data/ds".to_string(),
+                    mount_id: 22,
+                    bind_of: Some(5),
+                    bind_sub_path: Some("ds".to_string()),
+                    ..mount_info()
+                },
+            }),
         ],
     }
 }
@@ -226,9 +252,9 @@ fn protobuf_batch_round_trips_all_entry_variants() {
 
     let decoded = JournalBatch::decode(&bytes).unwrap();
     assert_eq!(decoded.seq_id, 900);
-    assert_eq!(decoded.len(), 20);
+    assert_eq!(decoded.len(), 22);
     let op_ids: Vec<u64> = decoded.batch.iter().map(JournalEntry::op_id).collect();
-    assert_eq!(op_ids, (1..=20).collect::<Vec<_>>());
+    assert_eq!(op_ids, (1..=22).collect::<Vec<_>>());
 
     // Spot-check the shared protobuf models and the codec-backed inode list:
     // a field dropped symmetrically by encode and decode would not change the
@@ -407,10 +433,88 @@ fn protobuf_batch_round_trips_all_entry_variants() {
         }
         other => panic!("unexpected release writer entry: {:?}", other),
     }
+    match &decoded.batch[20] {
+        JournalEntry::BindMount(e) => {
+            assert_eq!((e.op_id, e.rpc_id), (21, 21));
+            assert_eq!(e.info.bind_of, Some(5));
+            assert_eq!(e.info.bind_sub_path, None);
+        }
+        other => panic!("unexpected root bind entry: {:?}", other),
+    }
+    match &decoded.batch[21] {
+        JournalEntry::BindMount(e) => {
+            assert_eq!((e.op_id, e.rpc_id), (22, 22));
+            assert_eq!(e.info.bind_of, Some(5));
+            assert_eq!(e.info.bind_sub_path.as_deref(), Some("ds"));
+        }
+        other => panic!("unexpected subdirectory bind entry: {:?}", other),
+    }
+
+    // The two carriers must stay distinguishable on the wire, otherwise an
+    // N-1 master would decode a subdirectory bind as a root view.
+    let wire = JournalBatchProto::decode(bytes.as_slice()).unwrap();
+    assert!(matches!(
+        wire.batch[20].entry.as_ref(),
+        Some(journal_entry_proto::Entry::BindMount(_))
+    ));
+    assert!(matches!(
+        wire.batch[21].entry.as_ref(),
+        Some(journal_entry_proto::Entry::BindMountSub(_))
+    ));
 
     // Re-encoding must reproduce the same bytes, so every field (including
     // the codec-backed inode/block payloads) survives the round trip.
     assert_eq!(bytes, decoded.encode().unwrap());
+}
+
+#[test]
+fn bind_mount_carriers_reject_the_wrong_sub_path() {
+    let sub_info = MountInfo {
+        bind_of: Some(5),
+        bind_sub_path: Some("ds".to_string()),
+        ..mount_info()
+    };
+    let root_info = MountInfo {
+        bind_of: Some(5),
+        bind_sub_path: None,
+        ..mount_info()
+    };
+    let batch = |entry| {
+        JournalBatchProto {
+            seq_id: 1,
+            batch: vec![JournalEntryProto { entry: Some(entry) }],
+        }
+        .encode_to_vec()
+    };
+
+    // A subdirectory record must not ride the old root-view carrier.
+    let bytes = batch(journal_entry_proto::Entry::BindMount(MountEntryProto {
+        op_id: 1,
+        rpc_id: 1,
+        info: ProtoUtils::mount_info_to_pb(sub_info.clone()),
+    }));
+    let err = JournalBatch::decode(&bytes).unwrap_err();
+    assert!(err.to_string().contains("expected bind_mount_sub"), "{err}");
+
+    // The new carrier must carry a non-empty sub path.
+    let bytes = batch(journal_entry_proto::Entry::BindMountSub(MountEntryProto {
+        op_id: 2,
+        rpc_id: 2,
+        info: ProtoUtils::mount_info_to_pb(root_info),
+    }));
+    let err = JournalBatch::decode(&bytes).unwrap_err();
+    assert!(err.to_string().contains("has no sub path"), "{err}");
+
+    // And it still needs a source mount.
+    let mut no_source = sub_info;
+    no_source.bind_of = None;
+    let bytes = batch(journal_entry_proto::Entry::BindMountSub(MountEntryProto {
+        op_id: 3,
+        rpc_id: 3,
+        info: ProtoUtils::mount_info_to_pb(no_source),
+    }));
+    let err = JournalBatch::decode(&bytes).unwrap_err();
+    assert!(err.to_string().contains("has no source mount"), "{err}");
 }
 
 #[test]

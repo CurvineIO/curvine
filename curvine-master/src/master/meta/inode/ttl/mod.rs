@@ -29,3 +29,11 @@ pub use self::ttl_scheduler::*;
 
 mod ttl_types;
 pub use self::ttl_types::*;
+
+#[cfg(test)]
+#[path = "tests/ttl_bucket_test.rs"]
+mod ttl_bucket_test;
+
+#[cfg(test)]
+#[path = "tests/ttl_scheduler_test.rs"]
+mod ttl_scheduler_test;

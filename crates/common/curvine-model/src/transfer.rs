@@ -251,6 +251,23 @@ impl TransferCommand {
         Some(Utils::md5(self.files.join("\n")))
     }
 
+    /// The request id for a file-list submission. Every submit entry point
+    /// (REST and CLI) composes it here so the version stamp cannot drift
+    /// between them.
+    pub fn file_list_request_id(base_request_id: &str, digest: &str) -> String {
+        format!(
+            "{base_request_id}_files_{}_{digest}",
+            Self::FILES_REQUEST_ID_VERSION
+        )
+    }
+
+    /// The versioned request id this command submits under, when it carries
+    /// an explicit file list.
+    pub fn file_list_request_id_for(&self, base_request_id: &str) -> Option<String> {
+        self.files_digest()
+            .map(|digest| Self::file_list_request_id(base_request_id, &digest))
+    }
+
     pub fn default_client_request_id(
         kind: TransferKind,
         source_path: impl AsRef<str>,
@@ -459,9 +476,13 @@ pub struct TransferProgress {
     /// Planned files that have completed.
     #[serde(default)]
     pub loaded_files: u64,
-    /// Files skipped by an incremental plan (`--refresh`), not part of `total_files`.
+    /// Files an incremental plan skipped instead of transferring: load skips
+    /// targets that are already cached; resync skips unchanged entries and
+    /// entries it must leave alone. Not part of `total_files`.
     #[serde(default)]
     pub skipped_files: u64,
+    /// Bytes covered by `skipped_files` when the planner knows them; resync
+    /// counts entries only and leaves this at 0.
     #[serde(default)]
     pub skipped_size: i64,
     pub update_time: i64,
@@ -633,7 +654,7 @@ pub fn summarize_transfer_tasks<'a>(
     accumulator.finish()
 }
 
-fn normalize_summary_message(message: &str) -> String {
+pub fn normalize_summary_message(message: &str) -> String {
     message
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -728,6 +749,17 @@ pub struct TransferTaskReport {
     pub stale_deadline_at: i64,
 }
 
+/// The submitter the master's UFS replayer exports under.
+pub const JOURNAL_EXPORT_SUBMITTER: &str = "curvine-master-journal";
+
+/// Submitters Curvine starts on its own rather than on behalf of a caller.
+///
+/// The UFS replayer exports every completed `fs_mode` file under
+/// `curvine-master-journal`, so a job list flooded by write-back hides the
+/// caller's own work. A list request may exclude these; a submitter a caller
+/// chose (the CLI, the SDK, a board username) is never in this set.
+pub const INTERNAL_SUBMITTERS: &[&str] = &[JOURNAL_EXPORT_SUBMITTER];
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TransferListFilter {
     pub kind: Option<TransferKind>,
@@ -738,6 +770,8 @@ pub struct TransferListFilter {
     pub path: Option<String>,
     pub limit: usize,
     pub offset: usize,
+    /// Submitters to leave out of the result, in addition to the filters above.
+    pub excluded_submitters: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -760,7 +794,10 @@ impl TransferTenantSummary {
 
 #[cfg(test)]
 mod tests {
-    use super::{transfer_failure_message, TransferCommand, TransferKind, SOURCE_NOT_FOUND_MARKER};
+    use super::{
+        transfer_failure_is_retryable, transfer_failure_message, TransferCommand, TransferKind,
+        SOURCE_NOT_FOUND_MARKER,
+    };
     use curvine_error::FsError;
 
     /// The master's journal replay skips a failed export whose message carries
@@ -777,6 +814,42 @@ mod tests {
             assert!(
                 message.contains(SOURCE_NOT_FOUND_MARKER),
                 "export FileNotFound/Expired message lost the replay marker: {message}"
+            );
+        }
+    }
+
+    /// A retry only helps when the failure was transient. Failures the target's
+    /// own state causes must be classified through the same formatting the
+    /// worker reports, or a load re-downloads every refused file three times.
+    #[test]
+    fn target_state_failures_are_permanent() {
+        let target = "/curvine/target";
+        for err in [
+            FsError::file_exists(target),
+            FsError::is_a_directory(target),
+            FsError::read_only(target),
+            FsError::parent_not_dir(target),
+            FsError::not_a_directory(target),
+        ] {
+            let message =
+                transfer_failure_message(TransferKind::Load, "s3://bucket/key", target, &err);
+            assert!(
+                !transfer_failure_is_retryable(&message),
+                "target-state failure offered for retry: {message}"
+            );
+        }
+        for transient in [
+            transfer_failure_message(
+                TransferKind::Load,
+                "s3://bucket/key",
+                target,
+                &FsError::common("connection reset by peer"),
+            ),
+            String::new(),
+        ] {
+            assert!(
+                transfer_failure_is_retryable(&transient),
+                "transient failure lost its retry: {transient}"
             );
         }
     }
@@ -862,6 +935,36 @@ mod tests {
     }
 
     #[test]
+    fn file_list_request_id_is_composed_in_one_place() {
+        let with_files = TransferCommand {
+            files: vec!["a".to_string(), "b".to_string()],
+            ..Default::default()
+        };
+        let digest = with_files.files_digest().unwrap();
+        let expected = format!(
+            "job_test_files_{}_{digest}",
+            TransferCommand::FILES_REQUEST_ID_VERSION
+        );
+
+        assert_eq!(
+            with_files.file_list_request_id_for("job_test"),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            TransferCommand::file_list_request_id("job_test", &digest),
+            expected
+        );
+        assert!(with_files
+            .file_list_request_id_for("job_test")
+            .unwrap()
+            .starts_with("job_test_files_"));
+        assert_eq!(
+            TransferCommand::default().file_list_request_id_for("job_test"),
+            None
+        );
+    }
+
+    #[test]
     fn files_digest_is_versioned_against_the_legacy_encoding() {
         use curvine_runtime::common::Utils;
 
@@ -884,6 +987,30 @@ pub struct StaleTaskAttempt {
     pub task: TransferTaskRecord,
 }
 
+const TARGET_EXISTS_PREFIX: &str = "target already exists: ";
+const TARGET_PARENT_NOT_DIR_PREFIX: &str = "target parent is not a directory: ";
+const TARGET_IS_DIR_PREFIX: &str = "target is a directory: ";
+const TARGET_READ_ONLY_PREFIX: &str = "target is read-only: ";
+
+/// The [`transfer_failure_message`] prefixes that describe the *target's* own
+/// state rather than a transient problem. Another attempt copies the same
+/// bytes to the same target and gets the same answer.
+const PERMANENT_TARGET_PREFIXES: [&str; 4] = [
+    TARGET_EXISTS_PREFIX,
+    TARGET_PARENT_NOT_DIR_PREFIX,
+    TARGET_IS_DIR_PREFIX,
+    TARGET_READ_ONLY_PREFIX,
+];
+
+/// Whether a retry can plausibly succeed after a failure formatted by
+/// [`transfer_failure_message`]. Unknown and empty messages stay retryable so
+/// rows written by older workers keep their behaviour.
+pub fn transfer_failure_is_retryable(message: &str) -> bool {
+    !PERMANENT_TARGET_PREFIXES
+        .iter()
+        .any(|prefix| message.starts_with(prefix))
+}
+
 pub fn transfer_failure_message(
     kind: TransferKind,
     source_path: &str,
@@ -897,12 +1024,12 @@ pub fn transfer_failure_message(
                 format!("source object not found: {source_path}")
             }
         },
-        ErrorKind::FileAlreadyExists => format!("target already exists: {target_path}"),
+        ErrorKind::FileAlreadyExists => format!("{TARGET_EXISTS_PREFIX}{target_path}"),
         ErrorKind::ParentNotDir | ErrorKind::NotADirectory => {
-            format!("target parent is not a directory: {target_path}")
+            format!("{TARGET_PARENT_NOT_DIR_PREFIX}{target_path}")
         }
-        ErrorKind::IsADirectory => format!("target is a directory: {target_path}"),
-        ErrorKind::ReadOnly => format!("target is read-only: {target_path}"),
+        ErrorKind::IsADirectory => format!("{TARGET_IS_DIR_PREFIX}{target_path}"),
+        ErrorKind::ReadOnly => format!("{TARGET_READ_ONLY_PREFIX}{target_path}"),
         ErrorKind::DiskOutOfSpace => {
             format!("Not enough Curvine worker disk space to transfer {source_path}; free space and retry")
         }

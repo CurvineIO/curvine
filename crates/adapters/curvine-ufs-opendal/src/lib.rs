@@ -38,6 +38,12 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::time::error::Elapsed;
 
+#[cfg(any(feature = "opendal-oss", feature = "opendal-s3"))]
+mod http_metrics;
+mod read_metrics;
+#[cfg(all(test, any(feature = "opendal-oss", feature = "opendal-s3")))]
+mod read_metrics_tests;
+
 fn storage_error(
     operation: impl AsRef<str>,
     path: impl AsRef<str>,
@@ -408,6 +414,7 @@ impl ReadPolicy {
 
 /// OpenDAL Reader implementation
 pub struct OpendalReader {
+    pub read_source: curvine_fs_api::UfsReadSource,
     operator: Operator,
     path: Path,
     object_path: String,
@@ -456,13 +463,13 @@ impl OpendalReader {
                 ));
             }
 
+            self.read_source.record(data.len());
             self.read_policy = ReadPolicy::Sequential;
             return Ok(DataSlice::Bytes(data));
         }
 
         if self.byte_stream.is_none() {
-            let reader = self
-                .operator
+            let reader = read_metrics::for_stream(&self.operator, self.read_source)
                 .reader_with(&self.object_path)
                 .chunk(self.chunk_size)
                 .concurrent(self.concurrent)
@@ -1060,7 +1067,7 @@ impl OpendalFileSystem {
                     .map_err(|e| FsError::common(format!("Failed to create OSS operator: {}", e)))?
                     .finish();
 
-                Self::add_stability_layers(base_op, &conf)?
+                Self::add_stability_layers(http_metrics::instrument(base_op), &conf)?
             }
 
             #[cfg(any(feature = "opendal-hdfs", feature = "opendal-hdfs-native"))]
@@ -1116,7 +1123,7 @@ impl OpendalFileSystem {
                     .map_err(|e| FsError::common(format!("Failed to create S3 operator: {}", e)))?
                     .finish();
 
-                Self::add_stability_layers(base_op, &conf)?
+                Self::add_stability_layers(http_metrics::instrument(base_op), &conf)?
             }
 
             #[cfg(feature = "opendal-gcs")]
@@ -1460,12 +1467,20 @@ impl OpendalFileSystem {
         .await
     }
 
-    pub async fn get_file_status(&self, path: &Path) -> FsResult<Option<FileStatus>> {
-        let (first_path, second_path) = if path.likely_file() {
-            (self.get_object_path(path)?, self.get_dir_path(path)?)
+    fn probe_paths(&self, path: &Path, prefer_dir: bool) -> FsResult<(String, String)> {
+        if prefer_dir {
+            Ok((self.get_dir_path(path)?, self.get_object_path(path)?))
         } else {
-            (self.get_dir_path(path)?, self.get_object_path(path)?)
-        };
+            Ok((self.get_object_path(path)?, self.get_dir_path(path)?))
+        }
+    }
+
+    async fn get_file_status_ordered(
+        &self,
+        path: &Path,
+        prefer_dir: bool,
+    ) -> FsResult<Option<FileStatus>> {
+        let (first_path, second_path) = self.probe_paths(path, prefer_dir)?;
 
         let mut metadata = self.get_object_status(&first_path).await?;
 
@@ -1474,6 +1489,19 @@ impl OpendalFileSystem {
         }
 
         Ok(metadata.map(|m| Self::read_status(path, &m)))
+    }
+
+    pub async fn get_file_status(&self, path: &Path) -> FsResult<Option<FileStatus>> {
+        self.get_file_status_ordered(path, !path.likely_file())
+            .await
+    }
+
+    /// Stat `path`, probing the shape `is_dir` picks first and falling back to the other on NotFound.
+    pub async fn get_status_hinted(&self, path: &Path, is_dir: bool) -> FsResult<FileStatus> {
+        match self.get_file_status_ordered(path, is_dir).await? {
+            Some(v) => Ok(v),
+            None => err_ext!(FsError::file_not_found(path.full_path())),
+        }
     }
 }
 
@@ -1608,6 +1636,7 @@ impl FileSystem<OpendalWriter, OpendalReader> for OpendalFileSystem {
         let status = Self::read_status(path, &metadata);
 
         Ok(OpendalReader {
+            read_source: Default::default(),
             operator: self.operator.clone(),
             path: path.clone(),
             object_path,
@@ -1761,10 +1790,7 @@ impl FileSystem<OpendalWriter, OpendalReader> for OpendalFileSystem {
     }
 
     async fn get_status(&self, path: &Path) -> FsResult<FileStatus> {
-        match self.get_file_status(path).await? {
-            Some(v) => Ok(v),
-            None => err_ext!(FsError::file_not_found(path.full_path())),
-        }
+        self.get_status_hinted(path, !path.likely_file()).await
     }
 
     async fn list_status(&self, path: &Path) -> FsResult<Vec<FileStatus>> {

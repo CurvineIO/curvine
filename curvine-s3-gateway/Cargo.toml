@@ -33,7 +33,7 @@ nix = { workspace = true }
 hmac = "0.12"
 sha1 = "0.10"
 sha2 = "0.10"
-base64 = "0.21"
+base64 = "0.23"
 crc = "3.3"
 hex = "0.4"
 log = { workspace = true }
@@ -55,5 +55,4 @@ curvine-io = { workspace = true }
 curvine-metrics = { workspace = true }
 curvine-model = { workspace = true }
 curvine-runtime = { workspace = true }
-curvine-sys = { workspace = true }
 curvine-client = { workspace = true, features = ["unified", "opendal-s3"] }

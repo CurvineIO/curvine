@@ -27,8 +27,8 @@ use parking_lot::Mutex;
 
 use super::task_result::{task_report_write, TaskReportWrite};
 use crate::transfer::{
-    apply_task_report_progress, TransferPlanBatch, TransferPlannedTasks, TransferRequeueUpdate,
-    TransferStore, TransferTaskStateUpdate,
+    apply_task_report_progress, FailedTaskScan, StaleTaskDeferral, TransferPlanBatch,
+    TransferPlannedTasks, TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate,
 };
 
 #[derive(Default)]
@@ -43,6 +43,14 @@ struct MemoryTransferState {
     // Ordered by (job_id, run_id, task_id) so a whole-job walk reads one
     // bounded key range per page instead of scanning every task.
     tasks: BTreeMap<(String, u64, String), TransferTaskRecord>,
+    /// Test-only: makes store calls block until the test releases them, so a
+    /// test can hold a store call open without sleeping.
+    #[cfg(all(test, feature = "transfer-web"))]
+    gate: Option<std::sync::mpsc::Receiver<()>>,
+    /// Set to true once a store call has reached the gate, so a test can tell
+    /// the slow call started without racing the scheduler.
+    #[cfg(all(test, feature = "transfer-web"))]
+    gate_started: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// A copy of `t` without its result payload, as `list_task_progress` returns.
@@ -75,6 +83,35 @@ impl MemoryTransferStore {
         Self::default()
     }
 
+    #[cfg(all(test, feature = "transfer-web"))]
+    pub(crate) fn set_gate(
+        &self,
+    ) -> (
+        std::sync::mpsc::Sender<()>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let (release, gate) = std::sync::mpsc::channel();
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut state = self.inner.lock();
+        state.gate = Some(gate);
+        state.gate_started = Some(started.clone());
+        (release, started)
+    }
+
+    #[cfg(all(test, feature = "transfer-web"))]
+    fn wait_gate(&self) {
+        let (gate, started) = {
+            let mut state = self.inner.lock();
+            (state.gate.take(), state.gate_started.clone())
+        };
+        if let Some(gate) = gate {
+            if let Some(started) = started {
+                started.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            let _ = gate.recv();
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn set_job_state(&self, job_id: &str, state: TransferState) {
         if let Some(job) = self.inner.lock().jobs.get_mut(job_id) {
@@ -90,6 +127,8 @@ impl MemoryTransferStore {
 
 impl TransferStore for MemoryTransferStore {
     fn check_available(&self) -> FsResult<()> {
+        #[cfg(all(test, feature = "transfer-web"))]
+        self.wait_gate();
         Ok(())
     }
 
@@ -101,6 +140,8 @@ impl TransferStore for MemoryTransferStore {
         &self,
         job: TransferJobRecord,
     ) -> FsResult<TransferJobRecord> {
+        #[cfg(all(test, feature = "transfer-web"))]
+        self.wait_gate();
         let mut inner = self.inner.lock();
         let request_key = (job.submitter.clone(), job.client_request_id.clone());
         if let Some(job_id) = inner.request_index.get(&request_key) {
@@ -235,6 +276,8 @@ impl TransferStore for MemoryTransferStore {
     }
 
     fn list_transfers(&self, filter: TransferListFilter) -> FsResult<Vec<TransferJobRecord>> {
+        #[cfg(all(test, feature = "transfer-web"))]
+        self.wait_gate();
         let mut jobs: Vec<_> = self
             .inner
             .lock()
@@ -248,6 +291,7 @@ impl TransferStore for MemoryTransferStore {
                     .as_ref()
                     .is_none_or(|submitter| job.submitter == *submitter)
             })
+            .filter(|job| !filter.excluded_submitters.contains(&job.submitter))
             .filter(|job| {
                 filter
                     .tenant
@@ -795,7 +839,7 @@ impl TransferStore for MemoryTransferStore {
         owner: &str,
         lease_epoch: u64,
         now_ms: i64,
-        limit: usize,
+        task_ids: &[String],
     ) -> FsResult<Vec<StaleTaskAttempt>> {
         let mut inner = self.inner.lock();
         let Some(job) = inner.jobs.get(job_id) else {
@@ -810,12 +854,16 @@ impl TransferStore for MemoryTransferStore {
         }
 
         let mut stale = Vec::new();
-        for task in inner.tasks.values_mut().filter(|task| {
-            task.job_id == job_id
-                && task.run_id == run_id
-                && task.state == TransferTaskState::Running
-                && task.stale_deadline_at < now_ms
-        }) {
+        for task_id in task_ids {
+            let Some(task) = inner
+                .tasks
+                .get_mut(&(job_id.to_string(), run_id, task_id.clone()))
+            else {
+                continue;
+            };
+            if task.state != TransferTaskState::Running || task.stale_deadline_at >= now_ms {
+                continue;
+            }
             task.result_json.clear();
             task.state = TransferTaskState::Stale;
             task.retry_count = task.retry_count.saturating_add(1);
@@ -823,9 +871,6 @@ impl TransferStore for MemoryTransferStore {
             task.progress.update_time = now_ms;
             task.updated_at = now_ms;
             stale.push(StaleTaskAttempt { task: task.clone() });
-            if stale.len() >= limit {
-                break;
-            }
         }
         Ok(stale)
     }
@@ -879,7 +924,7 @@ impl TransferStore for MemoryTransferStore {
         run_id: u64,
         after_ms: i64,
         limit: usize,
-    ) -> FsResult<Vec<TransferTaskRecord>> {
+    ) -> FsResult<FailedTaskScan> {
         let mut tasks: Vec<_> = self
             .inner
             .lock()
@@ -895,7 +940,8 @@ impl TransferStore for MemoryTransferStore {
             .collect();
         tasks.sort_by_key(|task| task.updated_at);
         tasks.truncate(limit);
-        Ok(tasks)
+        let through_ms = tasks.last().map(|task| task.updated_at).unwrap_or(after_ms);
+        Ok(FailedTaskScan { tasks, through_ms })
     }
 
     fn has_failed_tasks(&self, job_id: &str, run_id: u64) -> FsResult<bool> {
@@ -1011,6 +1057,50 @@ impl TransferStore for MemoryTransferStore {
                 job.summary.loaded_files = job.summary.loaded_files.saturating_add(1);
             }
             job.updated_at = report.now_ms;
+        }
+        Ok(true)
+    }
+
+    fn defer_stale_task(&self, deferral: StaleTaskDeferral) -> FsResult<bool> {
+        let mut inner = self.inner.lock();
+        if !inner
+            .jobs
+            .get(&deferral.job_id)
+            .is_some_and(|job| job.run_id == deferral.run_id)
+        {
+            return Ok(false);
+        }
+        let key = (
+            deferral.job_id.clone(),
+            deferral.run_id,
+            deferral.task_id.clone(),
+        );
+        let Some(task) = inner.tasks.get_mut(&key) else {
+            return Ok(false);
+        };
+        if task.attempt_id != deferral.attempt_id
+            || task.worker_id != deferral.worker_id
+            || task.worker_session_id != deferral.worker_session_id
+            || task.state != TransferTaskState::Running
+            || task.updated_at != deferral.observed_updated_at
+            || task.last_report_at != deferral.observed_last_report_at
+            || task.stale_deadline_at != deferral.observed_stale_deadline_at
+        {
+            return Ok(false);
+        }
+        let previous_progress = task.progress.clone();
+        task.progress = deferral.progress.clone();
+        task.stale_deadline_at = deferral.stale_deadline_at;
+        task.updated_at = deferral.now_ms;
+        let task_job_id = task.job_id.clone();
+        if let Some(job) = inner.jobs.get_mut(&task_job_id) {
+            apply_task_report_progress(
+                &mut job.summary,
+                &previous_progress,
+                &deferral.progress,
+                deferral.now_ms,
+            );
+            job.updated_at = deferral.now_ms;
         }
         Ok(true)
     }

@@ -15,13 +15,14 @@
 use crate::cosn::ffi::CosnFile;
 use curvine_core_error::err_box;
 use curvine_error::{FsError, FsResult};
-use curvine_fs_api::{Path, Reader};
+use curvine_fs_api::{Path, Reader, UfsReadSource};
 use curvine_io::DataSlice;
 use curvine_model::FileStatus;
 
 const DEFAULT_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 
 pub struct CosnReader {
+    pub read_source: UfsReadSource,
     /// Taken out around `spawn_blocking` so the raw handle can cross the thread
     /// boundary; restored before returning to the caller.
     file: Option<CosnFile>,
@@ -38,6 +39,7 @@ impl CosnReader {
         let length = status.len;
         Self {
             file: Some(file),
+            read_source: Default::default(),
             path,
             status,
             length,
@@ -47,23 +49,27 @@ impl CosnReader {
         }
     }
 
-    async fn with_file_blocking<T, F>(&mut self, f: F) -> FsResult<T>
+    async fn read_blocking<T, F>(
+        slot: &mut Option<T>,
+        source: UfsReadSource,
+        read: F,
+    ) -> FsResult<Vec<u8>>
     where
         T: Send + 'static,
-        F: FnOnce(&CosnFile) -> FsResult<T> + Send + 'static,
+        F: FnOnce(&T) -> FsResult<Vec<u8>> + Send + 'static,
     {
-        let file = self
-            .file
+        let file = slot
             .take()
             .ok_or_else(|| FsError::common("COSN reader handle is missing"))?;
-        let result = tokio::task::spawn_blocking(move || {
-            let out = f(&file);
+        let (file, result) = tokio::task::spawn_blocking(move || {
+            // A cancelled segment can drop the waiter while this read continues.
+            let out = read(&file).inspect(|bytes| source.record(bytes.len()));
             (file, out)
         })
         .await
         .map_err(|e| FsError::common(format!("COSN read blocking task failed: {}", e)))?;
-        self.file = Some(result.0);
-        result.1
+        *slot = Some(file);
+        result
     }
 }
 
@@ -105,14 +111,13 @@ impl Reader for CosnReader {
         let offset = self.pos;
         let path = self.path.full_path().to_owned();
 
-        let bytes = self
-            .with_file_blocking(move |file| {
-                file.pread_loop(offset, to_read).map_err(|e| {
-                    // Preserve the original error text; attach the path for context.
-                    FsError::common(format!("{} ({})", e, path))
-                })
+        let bytes = Self::read_blocking(&mut self.file, self.read_source, move |file| {
+            file.pread_loop(offset, to_read).map_err(|e| {
+                // Preserve the original error text; attach the path for context.
+                FsError::common(format!("{} ({})", e, path))
             })
-            .await?;
+        })
+        .await?;
 
         if bytes.is_empty() {
             Ok(DataSlice::Empty)
@@ -144,5 +149,74 @@ impl Reader for CosnReader {
         // Dropping CosnFile closes the stream via Drop.
         self.file.take();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use curvine_metrics::Metrics;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn counts_completed_cosn_read_after_cancellation() {
+        const LIMIT: Duration = Duration::from_secs(5);
+        UfsReadSource::init_metrics();
+        let bytes = Metrics::get("client_ufs_read_bytes_total")
+            .unwrap()
+            .try_into_counter_vec()
+            .unwrap();
+        let backfill = bytes.with_label_values(&["backfill"]);
+        let foreground = bytes.with_label_values(&["foreground"]);
+        let (bg, fg) = (backfill.get(), foreground.get());
+
+        // The mock file owns the sender. Its drop signals that the detached
+        // blocking task has finished, without a live JVM or COSN bucket.
+        let (file, dropped) = oneshot::channel::<()>();
+        let mut slot = Some(file);
+        let (started, ready) = oneshot::channel();
+        let (resume, paused) = mpsc::channel();
+        tokio::select! {
+            result = CosnReader::read_blocking(&mut slot, UfsReadSource::Backfill, move |_| {
+                started.send(()).unwrap();
+                paused.recv_timeout(LIMIT).unwrap();
+                Ok(vec![1, 2, 3])
+            }) => panic!("read finished before cancellation: {result:?}"),
+            signal = timeout(LIMIT, ready) => signal.unwrap().unwrap(),
+        }
+        // select! dropped the waiting future while the read was in progress.
+        assert!(slot.is_none());
+        assert_eq!(backfill.get(), bg);
+        resume.send(()).unwrap();
+        assert!(timeout(LIMIT, dropped).await.unwrap().is_err());
+        assert_eq!(backfill.get(), bg + 3);
+        assert_eq!(foreground.get(), fg);
+
+        let mut slot = Some(());
+        let data =
+            CosnReader::read_blocking(&mut slot, UfsReadSource::Foreground, |_| Ok(vec![4, 5]))
+                .await
+                .unwrap();
+        assert_eq!(data, [4, 5]);
+        assert!(slot.is_some());
+        assert!(
+            CosnReader::read_blocking(&mut slot, UfsReadSource::Backfill, |_| {
+                Err(FsError::common("read failed"))
+            })
+            .await
+            .is_err()
+        );
+        assert!(slot.is_some());
+        CosnReader::read_blocking(&mut slot, UfsReadSource::Backfill, |_| Ok(vec![]))
+            .await
+            .unwrap();
+        CosnReader::read_blocking(&mut slot, UfsReadSource::Untracked, |_| Ok(vec![6]))
+            .await
+            .unwrap();
+        assert_eq!(backfill.get(), bg + 3);
+        assert_eq!(foreground.get(), fg + 2);
     }
 }

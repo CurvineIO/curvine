@@ -19,7 +19,7 @@ use curvine_core_error::err_box;
 use curvine_error::FsResult;
 use curvine_fs_api::local::{LocalFilesystem, LocalReader, LocalWriter};
 use curvine_fs_api::{FileSystem, FsKind, Path};
-use curvine_model::{MountInfo, Provider};
+use curvine_model::{FileStatus, MountInfo, Provider};
 use std::collections::HashMap;
 
 #[cfg(feature = "opendal")]
@@ -210,6 +210,23 @@ impl_reader_for_enum! {
 }
 
 impl UnifiedReader {
+    /// Attach attribution once at open. A cache hit stays unmetered until
+    /// FallbackFsReader actually switches to UFS.
+    pub fn with_ufs_source(mut self, source: curvine_fs_api::UfsReadSource) -> Self {
+        match &mut self {
+            Self::Cv(_) => {}
+            Self::Fallback(reader) => reader.set_ufs_source(source),
+            #[cfg(feature = "opendal")]
+            Self::Opendal(reader) => reader.read_source = source,
+            #[cfg(feature = "oss-hdfs")]
+            Self::OssHdfs(reader) => reader.read_source = source,
+            #[cfg(feature = "cosn")]
+            Self::Cosn(reader) => reader.read_source = source,
+            Self::Local(reader) => reader.read_source = source,
+        }
+        self
+    }
+
     /// Bound speculative Curvine RPCs to the caller's current file range.
     pub fn set_read_end(&mut self, end: i64) {
         match self {
@@ -259,6 +276,20 @@ pub enum UfsReader {
     Cosn(CosnReader),
 
     Local(LocalReader),
+}
+
+impl UfsReader {
+    fn set_ufs_source(&mut self, source: curvine_fs_api::UfsReadSource) {
+        match self {
+            #[cfg(feature = "opendal")]
+            Self::Opendal(reader) => reader.read_source = source,
+            #[cfg(feature = "oss-hdfs")]
+            Self::OssHdfs(reader) => reader.read_source = source,
+            #[cfg(feature = "cosn")]
+            Self::Cosn(reader) => reader.read_source = source,
+            Self::Local(reader) => reader.read_source = source,
+        }
+    }
 }
 
 impl_reader_for_enum! {
@@ -452,6 +483,16 @@ impl UfsFileSystem {
     pub fn with_mount(mnt: &MountInfo) -> FsResult<Self> {
         let path = Path::from_str(&mnt.ufs_path)?;
         Self::new(&path, mnt.properties.clone(), mnt.provider)
+    }
+
+    /// Stat `path`, probing the path shape implied by `is_dir` first.
+    #[cfg_attr(not(feature = "opendal"), allow(unused_variables))]
+    pub async fn get_status_hinted(&self, path: &Path, is_dir: bool) -> FsResult<FileStatus> {
+        #[cfg(feature = "opendal")]
+        if let UfsFileSystem::Opendal(fs) = self {
+            return fs.get_status_hinted(path, is_dir).await;
+        }
+        self.get_status(path).await
     }
 
     /// Opens a UFS reader without wrapping it in UnifiedReader.

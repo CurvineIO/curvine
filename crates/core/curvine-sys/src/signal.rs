@@ -12,12 +12,7 @@
 //  See the License for the specific language governing permissions and
 //  limitations under the License.
 
-#![allow(unused)]
-
 use crate::SysResult;
-use futures::future::{select_all, BoxFuture};
-use futures::FutureExt;
-use std::future::Future;
 
 /// Signal kinds that can be received by the process
 /// Values match the standard Linux signal numbers
@@ -74,98 +69,183 @@ impl std::fmt::Display for SignalKind {
     }
 }
 
-pub struct SignalWatch;
+/// Signal receivers registered before the FUSE daemon does any startup work.
+///
+/// A signal stream is only caught once it exists: a stream created lazily on
+/// first poll leaves SIGTERM/SIGINT/SIGQUIT/SIGHUP and SIGUSR1 at their default
+/// dispositions until then, which terminates the process without a log line and
+/// without unmounting (#2715). A hot-restart successor spends that window on
+/// the master handshake and the state restore, so `run_mount` installs this
+/// guard at the start of the runtime and hands it to
+/// `FuseSession::run_with_signals`: a signal that arrives during startup is
+/// queued in the pre-created receivers and handled like one that arrives
+/// afterwards.
+///
+/// Must be called inside a running tokio runtime, which is where `signal()`
+/// registers the process-wide handler (`signal()` fails with `io::Error`
+/// outside one). Installing it again is harmless: each call adds receivers that
+/// all observe the same process-wide registration.
+pub struct SignalGuard {
+    quit: QuitSignals,
+    user1: User1Signal,
+}
 
-impl SignalWatch {
-    fn signal_future(kind: SignalKind) -> SysResult<BoxFuture<'static, Option<()>>> {
+/// Pre-created receivers for SIGTERM/SIGINT/SIGQUIT/SIGHUP; resolves to the
+/// first signal seen.
+pub struct QuitSignals {
+    #[cfg(target_os = "linux")]
+    receivers: Vec<(SignalKind, tokio::signal::unix::Signal)>,
+}
+
+/// Pre-created receiver for SIGUSR1, the hot-reload trigger.
+pub struct User1Signal {
+    #[cfg(target_os = "linux")]
+    receiver: tokio::signal::unix::Signal,
+}
+
+impl SignalGuard {
+    /// Register the signal handlers used by the FUSE daemon.
+    pub fn install() -> SysResult<Self> {
+        Ok(Self {
+            quit: QuitSignals::install()?,
+            user1: User1Signal::install()?,
+        })
+    }
+
+    /// Split into the two arms `FuseSession::run_with_signals` selects on. The
+    /// parts own their receivers, so the `select!` arms borrow disjoint values.
+    pub fn split(self) -> (QuitSignals, User1Signal) {
+        (self.quit, self.user1)
+    }
+}
+
+impl QuitSignals {
+    #[cfg(target_os = "linux")]
+    fn install() -> SysResult<Self> {
+        use tokio::signal::unix::{signal, SignalKind as TokioSignalKind};
+        let kinds = [
+            (SignalKind::Terminate, TokioSignalKind::terminate()),
+            (SignalKind::Interrupt, TokioSignalKind::interrupt()),
+            (SignalKind::Quit, TokioSignalKind::quit()),
+            (SignalKind::Hangup, TokioSignalKind::hangup()),
+        ];
+        let mut receivers = Vec::with_capacity(kinds.len());
+        for (kind, tokio_kind) in kinds {
+            receivers.push((kind, signal(tokio_kind)?));
+        }
+        Ok(Self { receivers })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn install() -> SysResult<Self> {
+        Ok(Self {})
+    }
+
+    /// Resolves to the first quit signal received since
+    /// [`SignalGuard::install`], including one that arrived before this call.
+    /// A stream closed by the runtime shutdown reports `BrokenPipe` rather than
+    /// a signal that never arrived.
+    pub async fn wait_quit(&mut self) -> SysResult<SignalKind> {
         #[cfg(target_os = "linux")]
         {
-            use tokio::signal::unix::{signal, SignalKind as TokioSignalKind};
+            use futures::future::select_all;
+            use futures::FutureExt;
 
-            let tokio_kind = match kind {
-                SignalKind::Hangup => TokioSignalKind::hangup(),
-                SignalKind::Interrupt => TokioSignalKind::interrupt(),
-                SignalKind::Quit => TokioSignalKind::quit(),
-                SignalKind::Terminate => TokioSignalKind::terminate(),
-                SignalKind::User1 => TokioSignalKind::user_defined1(),
-                SignalKind::User2 => TokioSignalKind::user_defined2(),
-            };
-
-            let mut sig = signal(tokio_kind)?;
-            Ok(async move { sig.recv().await }.boxed())
-        }
-
-        #[cfg(not(target_os = "linux"))]
-        {
-            match kind {
-                SignalKind::Interrupt => {
-                    let ctrl_c = tokio::signal::ctrl_c();
-                    Ok(async move { ctrl_c.await.ok() }.boxed())
-                }
-                _ => {
-                    sys_error!(
-                        std::io::ErrorKind::Unsupported,
-                        "signal {:?} not supported on non-Linux platforms",
-                        kind
-                    )
-                }
-            }
-        }
-    }
-
-    fn signal_futures(
-        kinds: &[SignalKind],
-    ) -> SysResult<Vec<(SignalKind, BoxFuture<'static, Option<()>>)>> {
-        if kinds.is_empty() {
-            return sys_error!(
-                std::io::ErrorKind::InvalidInput,
-                "no signals to create futures for"
-            );
-        }
-
-        let mut futures = Vec::with_capacity(kinds.len());
-        for &kind in kinds.iter() {
-            let fut = Self::signal_future(kind)?;
-            futures.push((kind, fut));
-        }
-
-        Ok(futures)
-    }
-
-    pub async fn wait_one(target: SignalKind) -> SysResult<SignalKind> {
-        let fut = Self::signal_future(target)?;
-        match fut.await {
-            Some(_) => Ok(target),
-            None => sys_error!(std::io::ErrorKind::BrokenPipe, "signal stream closed"),
-        }
-    }
-
-    pub async fn wait_quit() -> SysResult<SignalKind> {
-        #[cfg(target_os = "linux")]
-        {
-            let quit_signals = [
-                SignalKind::Terminate,
-                SignalKind::Interrupt,
-                SignalKind::Quit,
-                SignalKind::Hangup,
-            ];
-
-            let futures = Self::signal_futures(&quit_signals)?;
-            let futures: Vec<_> = futures
-                .into_iter()
-                .map(|(kind, fut)| fut.map(move |opt| (kind, opt)).boxed())
+            let futures: Vec<_> = self
+                .receivers
+                .iter_mut()
+                .map(|(kind, receiver)| {
+                    receiver
+                        .recv()
+                        .map(move |received| (*kind, received))
+                        .boxed()
+                })
                 .collect();
-
-            let ((kind, opt), _, _) = select_all(futures).await;
-            match opt {
-                Some(_) => Ok(kind),
+            let ((kind, received), _, _) = select_all(futures).await;
+            match received {
+                Some(()) => Ok(kind),
                 None => sys_error!(std::io::ErrorKind::BrokenPipe, "signal stream closed"),
             }
         }
 
         #[cfg(not(target_os = "linux"))]
         {
-            Self::wait_one(SignalKind::Interrupt).await
+            match tokio::signal::ctrl_c().await {
+                Ok(()) => Ok(SignalKind::Interrupt),
+                Err(e) => sys_error!(e),
+            }
         }
+    }
+}
+
+impl User1Signal {
+    #[cfg(target_os = "linux")]
+    fn install() -> SysResult<Self> {
+        use tokio::signal::unix::{signal, SignalKind as TokioSignalKind};
+        Ok(Self {
+            receiver: signal(TokioSignalKind::user_defined1())?,
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn install() -> SysResult<Self> {
+        Ok(Self {})
+    }
+
+    /// Resolves with `SIGUSR1` received since [`SignalGuard::install`],
+    /// including one that arrived before this call.
+    pub async fn wait_user1(&mut self) -> SysResult<SignalKind> {
+        #[cfg(target_os = "linux")]
+        {
+            match self.receiver.recv().await {
+                Some(()) => Ok(SignalKind::User1),
+                None => sys_error!(std::io::ErrorKind::BrokenPipe, "signal stream closed"),
+            }
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            sys_error!(
+                std::io::ErrorKind::Unsupported,
+                "signal {:?} not supported on non-Linux platforms",
+                SignalKind::User1
+            )
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// A signal delivered after `install()` but before the receivers are first
+    /// awaited must be queued and observed, not keep its default disposition
+    /// (which for SIGUSR1/SIGTERM terminates the process, #2715).
+    #[tokio::test]
+    async fn signal_guard_queues_a_signal_sent_before_the_first_recv() {
+        let guard = SignalGuard::install().unwrap();
+        let (mut _quit, mut user1) = guard.split();
+
+        unsafe { libc::kill(libc::getpid(), libc::SIGUSR1) };
+
+        let kind = tokio::time::timeout(std::time::Duration::from_secs(5), user1.wait_user1())
+            .await
+            .expect("SIGUSR1 was not observed")
+            .unwrap();
+        assert_eq!(kind, SignalKind::User1);
+    }
+
+    #[tokio::test]
+    async fn signal_guard_routes_a_terminate_signal_to_the_quit_arm() {
+        let guard = SignalGuard::install().unwrap();
+        let (mut quit, mut _user1) = guard.split();
+
+        unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+
+        let kind = tokio::time::timeout(std::time::Duration::from_secs(5), quit.wait_quit())
+            .await
+            .expect("SIGTERM was not observed")
+            .unwrap();
+        assert_eq!(kind, SignalKind::Terminate);
     }
 }

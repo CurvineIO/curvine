@@ -14,10 +14,12 @@
 
 //! Curvine path patterns: glob syntax with backslash escapes.
 //!
-//! The metacharacters are `*`, `?` and `[`. A backslash makes the next
-//! character literal (`\*`, `\?`, `\[`, `\\`), so a file name that contains a
-//! metacharacter can be addressed by the glob entry point only through an
-//! escaped spelling. The literal listing APIs do not need escapes.
+//! The metacharacters are `*`, `?` and `[`. A backslash escapes a
+//! metacharacter or another backslash (`\*`, `\?`, `\[`, `\]`, `\\`), so a
+//! file name that contains a metacharacter can be addressed by the glob entry
+//! point only through an escaped spelling. A backslash before any other
+//! character is a literal backslash in the name. The literal listing APIs do
+//! not need escapes.
 
 use glob::Pattern;
 
@@ -36,7 +38,7 @@ pub fn parse_glob(s: &str) -> (bool, Option<Pattern>, String) {
     while let Some(c) = chars.next() {
         if c == '\\' {
             match chars.next() {
-                Some(next) => {
+                Some(next) if matches!(next, '*' | '?' | '[' | ']' | '\\') => {
                     literal.push(next);
                     // The glob crate has no escape character; express a
                     // literal metacharacter with a single-character class.
@@ -45,8 +47,17 @@ pub fn parse_glob(s: &str) -> (bool, Option<Pattern>, String) {
                         '*' => escaped.push_str("[*]"),
                         '[' => escaped.push_str("[[]"),
                         ']' => escaped.push_str("[]]"),
-                        other => escaped.push(other),
+                        _ => escaped.push('\\'),
                     }
+                }
+                Some(other) => {
+                    // Only a metacharacter (or a backslash) can be escaped; a
+                    // backslash before any other character is a literal
+                    // backslash in the name and stays in the pattern.
+                    literal.push('\\');
+                    literal.push(other);
+                    escaped.push('\\');
+                    escaped.push(other);
                 }
                 None => {
                     // A trailing backslash is a literal backslash.
@@ -107,5 +118,30 @@ mod tests {
         assert!(is);
         assert_eq!(literal, "/data/run[1]/*.log");
         assert!(pattern.unwrap().matches("/data/run[1]/a.log"));
+    }
+
+    // A backslash is legal in a name; only a metacharacter (or a backslash)
+    // can be escaped, so `\d` must keep its backslash instead of silently
+    // rewriting the name to `d`.
+    #[test]
+    fn a_backslash_before_an_ordinary_character_is_literal() {
+        assert!(!is_glob_pattern(r"/data/win\dir"));
+        assert_eq!(unescape_glob(r"/data/win\dir"), r"/data/win\dir");
+
+        let (is, pattern, literal) = parse_glob(r"/data/a\b");
+        assert!(!is);
+        assert!(pattern.is_none());
+        assert_eq!(literal, r"/data/a\b");
+    }
+
+    #[test]
+    fn a_literal_backslash_mixes_with_metacharacters() {
+        let (is, pattern, literal) = parse_glob(r"/data/win\dir/*.log");
+        assert!(is);
+        assert_eq!(literal, r"/data/win\dir/*.log");
+
+        let pattern = pattern.unwrap();
+        assert!(pattern.matches(r"/data/win\dir/a.log"));
+        assert!(!pattern.matches("/data/windir/a.log"));
     }
 }
