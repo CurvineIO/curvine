@@ -5193,11 +5193,11 @@ mod tests {
     }
 
     #[test]
-    fn default_max_path_len_leaves_room_for_the_nul_terminator() {
+    fn default_max_path_len_matches_linux_path_max() {
         let fs = test_fs("default-path-max");
-        let at_limit = format!("/{}", "a".repeat(4094));
-        let over_limit = format!("/{}", "a".repeat(4095));
-        assert_eq!(at_limit.len(), 4095);
+        let at_limit = format!("/{}", "a".repeat(4095));
+        let over_limit = format!("/{}", "a".repeat(4096));
+        assert_eq!(at_limit.len(), 4096);
 
         fs.create(&at_limit, false).unwrap();
         assert_name_too_long(fs.create(&over_limit, false).unwrap_err());
