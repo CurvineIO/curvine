@@ -24,7 +24,7 @@ use curvine_fuse::cli::{
 fn main() -> CommonResult<()> {
     let cli = FuseCli::parse();
     if cli.version_json {
-        let json = match curvine_sys::version::component_version_json("fuse") {
+        let json = match curvine_client::version::component_version_json("fuse") {
             Ok(json) => json,
             Err(e) => return err_box!("Failed to serialize component version: {}", e),
         };

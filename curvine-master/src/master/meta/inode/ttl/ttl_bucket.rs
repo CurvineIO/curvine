@@ -141,6 +141,16 @@ impl TtlBucketState {
         debug!("removed inode {} from sorted TTL bucket list", id);
         true
     }
+
+    /// Removes one bucket and clears its reverse-index entries atomically under
+    /// `TtlBucketList::state`.
+    fn take_bucket(&mut self, interval_start_ms: i64) -> Option<Arc<TtlBucket>> {
+        let bucket = self.buckets.remove(&interval_start_ms)?;
+        for id in bucket.inodes.lock().iter() {
+            self.positions.remove(id);
+        }
+        Some(bucket)
+    }
 }
 
 pub struct TtlBucketList {
@@ -148,6 +158,9 @@ pub struct TtlBucketList {
     /// Interval duration for each bucket in milliseconds
     interval_duration_ms: i64,
 }
+
+/// Ids re-inserted per lock acquisition when a deferred backlog is put back.
+const REQUEUE_CHUNK: usize = 1024;
 
 impl TtlBucketList {
     pub fn new(interval_duration_ms: i64) -> CommonResult<Self> {
@@ -259,61 +272,104 @@ impl TtlBucketList {
         self.state.lock().detach(inode.id())
     }
 
-    // Any bucket with start <= current - interval_duration has end <= current ⇒ expired
-    pub fn get_expired_buckets_at(&self, current_time_ms: i64) -> Vec<Arc<TtlBucket>> {
-        let max_expired_start = current_time_ms.saturating_sub(self.interval_duration_ms);
-
-        let mut state = self.state.lock();
-
-        let keys: Vec<i64> = state
-            .buckets
-            .range(..=max_expired_start)
-            .map(|(k, _)| *k)
-            .collect();
-
-        let mut buckets = Vec::with_capacity(keys.len());
-        for k in keys {
-            if let Some(bucket) = state.buckets.remove(&k) {
-                // The bucket is out of the map while its inodes are processed, so
-                // they are not (re)indexed anywhere until `put_back` restores the
-                // ones a pass did not consume.
-                for id in bucket.inodes.lock().iter() {
-                    state.positions.remove(id);
-                }
-                buckets.push(bucket);
-            }
-        }
-        buckets
-    }
-
     /// Reinsert a drained bucket after an interrupted cleanup pass (#1754).
     ///
     /// An inode that was re-indexed while the bucket was in flight already sits
-    /// in its new bucket, so only the ids without a position are restored.
+    /// in its new bucket, so only the ids without a position are restored. The
+    /// snapshot of a [`FastHashSet`] is unique, so it needs no deduplication.
     pub fn put_back(&self, bucket: &TtlBucket) {
         let ids = bucket.snapshot();
+        self.requeue_unique_if_absent(&ids, bucket.interval_start_ms);
+    }
+
+    /// Expired bucket keys, ascending. Copying the keys instead of the buckets
+    /// lets a pass pop one bucket at a time under a short lock.
+    pub fn expired_bucket_keys_at(&self, current_time_ms: i64) -> Vec<i64> {
+        let max_expired_start = current_time_ms.saturating_sub(self.interval_duration_ms);
+        let state = self.state.lock();
+        state
+            .buckets
+            .range(..=max_expired_start)
+            .map(|(key, _)| *key)
+            .collect()
+    }
+
+    /// Pops one expired bucket and clears its reverse-index entries under the
+    /// same lock, so the inode ids never observe a half-detached state.
+    pub fn take_bucket(&self, interval_start_ms: i64) -> Option<Arc<TtlBucket>> {
+        self.state.lock().take_bucket(interval_start_ms)
+    }
+
+    /// Counts the inodes a pass still has in front of it, for the standby exit
+    /// path that leaves those buckets where they are.
+    pub fn count_inodes_in_buckets(&self, keys: &[i64]) -> u64 {
+        let state = self.state.lock();
+        keys.iter()
+            .filter_map(|key| state.buckets.get(key))
+            .map(|bucket| bucket.len() as u64)
+            .sum()
+    }
+
+    /// Moves one inode to `target_ms` unless a concurrent write already re-indexed
+    /// it. Deferred cleanup must not overwrite a newer TTL the writer just set.
+    pub fn requeue_if_absent(&self, id: i64, target_ms: i64) {
+        let interval_start = self.get_bucket_interval_start(target_ms);
+        let mut state = self.state.lock();
+        if state.positions.contains_key(&id) {
+            return;
+        }
+        state
+            .bucket(interval_start, self.interval_duration_ms)
+            .add(id);
+        state.positions.insert(id, interval_start);
+    }
+
+    /// Re-inserts `ids` into `interval_start`, taking the lock once per
+    /// `REQUEUE_CHUNK` ids so a large backlog cannot starve writers.
+    ///
+    /// `ids` must be unique: a bucket snapshot is a [`FastHashSet`], and a
+    /// deferred backlog is deduplicated by [`Self::requeue_batch_if_absent`].
+    /// Ids that already have a position are skipped: the writer that re-indexed
+    /// them owns their new bucket.
+    fn requeue_unique_if_absent(&self, ids: &[i64], interval_start: i64) {
         if ids.is_empty() {
             return;
         }
 
-        let mut state = self.state.lock();
-        let pending: Vec<i64> = ids
-            .into_iter()
-            .filter(|id| !state.positions.contains_key(id))
-            .collect();
-        if pending.is_empty() {
+        // Reused across chunks: the lock must not be held while a fresh buffer
+        // is allocated for every chunk of a large backlog.
+        let mut pending = Vec::with_capacity(ids.len().min(REQUEUE_CHUNK));
+        for chunk in ids.chunks(REQUEUE_CHUNK) {
+            pending.clear();
+            let mut state = self.state.lock();
+            for &id in chunk {
+                if !state.positions.contains_key(&id) {
+                    pending.push(id);
+                }
+            }
+            if pending.is_empty() {
+                continue;
+            }
+
+            state
+                .bucket(interval_start, self.interval_duration_ms)
+                .extend(pending.iter().copied());
+            state.positions.reserve(pending.len());
+            for &id in &pending {
+                state.positions.insert(id, interval_start);
+            }
+        }
+    }
+
+    /// Re-inserts a batch of deferred inodes, sorting so duplicates collapse
+    /// before the chunked re-insertion.
+    pub fn requeue_batch_if_absent(&self, ids: &mut Vec<i64>, target_ms: i64) {
+        if ids.is_empty() {
             return;
         }
-
-        let interval_start = bucket.interval_start_ms;
-        state
-            .bucket(interval_start, self.interval_duration_ms)
-            .inodes
-            .lock()
-            .extend(pending.iter().copied());
-        for id in pending {
-            state.positions.insert(id, interval_start);
-        }
+        ids.sort_unstable();
+        ids.dedup();
+        self.requeue_unique_if_absent(ids, self.get_bucket_interval_start(target_ms));
     }
 }
 
@@ -387,10 +443,10 @@ mod tests {
         assert_eq!(list.buckets_len(), 1);
         assert_eq!(list.total_inodes(), 1);
 
-        let drained = list.get_expired_buckets_at(5000);
-        assert_eq!(drained.len(), 1);
-        assert_eq!(drained[0].interval_start_ms, 1000);
-        assert_eq!(drained[0].len(), 1);
+        assert!(list.take_bucket(0).is_none());
+        let bucket = list.take_bucket(1000).expect("newer bucket");
+        assert_eq!(bucket.len(), 1);
+        assert_eq!(list.total_inodes(), 0);
     }
 
     // Re-indexing is also how a TTL is cleared (set_attr / complete with a new
@@ -434,28 +490,26 @@ mod tests {
     }
 
     #[test]
-    fn get_expired_buckets_at_drains_and_matches_time_rule() {
+    fn expired_bucket_keys_match_the_time_rule() {
         let list = ttl_bucket_list();
         list.add(&file_with_ttl(1, 0, 500)); // exp 500, bucket [0, INTERVAL_MS)
 
         let now = 2000_i64;
-        let drained = list.get_expired_buckets_at(now);
-        assert_eq!(drained.len(), 1);
-        let b = &drained[0];
-        assert_eq!(b.interval_start_ms, 0);
-        assert!(b.is_expired_at(now));
-        assert_eq!(b.len(), 1);
+        assert_eq!(list.expired_bucket_keys_at(now), [0]);
+        let bucket = list.take_bucket(0).expect("expired bucket");
+        assert!(bucket.is_expired_at(now));
+        assert_eq!(bucket.len(), 1);
         assert_eq!(list.buckets_len(), 0);
+        assert_eq!(list.total_inodes(), 0);
     }
 
     #[test]
-    fn get_expired_buckets_at_empty_when_not_yet_expired() {
+    fn expired_bucket_keys_are_empty_when_not_yet_expired() {
         let list = ttl_bucket_list();
         // exp = 0 + 10_000 = 10_000 -> interval_start 10_000
         list.add(&file_with_ttl(1, 0, 10_000));
 
-        let drained = list.get_expired_buckets_at(5000);
-        assert!(drained.is_empty());
+        assert!(list.expired_bucket_keys_at(5000).is_empty());
         assert_eq!(list.buckets_len(), 1);
         assert_eq!(list.total_inodes(), 1);
     }

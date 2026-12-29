@@ -83,3 +83,15 @@ pub enum Commands {
         shell: clap_complete::Shell,
     },
 }
+
+impl Commands {
+    /// Whether this subcommand can hold writer markers that need the session
+    /// lease to be reclaimed if the process exits uncleanly.
+    pub fn keeps_client_session(&self) -> bool {
+        match self {
+            Commands::Bench(_) => true,
+            Commands::Fs(command) => command.keeps_client_session(),
+            _ => false,
+        }
+    }
+}

@@ -26,6 +26,7 @@ members = [
     "crates/core/net",
     "crates/core/rpc",
     "crates/core/curvine-sys",
+    "crates/core/curvine-build-info",
     "crates/core/curvine-alloc",
     "crates/core/curvine-io",
     "crates/adapters/curvine-rocksdb",
@@ -34,6 +35,7 @@ members = [
     "crates/metadata/curvine-openraft",
     "crates/adapters/curvine-storage-local",
     "crates/adapters/curvine-storage-spdk",
+    "crates/adapters/curvine-rdma",
     "crates/adapters/curvine-ufs-opendal",
     "crates/adapters/curvine-ufs-oss-hdfs",
     "crates/adapters/curvine-ufs-cosn",
@@ -85,12 +87,14 @@ default-members = [
     "crates/core/net",
     "crates/core/rpc",
     "crates/core/curvine-sys",
+    "crates/core/curvine-build-info",
     "crates/core/curvine-alloc",
     "crates/core/curvine-io",
     "crates/adapters/curvine-service-discovery",
     "crates/metadata/curvine-raft",
     "crates/metadata/curvine-openraft",
     "crates/adapters/curvine-storage-local",
+    "crates/adapters/curvine-rdma",
     "crates/server/curvine-data-transfer",
     "curvine-mds",
     "curvine-master",
@@ -123,6 +127,7 @@ curvine-runtime = { path = "crates/core/runtime" }
 curvine-net = { path = "crates/core/net" }
 curvine-rpc = { path = "crates/core/rpc" }
 curvine-sys = { path = "crates/core/curvine-sys" }
+curvine-build-info = { path = "crates/core/curvine-build-info" }
 curvine-alloc = { path = "crates/core/curvine-alloc" }
 curvine-io = { path = "crates/core/curvine-io" }
 curvine-rocksdb = { path = "crates/adapters/curvine-rocksdb" }
@@ -130,6 +135,7 @@ curvine-service-discovery = { path = "crates/adapters/curvine-service-discovery"
 curvine-raft = { path = "crates/metadata/curvine-raft" }
 curvine-storage-local = { path = "crates/adapters/curvine-storage-local" }
 curvine-storage-spdk = { path = "crates/adapters/curvine-storage-spdk" }
+curvine-rdma = { path = "crates/adapters/curvine-rdma" }
 curvine-ufs-opendal = { path = "crates/adapters/curvine-ufs-opendal" }
 curvine-ufs-oss-hdfs = { path = "crates/adapters/curvine-ufs-oss-hdfs" }
 curvine-ufs-cosn = { path = "crates/adapters/curvine-ufs-cosn" }
@@ -179,7 +185,7 @@ serde = { version = "1.0.215", features = ["derive"] }
 rocksdb = { version = "0.25.0", default-features = false, features = ["lz4", "bindgen-runtime"] }
 raft = { version = "0.7.0", features = ["prost-codec"], default-features = false }
 trait-variant = "0.1.2"
-nix = { version = "0.31.3", features = ["ioctl", "user", "event"] }
+nix = { version = "0.32.0", features = ["ioctl", "user", "event"] }
 if-addrs = "0.13"
 rusqlite = { version = "0.32.1", features = ["bundled"] }
 mysql = "26.0.1"
@@ -216,7 +222,7 @@ hyper = "1.2.0"
 pin-project-lite = "0.2.15"
 uuid = { version = "1.11.0", features = ["v4", "fast-rng"] }
 rand = '0.8.5'
-murmur3 = "0.5.2"
+murmur3 = "0.6.1"
 crc32fast = "1.4.2"
 crc32c = "0.6.8"
 socket2 = "0.6.0"
@@ -251,7 +257,7 @@ url = "2.2.2"
 async-trait = "0.1.76"
 etcd-client = { version = "0.19", default-features = false }
 foundationdb = { version = "0.9", default-features = false }
-fastrand = "1.9.0"
+fastrand = "2.3.0"
 num_cpus = "1.16.0"
 slog = "2.7.0"
 slog-stdlog = "4.1.0"

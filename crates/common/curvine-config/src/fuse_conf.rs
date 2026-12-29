@@ -176,6 +176,8 @@ pub struct FuseConf {
     // After performing a name search, if the same name is requested again, the kernel will check the cache first.
     // If the buffer record is still valid, the cache result will be returned directly, unlike user space for requests.
     // Default 1000ms (1 second). Sub-second granularity is supported (e.g. 500 = 0.5s).
+    // A change made through another client is not pushed to this mount: it
+    // shows up only once this timeout and the userspace window have expired.
     // `entry_timeout_ms` / `--entry-timeout-ms` kept so existing TOML and mount
     // scripts do not silently fall back to the default.
     #[serde(alias = "entry_timeout_ms")]
@@ -485,12 +487,18 @@ impl FuseConf {
     /// between persist and restore. Callers report it as a warning only: the
     /// state file is created exclusively and checked by owner on restore, and
     /// the default, the sticky temp directory (1777), is not flagged.
+    #[cfg(unix)]
     pub fn state_dir_unsafe_mode(&self) -> Option<u32> {
         use std::os::unix::fs::PermissionsExt;
 
         let meta = std::fs::metadata(&self.state_dir).ok()?;
         let mode = meta.permissions().mode() & 0o7777;
         (meta.is_dir() && mode & 0o002 != 0 && mode & 0o1000 == 0).then_some(mode)
+    }
+
+    #[cfg(not(unix))]
+    pub fn state_dir_unsafe_mode(&self) -> Option<u32> {
+        None
     }
 
     /// Parses raw cluster TOML text and returns the unrecognized keys found
@@ -749,8 +757,10 @@ impl Default for FuseConf {
             remember: false,
             web_port: crate::ClusterConf::DEFAULT_FUSE_WEB_PORT,
 
-            max_background: 256,
-            congestion_threshold: 192,
+            // Kernel cap on outstanding background (readahead/writeback)
+            // requests; 768 is the 75% congestion mark.
+            max_background: 1024,
+            congestion_threshold: 768,
 
             enable_meta_cache: None,
             meta_cache_timeout: None,

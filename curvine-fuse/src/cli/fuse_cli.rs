@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use clap::{Parser, Subcommand, ValueEnum};
+use curvine_client::version;
 use curvine_config::ClientConfCliOverrides;
-use curvine_sys::version;
 
 use crate::cli::mount_args::{FuseMountArgs, FuseRuntimeArgs};
 
@@ -36,7 +36,7 @@ pub struct ListConfigFlagsArgs {
 #[derive(Debug, Parser, Clone)]
 #[command(
     name = "curvine-fuse",
-    version = version::VERSION,
+    version = version::full_version(),
     subcommand_required = false,
     args_conflicts_with_subcommands = true
 )]

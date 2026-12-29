@@ -234,7 +234,7 @@ impl PlannerContext {
         progress: Option<&PlanningProgressSink>,
     ) -> FsResult<PlannedTransfer> {
         let mount = job_mount_snapshot(job, &self.cache)?;
-        self.plan_once(job, mount, progress).await
+        self.plan_once(job, mount, progress, false).await
     }
 
     async fn plan_once(
@@ -242,6 +242,7 @@ impl PlannerContext {
         job: &TransferJobRecord,
         mut mount: MountInfo,
         progress: Option<&PlanningProgressSink>,
+        file_only: bool,
     ) -> FsResult<PlannedTransfer> {
         // Transfer-service jobs are planned here, not by the master load planner,
         // so the `[job]` transfer tuning has to be injected before the mount is
@@ -254,6 +255,9 @@ impl PlannerContext {
         let source = Path::from_str(&job.source_path)?;
         let target = Path::from_str(&job.target_path)?;
         let source_status = self.get_status(&source, &mount).await?;
+        if file_only && source_status.is_dir {
+            return Err(FsError::common("batch Load entries must be files"));
+        }
         let incremental_load = job.kind == TransferKind::Load && !source.is_cv() && target.is_cv();
         let target_status = if incremental_load {
             self.get_optional_status(&target, &mount).await?
@@ -274,7 +278,7 @@ impl PlannerContext {
         // calls of other plans would queue behind its listings. Half of them
         // stay free of this walk. A Curvine source has no limiter; the same
         // bound caps the listings one plan sends to the master.
-        TreeWalk::new(
+        let mut walk = TreeWalk::new(
             &walk_source,
             job,
             &source,
@@ -282,9 +286,10 @@ impl PlannerContext {
             incremental_load,
             self.max_tasks_per_transfer,
             self.ufs_limiter.max_per_endpoint / 2,
-        )
-        .run(source_status, target_status, progress)
-        .await
+        );
+        // Batch entries are immutable files whose source status was just fetched.
+        walk.refresh_stale_sources = !file_only;
+        walk.run(source_status, target_status, progress).await
     }
 
     /// Plan an explicit file list: `source_path`/`target_path` are the roots,
@@ -593,6 +598,7 @@ pub(super) struct TreeWalk<'a, S> {
     source_root: &'a Path,
     target_root: &'a Path,
     incremental_load: bool,
+    pub(super) refresh_stale_sources: bool,
     max_tasks: usize,
     fan_out: usize,
     totals: Mutex<WalkTotals>,
@@ -615,6 +621,7 @@ impl<'a, S: WalkSource> TreeWalk<'a, S> {
             source_root,
             target_root,
             incremental_load,
+            refresh_stale_sources: true,
             max_tasks,
             fan_out: fan_out.max(1),
             totals: Mutex::default(),
@@ -782,9 +789,9 @@ impl<'a, S: WalkSource> TreeWalk<'a, S> {
                 self.skip(&status);
                 return Ok(());
             }
-            if let Some(target) =
-                target_status.filter(|target| needs_source_status_refresh(&status, Some(target)))
-            {
+            if let Some(target) = target_status.filter(|target| {
+                self.refresh_stale_sources && needs_source_status_refresh(&status, Some(target))
+            }) {
                 stale.push(StaleCandidate {
                     target: target.clone(),
                     status,
@@ -924,6 +931,14 @@ impl TransferPlanner {
             .get(job.kind)?
             .plan(job, &self.context, progress)
             .await
+    }
+
+    pub(super) async fn plan_batch_file(
+        &self,
+        job: &TransferJobRecord,
+    ) -> FsResult<PlannedTransfer> {
+        let mount = job_mount_snapshot(job, &self.context.cache)?;
+        self.context.plan_once(job, mount, None, true).await
     }
 
     pub(crate) fn prepare_task_payload(

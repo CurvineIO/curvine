@@ -76,7 +76,7 @@ Pushing a `v*` tag makes **[`release.yml`](release.yml)** the single entry
 point that drives the whole release chain:
 
 ```
-prepare (parse tag + verify version)
+prepare (parse tag + align workspace version to the tag)
   ├─ binaries -> create-release (create the GitHub Release, upload binary tar.gz)
   ├─ runtime-image / csi-image (reusable: build and push multi-arch images)
   ├─ java-sdk (reusable: native .so + JAR attached to the Release; no Maven publish)
@@ -91,17 +91,22 @@ The sub-workflows — [`build-runtime-image.yml`](build-runtime-image.yml),
 (`workflow_call`). They no longer trigger on tag push; each keeps a
 `workflow_dispatch` entry only as a rerun/rescue channel.
 
-`trigger-helm-release.yml` verifies the release tag matches the Cargo workspace
-version and that the GHCR images for the tag exist, then sends a
+`trigger-helm-release.yml` aligns the release tag with the Cargo workspace
+version, verifies that the GHCR images for the tag exist, then sends a
 `repository_dispatch` (`curvine-release`) event to `CurvineIO/curvine-helm`,
 which tags `main` and packages the chart.
 
 ### Preparing a release
 
-Before tagging, run **[`prepare-release.yml`](prepare-release.yml)** (manual
-dispatch) to bump the workspace version, open the version-bump PR, and open the
-release tracking issue. `release.yml` rejects a `v*` tag whose version does not
-match `[workspace.package].version`.
+The pushed tag is the release anchor. Before the chain builds anything,
+`release.yml` aligns `[workspace.package].version`, `Cargo.lock`, and the Java
+SDK `pom.xml` to the tag version and then gates on that aligned tree, so a tag
+whose committed version lags behind still releases the tag it names (the
+mismatch is reported as a run warning). Tagging from a merge commit of
+**[`prepare-release.yml`](prepare-release.yml)** (manual dispatch) keeps the
+repository version and the tag in sync without the warning: it bumps the
+workspace version, opens the version-bump PR, and opens the release tracking
+issue.
 
 ## 4. Scheduled and security workflows
 

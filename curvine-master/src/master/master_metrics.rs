@@ -185,6 +185,10 @@ pub struct MasterMetrics {
     pub(crate) read_cache_reservation: ReadCacheReservationMetrics,
 
     pub(crate) worker_num: GaugeVec,
+    /// UFS-backed cache files invalidated to UFS-only when a lost worker's
+    /// locations were the last readable copy of a block. Reads re-cache them
+    /// lazily through `auto_cache`; a burst means node or network loss.
+    pub(crate) lost_worker_invalidated_cache_files: Counter,
 
     pub(crate) journal_queue_len: Gauge,
     pub(crate) journal_flush_count: Counter,
@@ -351,6 +355,10 @@ impl MasterMetrics {
             )?,
             read_cache_reservation: ReadCacheReservationMetrics::new("master_read_cache_reservation")?,
             worker_num: m::new_gauge_vec("worker_num", "The number of lived workers", &["tag"])?,
+            lost_worker_invalidated_cache_files: m::new_counter(
+                "lost_worker_invalidated_cache_files",
+                "Cache files invalidated to UFS-only after a lost worker took their last cache block location",
+            )?,
 
             journal_queue_len: m::new_gauge("journal_queue_len", "Journal queue length")?,
             journal_flush_count: m::new_counter(
@@ -373,7 +381,7 @@ impl MasterMetrics {
             )?,
             journal_ufs: m::new_gauge_vec(
                 "journal_ufs",
-                "UFS replay progress by kind: pending backlog, stalled flag, failed attempts",
+                "UFS replay progress by kind: pending backlog, stalled flag, failed attempts, and the owed journal range the last snapshot created here carries (snapshot_owed_entries, snapshot_owed_bytes)",
                 &["kind"],
             )?,
 

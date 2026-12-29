@@ -16,50 +16,58 @@
 # limitations under the License.
 #
 
-# Java customer service performance test script
-# client mode write: bin/java-bench.sh fs.write /fs-bench
-# client mode reading: bin/java-bench.sh fs.read /fs-bench
-#
-# fuse mode, need to add mount point path
-# client mode write: bin/java-bench.sh fuse.write /curvine-fuse/fs-bench
-# client mode reading: bin/java-bench.sh fuse.read /curvine-fuse/fs-bench
+# Build with make build (including Java). Use the same directory and file sizes for reads.
+#   bash build/tests/java-bench.sh fs.write /fs-bench
+#   bash build/tests/java-bench.sh fs.read /fs-bench
+#   bash build/tests/java-bench.sh fs.pread /fs-bench -bufferSize 12mb
+#   bash build/tests/java-bench.sh fs.randomRead /fs-bench -bufferSize 4kb -requests 4096
+#   bash build/tests/java-bench.sh fuse.write /curvine-fuse/fs-bench
+#   bash build/tests/java-bench.sh fuse.read /curvine-fuse/fs-bench
+set -e
 
-
-. "$(cd "`dirname "$0"`"; pwd)"/../conf/curvine-env.sh
-export CLASSPATH=$(echo $CURVINE_HOME/lib/curvine-hadoop-*shade.jar | tr ' ' ':')
-
-ACTION=$1
-DIR=$2
-if [ -z "$DIR" ]; then
-  if [[ "$ACTION" == fuse* ]]; then
-      DIR="/curvine-fuse/fs-bench"
-  else
-     DIR="/fs-bench"
-  fi
+home=$(cd "$(dirname "$0")/.." && pwd)
+if [[ -f "$home/conf/curvine-env.sh" ]]; then
+  source "$home/conf/curvine-env.sh"
+  root="$home/../.."
+else
+  root="$home/.."
+  CURVINE_CONF_DIR=${CURVINE_CONF_DIR:-"$root/etc"}
 fi
 
-java -Xms256m -Xmx1g \
--Dcurvine.conf.dir=${CURVINE_HOME}/conf \
-io.curvine.bench.CurvineBenchV2 \
--action $ACTION \
--dataDir $DIR \
--threads 10 \
--bufferSize 128kb \
--fileSize 100mb \
--fileNum 10 \
--checksum true \
--clearDir false
+# The published SDK jars exclude io.curvine.bench and its provided dependencies.
+sdk=${CURVINE_JAVA_SDK:-"$root/curvine-libsdk/java"}
+if [[ ! -f "$sdk/target/classes/io/curvine/bench/CurvineBenchV2.class" ]]; then
+  echo "Build the Java SDK and point CURVINE_JAVA_SDK at curvine-libsdk/java" >&2
+  exit 1
+fi
+deps="$sdk/target/bench.classpath"
+if [[ ! -s "$deps" || "$sdk/pom.xml" -nt "$deps" ]]; then
+  mvn -q -f "$sdk/pom.xml" dependency:build-classpath -Dmdep.outputFile=target/bench.classpath
+fi
 
-
-# Performance test code.
-#java -Xms10g -Xmx10g \
-#-Dcurvine.conf.dir=${CURVINE_HOME}/conf \
-#io.curvine.bench.CurvineBench \
-#-action $ACTION \
-#-dataDir $DIR \
-#-threads 40 \
-#-bufferSize 128kb \
-#-fileSize 100mb \
-#-fileNum 1000 \
-# -checksum true \
-#-clearDir false
+action=${1:?Usage: java-bench.sh ACTION [DIR] [options]}
+shift
+dir=/fs-bench
+if [[ "$action" == fuse.* ]]; then
+  dir=/curvine-fuse/fs-bench
+fi
+if [[ $# -gt 0 && "$1" != -* ]]; then
+  dir=$1
+  shift
+fi
+args=("$@")
+if [[ " ${args[*]} " != *" -bufferSize "* ]]; then
+  args+=(-bufferSize 128kb)
+fi
+java_major=$(java -version 2>&1 | awk -F '"' '/version/ {
+  split($2, version, /[._-]/)
+  print (version[1] == 1 ? version[2] : version[1])
+  exit
+}')
+java_opts=()
+if [[ "$java_major" =~ ^[0-9]+$ ]] && (( java_major >= 9 )); then
+  java_opts+=(--add-opens=java.base/java.nio=ALL-UNNAMED)
+fi
+exec java "${java_opts[@]}" -Xms256m -Xmx1g -cp "$sdk/target/classes:$(cat "$deps")" \
+  "-Dcurvine.conf.dir=$CURVINE_CONF_DIR" io.curvine.bench.CurvineBenchV2 \
+  -action "$action" -dataDir "$dir" "${args[@]}"

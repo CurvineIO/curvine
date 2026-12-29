@@ -13,6 +13,7 @@ bytes = { workspace = true }
 fs2 = { workspace = true }
 futures = { workspace = true }
 libc = { workspace = true }
+linkme = { workspace = true }
 log = { workspace = true }
 nix = { workspace = true }
 serde = { workspace = true }

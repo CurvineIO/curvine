@@ -141,7 +141,7 @@ impl MasterClient {
             worker_addr,
             worker_weight,
             worker_session_id,
-            software_version: version::VERSION.to_string(),
+            software_version: version::full_version().to_string(),
             startup_time_ms,
             component_info,
             transfer_capabilities: TransferWorkerCapabilities::with_task_types(transfer_task_types),

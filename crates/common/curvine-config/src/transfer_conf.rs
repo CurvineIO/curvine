@@ -84,6 +84,12 @@ pub struct TransferConf {
     /// Opt in to alternating Pending admission and maintenance with a Running-check cooldown.
     /// False preserves the original owned -> expired -> Pending scheduling policy.
     pub enable_fair_scheduling: bool,
+    /// Enable distributed PostgreSQL scheduling for immutable UFS Load inputs.
+    pub enable_batch_load: bool,
+    /// Maximum number of file references in a durable dispatch batch.
+    pub batch_size: usize,
+    /// Maximum number of auto-cache hints in one client RPC.
+    pub client_batch_size: usize,
     /// Maximum number of distinct auto-cache requests waiting for or performing submission.
     /// This includes requests waiting for a `client_submit_concurrency` permit.
     pub client_pending_queue_size: usize,
@@ -95,8 +101,15 @@ pub struct TransferConf {
         default = "TransferConf::default_ufs_max_concurrency_per_endpoint"
     )]
     pub ufs_max_concurrency_per_endpoint: usize,
-    #[serde(skip, default = "TransferConf::default_task_max_retries")]
+    #[serde(default = "TransferConf::default_task_max_retries")]
     pub task_max_retries: usize,
+    /// Number of stale windows (`task_stale_timeout`) since the task's last
+    /// accepted report or successful probe after which repeated probe failures
+    /// confirm the attempt stale instead of deferring it again. The effective
+    /// grace is `(task_probe_max_windows - 1) * task_stale_timeout`; `1`
+    /// confirms on the first failed probe. Must be greater than 0.
+    #[serde(default = "TransferConf::default_task_probe_max_windows")]
+    pub task_probe_max_windows: usize,
 
     #[serde(skip)]
     pub task_report_interval: Duration,
@@ -158,6 +171,7 @@ impl TransferConf {
     pub const DEFAULT_MAX_TASKS_PER_TRANSFER: usize = 100_000;
     pub const DEFAULT_UFS_MAX_CONCURRENCY_PER_ENDPOINT: usize = 32;
     pub const DEFAULT_TASK_MAX_RETRIES: usize = 3;
+    pub const DEFAULT_TASK_PROBE_MAX_WINDOWS: usize = 3;
 
     pub fn parsed_enabled_kinds(&self) -> FsResult<Vec<TransferKind>> {
         self.enabled_kinds
@@ -174,6 +188,11 @@ impl TransferConf {
 
     pub fn init(&mut self) -> FsResult<()> {
         self.parsed_enabled_kinds()?;
+        if self.enable_batch_load && (self.batch_size == 0 || self.client_batch_size == 0) {
+            return Err(FsError::common(
+                "transfer.batch_size and transfer.client_batch_size must be positive when batch Load is enabled",
+            ));
+        }
         self.hostname = self.hostname.trim().to_string();
         let had_configured_endpoints = !self.endpoints.is_empty();
         self.endpoints = self
@@ -285,6 +304,16 @@ impl TransferConf {
         if self.max_tasks_per_transfer == 0 {
             return Err(FsError::common(
                 "transfer.max_tasks_per_transfer must be greater than 0",
+            ));
+        }
+        if self.task_max_retries == 0 {
+            return Err(FsError::common(
+                "transfer.task_max_retries must be greater than 0",
+            ));
+        }
+        if self.task_probe_max_windows == 0 {
+            return Err(FsError::common(
+                "transfer.task_probe_max_windows must be greater than 0",
             ));
         }
         Ok(())
@@ -415,6 +444,10 @@ impl TransferConf {
         Self::DEFAULT_TASK_MAX_RETRIES
     }
 
+    fn default_task_probe_max_windows() -> usize {
+        Self::DEFAULT_TASK_PROBE_MAX_WINDOWS
+    }
+
     fn default_task_report_interval_str() -> String {
         Self::DEFAULT_TASK_REPORT_INTERVAL.to_string()
     }
@@ -514,11 +547,15 @@ impl Default for TransferConf {
             allow_submit_with_stale_snapshot: false,
             max_running_transfers: 64,
             enable_fair_scheduling: false,
+            enable_batch_load: false,
+            batch_size: 256,
+            client_batch_size: 32,
             client_pending_queue_size: Self::DEFAULT_CLIENT_PENDING_QUEUE_SIZE,
             client_submit_concurrency: Self::DEFAULT_CLIENT_SUBMIT_CONCURRENCY,
             max_tasks_per_transfer: Self::DEFAULT_MAX_TASKS_PER_TRANSFER,
             ufs_max_concurrency_per_endpoint: Self::DEFAULT_UFS_MAX_CONCURRENCY_PER_ENDPOINT,
             task_max_retries: Self::DEFAULT_TASK_MAX_RETRIES,
+            task_probe_max_windows: Self::DEFAULT_TASK_PROBE_MAX_WINDOWS,
             task_report_interval: Duration::default(),
             task_report_interval_str: Self::DEFAULT_TASK_REPORT_INTERVAL.to_string(),
             task_stale_timeout: Duration::default(),
@@ -539,6 +576,41 @@ mod tests {
     use super::{TransferConf, TransferKind, TransferMode, TransferStoreType};
     use curvine_runtime::common::DurationUnit;
     use std::time::Duration;
+
+    #[test]
+    fn task_max_retries_defaults_and_is_configurable() {
+        assert_eq!(TransferConf::default().task_max_retries, 3);
+        let conf: TransferConf = toml::from_str("task_max_retries = 7").unwrap();
+        assert_eq!(conf.task_max_retries, 7);
+        let defaulted: TransferConf = toml::from_str("").unwrap();
+        assert_eq!(defaulted.task_max_retries, 3);
+    }
+
+    #[test]
+    fn task_max_retries_must_be_positive() {
+        let mut conf: TransferConf = toml::from_str("task_max_retries = 0").unwrap();
+        let err = conf.init().unwrap_err().to_string();
+        assert!(err.contains("task_max_retries"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn task_probe_max_windows_defaults_and_is_configurable() {
+        assert_eq!(TransferConf::default().task_probe_max_windows, 3);
+        let conf: TransferConf = toml::from_str("task_probe_max_windows = 5").unwrap();
+        assert_eq!(conf.task_probe_max_windows, 5);
+        let defaulted: TransferConf = toml::from_str("").unwrap();
+        assert_eq!(defaulted.task_probe_max_windows, 3);
+    }
+
+    #[test]
+    fn task_probe_max_windows_must_be_positive() {
+        let mut conf: TransferConf = toml::from_str("task_probe_max_windows = 0").unwrap();
+        let err = conf.init().unwrap_err().to_string();
+        assert!(
+            err.contains("task_probe_max_windows"),
+            "unexpected error: {err}"
+        );
+    }
 
     #[test]
     fn default_enables_the_built_in_kinds() {
@@ -570,6 +642,21 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("transfer.enabled_kinds"));
+    }
+
+    #[test]
+    fn batch_load_is_opt_in_and_sizes_are_configurable() {
+        let conf: TransferConf = toml::from_str("").unwrap();
+        assert!(!conf.enable_batch_load);
+        assert_eq!((conf.batch_size, conf.client_batch_size), (256, 32));
+        for (server, client) in [(1, 1), (17, 5), (0, 2), (7, 0)] {
+            let mut conf: TransferConf = toml::from_str(&format!(
+                "enable_batch_load=true\nbatch_size={server}\nclient_batch_size={client}"
+            ))
+            .unwrap();
+            assert_eq!((conf.batch_size, conf.client_batch_size), (server, client));
+            assert_eq!(conf.init().is_ok(), server > 0 && client > 0);
+        }
     }
 
     #[test]

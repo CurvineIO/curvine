@@ -59,7 +59,7 @@ where
             // Status-only poll: the job summary is enough; skip listing and
             // sorting every task.
             (
-                self.service.get_transfer(&req.job_id)?,
+                self.service.get_transfer_metadata(&req.job_id)?,
                 TransferTaskCounts::default(),
                 Vec::new(),
                 None,
@@ -170,6 +170,10 @@ where
     fn handle(&self, msg: &Message) -> FsResult<Message> {
         match RpcCode::from(msg.code()) {
             RpcCode::SubmitTransfer => self.submit_transfer(msg),
+            RpcCode::SubmitLoadHints => {
+                let response = self.service.submit_load_hints(msg.parse_header()?)?;
+                Ok(Builder::success(msg).proto_header(response).build())
+            }
             RpcCode::GetTransferStatus => self.get_transfer_status(msg),
             RpcCode::RetryTransfer => self.retry_transfer(msg),
             RpcCode::ListTransfers => self.list_transfers(msg),

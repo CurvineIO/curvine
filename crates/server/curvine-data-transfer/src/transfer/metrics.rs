@@ -49,6 +49,7 @@ pub struct TransferMetrics {
     dispatch_total: CounterVec,
     lease_renew_total: CounterVec,
     stale_retry_total: CounterVec,
+    probe_deferral_total: CounterVec,
     terminal_total: CounterVec,
     store_operation_duration_us: HistogramVec,
     #[cfg(feature = "transfer-store-postgres")]
@@ -145,6 +146,12 @@ impl TransferMetrics {
             stale_retry_total: m::new_counter_vec(
                 "transfer_stale_retry_total",
                 "Transfer stale task retry decisions by result",
+                &["result"],
+            )
+            .map_err(|err| FsError::common(err.to_string()))?,
+            probe_deferral_total: m::new_counter_vec(
+                "transfer_probe_deferral_total",
+                "Transfer stale task probe deferral decisions by result",
                 &["result"],
             )
             .map_err(|err| FsError::common(err.to_string()))?,
@@ -332,6 +339,10 @@ impl TransferMetrics {
 
     pub fn inc_stale_retry(&self, result: &str) {
         self.stale_retry_total.with_label_values(&[result]).inc();
+    }
+
+    pub fn inc_probe_deferral(&self, result: &str) {
+        self.probe_deferral_total.with_label_values(&[result]).inc();
     }
 
     pub fn inc_terminal(&self, state: &str, reason: &str) {

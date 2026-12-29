@@ -25,6 +25,7 @@
 
 use curvine_error::FsError;
 use curvine_fs_api::{FileSystem, Path, Reader, Writer};
+use curvine_model::FileAllocOpts;
 use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
 use curvine_ufs_api::OpendalConf;
 use curvine_ufs_opendal::OpendalFileSystem;
@@ -416,6 +417,17 @@ fn read_on_stalled_get_times_out() {
         assert_bounded_timeout(start, err);
     });
     assert_stalled_at(&stalled, "GET");
+    let output = curvine_metrics::Metrics::text_output().unwrap();
+    for sample in [
+        r#"ufs_requests_total{operation="get",status="cancelled"} "#,
+        r#"ufs_request_duration_seconds_count{operation="get"} "#,
+    ] {
+        let count = output
+            .lines()
+            .find_map(|line| line.strip_prefix(sample))
+            .unwrap();
+        assert!(count.parse::<u64>().unwrap() > 0, "{sample}");
+    }
 }
 
 /// `write_chunk` itself is bounded. The first 8 MiB chunk only fills opendal's
@@ -654,4 +666,181 @@ fn rename_copy_is_bounded_by_commit_timeout() {
         assert_bounded_timeout(start, err);
     });
     assert_stalled_at(&stalled, "PUT");
+}
+
+#[test]
+fn failed_resize_on_existing_s3_object_returns_unsupported_without_writing() {
+    let (fs, log) = scripted_fs(answer_open_setup);
+    let path = Path::new("s3://bucket/object.bin").unwrap();
+    let rt = AsyncRuntime::single();
+
+    rt.block_on(async move {
+        let mut writer = fs
+            .create(&path, true)
+            .await
+            .expect("create(overwrite=true) must pass on an existing S3 object");
+        writer
+            .write(b"pending S3 bytes")
+            .await
+            .expect("small S3 write stays buffered locally");
+
+        let err = writer
+            .resize(FileAllocOpts::with_truncate(100))
+            .await
+            .expect_err("S3 writer resize must be rejected as unsupported");
+        assert!(
+            matches!(err, FsError::Unsupported(_)),
+            "expected Unsupported (ENOSYS) instead of Common/EIO, got: {:?}",
+            err
+        );
+
+        writer.cancel().await.expect("cancel after failed resize");
+    });
+
+    let seen = log.seen();
+    assert!(
+        !seen
+            .iter()
+            .any(|r| r.starts_with("PUT") || r.starts_with("POST")),
+        "failed resize + cancel must not overwrite existing S3 object, requests: {:?}",
+        seen
+    );
+    let stalled = log.stalled.lock().unwrap();
+    assert!(
+        stalled.is_empty(),
+        "no request should have stalled: {:?}",
+        *stalled
+    );
+}
+
+fn list_one_directory_child() -> &'static str {
+    static RESPONSE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    RESPONSE.get_or_init(|| {
+        let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+<Name>bucket</Name><Prefix>model.pt/</Prefix><KeyCount>1</KeyCount><MaxKeys>1</MaxKeys>\
+<IsTruncated>false</IsTruncated><Contents><Key>model.pt/child</Key>\
+<LastModified>2026-10-01T00:00:00.000Z</LastModified>\
+<ETag>test-etag</ETag><Size>1</Size></Contents></ListBucketResult>";
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    })
+}
+
+fn answer_directory_stat(req: &Request) -> Option<&'static str> {
+    match req.method.as_str() {
+        "HEAD" => Some(NOT_FOUND),
+        "GET" => Some(list_one_directory_child()),
+        _ => Some(NOT_FOUND),
+    }
+}
+
+fn answer_object_stat(req: &Request) -> Option<&'static str> {
+    match req.method.as_str() {
+        "HEAD" => Some(HEAD_16_BYTES),
+        _ => Some(NOT_FOUND),
+    }
+}
+
+#[test]
+fn dir_status_hint_probes_the_directory_shape_only() {
+    let (fs, log) = scripted_fs(answer_directory_stat);
+    let path = Path::new("s3://bucket/model.pt").unwrap();
+    let rt = AsyncRuntime::single();
+
+    rt.block_on(async move {
+        fs.get_status_hinted(&path, true)
+            .await
+            .expect("a hinted directory stat must resolve");
+    });
+    let seen = log.seen();
+    assert_eq!(
+        seen.len(),
+        1,
+        "hinted dir stat must cost one listing request, requests: {:?}",
+        seen
+    );
+    assert!(
+        seen[0].starts_with("GET") && seen[0].contains("prefix=model.pt%2F"),
+        "hinted dir stat must probe the directory prefix first, requests: {:?}",
+        seen
+    );
+}
+
+#[test]
+fn unhinted_status_keeps_both_probes_for_ambiguous_names() {
+    let (fs, log) = scripted_fs(answer_directory_stat);
+    let path = Path::new("s3://bucket/model.pt").unwrap();
+    let rt = AsyncRuntime::single();
+
+    rt.block_on(async move {
+        fs.get_status(&path)
+            .await
+            .expect("an unhinted stat must still resolve");
+    });
+    let seen = log.seen();
+    assert_eq!(
+        seen.len(),
+        2,
+        "an ambiguous name without a hint keeps both probes, requests: {:?}",
+        seen
+    );
+    assert!(
+        seen[0].starts_with("HEAD") && seen[1].starts_with("GET"),
+        "without a hint the file shape is probed before the directory, requests: {:?}",
+        seen
+    );
+}
+
+#[test]
+fn file_status_hint_probes_the_object_shape_only() {
+    let (fs, log) = scripted_fs(answer_object_stat);
+    let path = Path::new("s3://bucket/README").unwrap();
+    let rt = AsyncRuntime::single();
+
+    rt.block_on(async move {
+        fs.get_status_hinted(&path, false)
+            .await
+            .expect("a hinted file stat must resolve");
+    });
+    let seen = log.seen();
+    assert_eq!(
+        seen.len(),
+        1,
+        "hinted file stat must cost one HEAD, requests: {:?}",
+        seen
+    );
+    assert!(
+        seen[0].starts_with("HEAD"),
+        "hinted file stat must probe the object first, requests: {:?}",
+        seen
+    );
+}
+
+#[test]
+fn dir_status_hint_falls_back_to_the_object_shape() {
+    let (fs, log) = scripted_fs(answer_object_stat);
+    let path = Path::new("s3://bucket/model.pt").unwrap();
+    let rt = AsyncRuntime::single();
+
+    rt.block_on(async move {
+        fs.get_status_hinted(&path, true)
+            .await
+            .expect("a wrong hint must still find the object");
+    });
+    let seen = log.seen();
+    assert_eq!(
+        seen.len(),
+        2,
+        "a hint miss must fall back to the other shape, requests: {:?}",
+        seen
+    );
+    assert!(
+        seen[0].starts_with("GET") && seen[1].starts_with("HEAD"),
+        "a dir hint miss must probe the directory shape first, requests: {:?}",
+        seen
+    );
 }

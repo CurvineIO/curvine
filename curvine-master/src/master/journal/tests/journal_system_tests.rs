@@ -14,7 +14,7 @@
 
 mod data_dir_tests {
     use super::super::*;
-    use curvine_config::{JournalConf, MasterConf};
+    use curvine_config::{JournalBackend, JournalConf, MasterConf};
     use curvine_raft::raft::RaftPeer;
     use curvine_runtime::common::Utils;
 
@@ -191,6 +191,42 @@ mod data_dir_tests {
         let _ = fs::remove_dir_all(&conf.journal.journal_dir);
         Ok(())
     }
+
+    #[test]
+    fn openraft_backend_is_rejected_before_creating_directories() {
+        let root =
+            std::env::temp_dir().join(format!("curvine-journal-openraft-{}", Utils::rand_str(8)));
+        let conf = ClusterConf {
+            format_master: true,
+            testing: true,
+            master: MasterConf {
+                meta_dir: root.join("meta").to_str().unwrap().into(),
+                ..Default::default()
+            },
+            journal: JournalConf {
+                backend: JournalBackend::OpenRaft,
+                journal_dir: root.join("journal").to_str().unwrap().into(),
+                ..JournalConf::with_test()
+            },
+            ..Default::default()
+        };
+        let journal_dir = conf.journal.journal_dir.clone();
+        let openraft_dir = conf.journal.backend_dir();
+
+        let err = match JournalSystem::from_conf(&conf) {
+            Ok(_) => panic!("openraft backend must be rejected at journal startup"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains("journal.backend"), "{err}");
+        assert!(err.contains("openraft"), "{err}");
+        assert!(
+            !root.exists(),
+            "rejected startup created {}",
+            root.display()
+        );
+        assert!(!Path::new(&journal_dir).exists());
+        assert!(!Path::new(&openraft_dir).exists());
+    }
 }
 
 mod recovery_metrics_tests {
@@ -282,7 +318,17 @@ mod recovery_metrics_tests {
             vote: 1,
             commit: 12,
         })?;
+        // Creating a snapshot publishes the journal range it carries for UFS
+        // replay. The gauges are process-wide and other tests create
+        // snapshots too, so only "published" is asserted here; the values are
+        // asserted on a private gauge next to `attach_owed_entries`.
+        let journal_ufs = &Master::get_metrics()?.journal_ufs;
+        let carried = |kind: &str| journal_ufs.with_label_values(&[kind]);
+        carried("snapshot_owed_entries").set(-1);
+        carried("snapshot_owed_bytes").set(-1);
         let mut snapshot = js.rt.block_on(loader.create_snapshot())?;
+        assert!(carried("snapshot_owed_entries").get() >= 0);
+        assert!(carried("snapshot_owed_bytes").get() >= 0);
         snapshot.snapshot_id = 10;
         snapshot.fsm_state.applied = AppliedIndex {
             index: 10,
