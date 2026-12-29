@@ -96,7 +96,7 @@ func TestRemoveVolumeIgnoresUnknownVolumeAndKeepsRefCount(t *testing.T) {
 	}
 }
 
-// DecrementRefCount and UpdateFusePID used to call saveToSecret while already
+// RemoveVolume and UpdateFusePID used to call saveToSecret while already
 // holding ms.mutex, which self-deadlocks on sync.RWMutex. Guard against a
 // regression by requiring both calls to return promptly.
 func TestStateMutatorsDoNotDeadlockOnPersistence(t *testing.T) {
@@ -109,7 +109,7 @@ func TestStateMutatorsDoNotDeadlockOnPersistence(t *testing.T) {
 	}
 
 	done := make(chan error, 2)
-	go func() { done <- ms.DecrementRefCount("/mnt/curvine", "cluster-1") }()
+	go func() { done <- ms.RemoveVolume("/mnt/curvine", "cluster-1", "vol-a") }()
 	go func() { done <- ms.UpdateFusePID("/mnt/curvine", "cluster-1", 4242) }()
 
 	for i := 0; i < 2; i++ {
@@ -256,12 +256,14 @@ func TestMountsWithSamePathAndDifferentClustersAreIndependent(t *testing.T) {
 func TestReturnedMountsAreCopiesOfScalarFields(t *testing.T) {
 	ms := newTestMountState(t)
 	if err := ms.AddMount(&MountInfo{
-		MntPath:     "/mnt/curvine",
-		FSPath:      "/data",
-		MasterAddrs: "master:8995",
-		ClusterID:   "cluster-1",
-		FusePID:     11,
-		RefCount:    1,
+		MntPath:      "/mnt/curvine",
+		FSPath:       "/data",
+		MasterAddrs:  "master:8995",
+		ClusterID:    "cluster-1",
+		FusePID:      11,
+		RefCount:     1,
+		Volumes:      []string{"vol-a"},
+		StageVolumes: []string{"staged-a"},
 	}); err != nil {
 		t.Fatalf("AddMount: %v", err)
 	}
@@ -271,6 +273,14 @@ func TestReturnedMountsAreCopiesOfScalarFields(t *testing.T) {
 		m.MasterAddrs = "changed:1"
 		m.FusePID = 999
 		m.RefCount = 999
+		if len(m.Volumes) > 0 {
+			m.Volumes[0] = "changed-vol"
+		}
+		m.Volumes = append(m.Volumes, "extra-vol")
+		if len(m.StageVolumes) > 0 {
+			m.StageVolumes[0] = "changed-staged"
+		}
+		m.StageVolumes = append(m.StageVolumes, "extra-staged")
 	}
 
 	got, _ := ms.GetMount("/mnt/curvine", "cluster-1")
@@ -286,69 +296,21 @@ func TestReturnedMountsAreCopiesOfScalarFields(t *testing.T) {
 		t.Fatal("mount missing")
 	}
 	want := MountInfo{
-		MntPath:     "/mnt/curvine",
-		FSPath:      "/data",
-		MasterAddrs: "master:8995",
-		ClusterID:   "cluster-1",
-		FusePID:     11,
-		RefCount:    1,
+		MntPath:      "/mnt/curvine",
+		FSPath:       "/data",
+		MasterAddrs:  "master:8995",
+		ClusterID:    "cluster-1",
+		FusePID:      11,
+		RefCount:     1,
+		Volumes:      []string{"vol-a"},
+		StageVolumes: []string{"staged-a"},
 	}
 	if stored.MntPath != want.MntPath || stored.FSPath != want.FSPath ||
 		stored.MasterAddrs != want.MasterAddrs || stored.ClusterID != want.ClusterID ||
-		stored.FusePID != want.FusePID || stored.RefCount != want.RefCount {
+		stored.FusePID != want.FusePID || stored.RefCount != want.RefCount ||
+		len(stored.Volumes) != 1 || stored.Volumes[0] != "vol-a" ||
+		len(stored.StageVolumes) != 1 || stored.StageVolumes[0] != "staged-a" {
 		t.Fatalf("stored mount changed through a returned copy: %+v, want %+v", stored, want)
-	}
-}
-
-func TestRefCountIncrementDecrementAndErrors(t *testing.T) {
-	ms := newTestMountState(t)
-	if err := ms.AddMount(&MountInfo{MntPath: "/mnt/curvine", ClusterID: "cluster-1"}); err != nil {
-		t.Fatalf("AddMount: %v", err)
-	}
-
-	refCount := func() int {
-		t.Helper()
-		mount, ok := ms.GetMount("/mnt/curvine", "cluster-1")
-		if !ok {
-			t.Fatal("mount missing")
-		}
-		return mount.RefCount
-	}
-
-	for want := 1; want <= 2; want++ {
-		if err := ms.IncrementRefCount("/mnt/curvine", "cluster-1"); err != nil {
-			t.Fatalf("IncrementRefCount: %v", err)
-		}
-		if got := refCount(); got != want {
-			t.Fatalf("RefCount after increment = %d, want %d", got, want)
-		}
-	}
-
-	for _, want := range []int{1, 0} {
-		if err := ms.DecrementRefCount("/mnt/curvine", "cluster-1"); err != nil {
-			t.Fatalf("DecrementRefCount: %v", err)
-		}
-		if got := refCount(); got != want {
-			t.Fatalf("RefCount after decrement = %d, want %d", got, want)
-		}
-	}
-
-	// The count never goes below zero.
-	if err := ms.DecrementRefCount("/mnt/curvine", "cluster-1"); err != nil {
-		t.Fatalf("DecrementRefCount at zero: %v", err)
-	}
-	if got := refCount(); got != 0 {
-		t.Fatalf("RefCount after decrementing at zero = %d, want 0", got)
-	}
-
-	if err := ms.IncrementRefCount("/mnt/missing", "cluster-1"); err == nil {
-		t.Fatal("IncrementRefCount on an unknown mount returned nil, want an error")
-	}
-	if err := ms.DecrementRefCount("/mnt/missing", "cluster-1"); err == nil {
-		t.Fatal("DecrementRefCount on an unknown mount returned nil, want an error")
-	}
-	if _, ok := ms.GetMount("/mnt/missing", "cluster-1"); ok {
-		t.Fatal("a failed ref count change created a mount entry")
 	}
 }
 

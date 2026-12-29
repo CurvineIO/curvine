@@ -161,6 +161,18 @@ fn write_completion(shell: clap_complete::Shell, out: &mut dyn std::io::Write) {
     clap_complete::generate(shell, &mut cmd, COMPLETION_BIN_NAME, out);
 }
 
+fn prepare_cli_conf(mut conf: ClusterConf, command: Option<&Commands>) -> ClusterConf {
+    // Short-lived CLI invocations exit as soon as they finish; disabling client
+    // session heartbeats prevents an initial ClientHeartbeat RPC from racing
+    // with exit and logging resets on the master or registering transient
+    // sessions. Commands that stream writes keep heartbeats so a killed process
+    // still has its writer markers reclaimed when the session lease expires.
+    if !command.is_some_and(Commands::keeps_client_session) {
+        conf.client.heartbeat_interval_ms = 0;
+    }
+    conf
+}
+
 fn run() -> CommonResult<()> {
     // Mutable so the offline subcommand can be taken out before any client is
     // built.
@@ -208,7 +220,7 @@ fn run() -> CommonResult<()> {
 
     let enable_default_discovery = matches!(args.command, Some(Commands::Bench(_)));
     let conf_load = args.get_conf_with_source(enable_default_discovery)?;
-    let conf = conf_load.conf;
+    let conf = prepare_cli_conf(conf_load.conf, args.command.as_ref());
     let conf_source = conf_load.source;
     Logger::init(conf.cli.log.clone());
 
@@ -415,5 +427,49 @@ mod tests {
         .expect("mount config should use -c while cluster config uses --conf");
 
         assert!(matches!(args.command, Some(Commands::Mount(_))));
+    }
+
+    #[test]
+    fn cli_conf_disables_client_heartbeat() {
+        let conf = ClusterConf::default();
+        assert!(conf.client.heartbeat_interval_ms > 0);
+
+        for argv in [
+            vec!["curvine", "fs", "ls", "/"],
+            vec!["curvine", "fs", "mkdir", "/dir"],
+            vec!["curvine", "fsck", "/data"],
+        ] {
+            let args = CurvineArgs::try_parse_from(argv.clone()).expect("CLI args should parse");
+            let conf = prepare_cli_conf(conf.clone(), args.command.as_ref());
+            assert_eq!(
+                conf.client.heartbeat_interval_ms, 0,
+                "{argv:?} should disable the client heartbeat"
+            );
+        }
+    }
+
+    #[test]
+    fn writer_commands_keep_client_heartbeat() {
+        let mut configured = ClusterConf::default();
+        configured.client.heartbeat_interval_ms = 5_000;
+        assert!(configured.client.heartbeat_interval_ms > 0);
+
+        for argv in [
+            vec!["curvine", "fs", "put", "local", "/remote"],
+            vec!["curvine", "fs", "touch", "/remote"],
+            vec!["curvine", "bench"],
+        ] {
+            let args = CurvineArgs::try_parse_from(argv.clone()).expect("CLI args should parse");
+            let defaults = prepare_cli_conf(ClusterConf::default(), args.command.as_ref());
+            assert!(
+                defaults.client.heartbeat_interval_ms > 0,
+                "{argv:?} must keep the default heartbeat"
+            );
+            let explicit = prepare_cli_conf(configured.clone(), args.command.as_ref());
+            assert_eq!(
+                explicit.client.heartbeat_interval_ms, 5_000,
+                "{argv:?} must keep the configured heartbeat"
+            );
+        }
     }
 }

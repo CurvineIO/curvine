@@ -91,6 +91,11 @@ impl StateMonitor {
         }
     }
 
+    pub fn with_ctl(ctl: StateCtl) -> Self {
+        let (sender, _) = broadcast::channel(1);
+        Self { ctl, sender }
+    }
+
     pub fn new_listener(&self) -> StateListener {
         StateListener::new(self.sender.subscribe(), self.ctl.read_only())
     }
@@ -110,16 +115,11 @@ impl StateMonitor {
 
     pub fn advance_state<T: Into<i8>>(&self, target: T, broadcast: bool) {
         let target: i8 = target.into();
-        loop {
-            let cur = self.ctl.value();
-            if cur == target {
-                break;
-            } else if self.ctl.compare_and_set(cur, target) {
-                if broadcast {
-                    self.send_check(target);
-                }
-                break;
-            }
+        let before = self.ctl.value();
+        // Delegates to the ctl so a read-only view cannot move the state.
+        self.ctl.advance_state(target);
+        if broadcast && self.ctl.value() != before {
+            self.send_check(target);
         }
     }
 

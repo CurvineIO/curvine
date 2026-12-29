@@ -70,6 +70,7 @@ public class CurvineException extends IOException {
     public static final int DECODE = 39;
     public static final int CROSS_DEVICE = 40;
     public static final int NAME_TOO_LONG = 41;
+    public static final int OPEN_RAFT = 42;
     public static final int COMMON = 10000;
 
     private final int errno;

@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
+	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"k8s.io/klog"
@@ -351,7 +352,13 @@ func IsReadOnlyRequest(request *csi.NodePublishVolumeRequest) bool {
 
 // BindMount performs a bind mount and applies the read-only flag when needed.
 func BindMount(source, target string, readOnly bool) error {
-	output, err := exec.Command("mount", "--bind", source, target).CombinedOutput()
+	return BindMountContext(context.Background(), source, target, readOnly)
+}
+
+// BindMountContext is BindMount with cancellation support for long-running or
+// stalled FUSE operations.
+func BindMountContext(ctx context.Context, source, target string, readOnly bool) error {
+	output, err := exec.CommandContext(ctx, "mount", "--bind", source, target).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("failed to bind mount %s to %s: %v, output: %s", source, target, err, string(output))
 	}
@@ -362,10 +369,38 @@ func BindMount(source, target string, readOnly bool) error {
 	// A bind mount does not inherit the source mount's read-only state, so the
 	// target has to be remounted explicitly. Roll back on failure instead of
 	// returning success to kubelet with a writable mount.
-	output, err = exec.Command("mount", "-o", "remount,bind,ro", target).CombinedOutput()
+	output, err = exec.CommandContext(ctx, "mount", "-o", "remount,bind,ro", target).CombinedOutput()
 	if err != nil {
-		_ = exec.Command("umount", target).Run()
+		_ = umountLazy(target)
 		return fmt.Errorf("failed to remount %s read-only: %v, output: %s", target, err, string(output))
+	}
+	return nil
+}
+
+// bindMountSyscall is a seam for tests; production calls mount(2) directly.
+var bindMountSyscall = func(source, target, fstype string, flags uintptr, data string) error {
+	return unix.Mount(source, target, fstype, flags, data)
+}
+
+// BindMountPinnedContext binds a source referenced through a pinned proc fd
+// path. It calls mount(2) directly so the kernel resolves /proc/self/fd/N
+// without mount(8) canonicalizing the magic link back to a mutable pathname,
+// and it does not depend on util-linux's --no-canonicalize extension.
+func BindMountPinnedContext(ctx context.Context, source, target string, readOnly bool) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if err := bindMountSyscall(source, target, "", uintptr(unix.MS_BIND), ""); err != nil {
+		return fmt.Errorf("failed to bind mount %s to %s: %w", source, target, err)
+	}
+	if !readOnly {
+		return nil
+	}
+	if err := bindMountSyscall("", target, "", uintptr(unix.MS_REMOUNT|unix.MS_BIND|unix.MS_RDONLY), ""); err != nil {
+		_ = umountLazy(target)
+		return fmt.Errorf("failed to remount %s read-only: %w", target, err)
 	}
 	return nil
 }

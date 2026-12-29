@@ -75,7 +75,7 @@ impl ByteUnit {
 
     pub fn from_str(size_str: impl AsRef<str>) -> CommonResult<Self> {
         let size_str = size_str.as_ref().trim().to_uppercase();
-        if size_str.is_empty() {
+        if size_str.is_empty() || size_str.starts_with('-') {
             return err_box!("{} is not a valid size.", size_str);
         }
 
@@ -239,6 +239,17 @@ mod tests {
             let res_size = ByteUnit::from_str(exp).unwrap();
             assert_eq!(res_size.as_byte(), size);
         }
+    }
+
+    #[test]
+    fn rejects_negative_sizes_but_allows_negative_exponents() {
+        for input in ["-1MB", "-1", " -0.5KB ", "-1e-3GB"] {
+            assert!(ByteUnit::from_str(input).is_err(), "{input}");
+        }
+
+        assert_eq!(ByteUnit::from_str("0").unwrap().as_byte(), 0);
+        assert_eq!(ByteUnit::from_str("1.5KB").unwrap().as_byte(), 1536);
+        assert_eq!(ByteUnit::from_str("5e-1KB").unwrap().as_byte(), 512);
     }
 
     #[test]
