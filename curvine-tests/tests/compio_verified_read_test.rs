@@ -18,9 +18,14 @@
 
 mod compio_read_common;
 
+use compio_read_common::Run;
 use curvine_core_error::CommonResult;
 
 #[test]
 fn compio_worker_verifies_checksums_on_the_shard() -> CommonResult<()> {
-    compio_read_common::run(true, true, false)
+    compio_read_common::run(Run {
+        verify: true,
+        splice: true,
+        ..Run::default()
+    })
 }
