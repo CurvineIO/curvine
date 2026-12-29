@@ -605,9 +605,12 @@ impl BlockWriter {
 
         let is_fresh = rollback_on_failure(&locate.block, pos);
         let allow_degrade = is_fresh && locate.locs.len() >= 2;
+        let attempts = fs_context.conf.client.write_replace_worker_attempts;
+        let may_replace_all = allow_degrade && replacer.is_some() && attempts > 0;
         let mut failed_addrs = Vec::new();
         let mut open_err: Option<String> = None;
-        let mut inners = open_all(
+        let mut open_failure = None;
+        let open_result = open_all(
             locate.locs.len(),
             is_fresh,
             allow_degrade,
@@ -628,10 +631,17 @@ impl BlockWriter {
                 }
             },
         )
-        .await?;
+        .await;
+        let mut inners = match open_result {
+            Ok(inners) => inners,
+            Err(err) if may_replace_all && failed_addrs.len() == locate.locs.len() => {
+                open_failure = Some(err);
+                Vec::new()
+            }
+            Err(err) => return Err(err),
+        };
 
         let mut locate = locate;
-        let attempts = fs_context.conf.client.write_replace_worker_attempts;
         if let Some(replacer) = replacer.filter(|_| !failed_addrs.is_empty() && attempts > 0) {
             let failed: Vec<u32> = failed_addrs.iter().map(|a| a.worker_id).collect();
             let block = locate.block.clone();
@@ -690,6 +700,12 @@ impl BlockWriter {
                 "degrading block write pipeline on open: replica open failed ({}), {} surviving replica(s) remain",
                 err,
                 inners.len()
+            );
+        }
+
+        if inners.is_empty() {
+            return Err(
+                open_failure.unwrap_or_else(|| FsError::common("No available replica writer"))
             );
         }
 
