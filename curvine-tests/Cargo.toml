@@ -62,6 +62,11 @@ path = "tests/compio_linked_splice_read_test.rs"
 required-features = ["compio-net"]
 
 [[test]]
+name = "compio_cached_splice_read_test"
+path = "tests/compio_cached_splice_read_test.rs"
+required-features = ["compio-net"]
+
+[[test]]
 name = "lancedb_object_store_e2e"
 path = "tests/lancedb_object_store_e2e.rs"
 required-features = ["lancedb"]
