@@ -299,6 +299,23 @@ impl InodeFile {
         InodeId::create_block_id(self.id, seq)
     }
 
+    /// Raise `next_seq` past every block the file holds, so `next_block_id`
+    /// cannot hand out an id one of them already uses.
+    ///
+    /// An `AddBlock` journal entry carries the block list but not the
+    /// allocator, so replay derives it from the list. The counter only moves
+    /// up: a block the leader allocated and then released is not in the list,
+    /// and lowering the counter would reissue its id.
+    pub fn advance_next_seq_from_blocks(&mut self) {
+        let Some(max_seq) = self.blocks.iter().map(|b| InodeId::get_seq(b.id)).max() else {
+            return;
+        };
+        let next = u32::try_from(max_seq.saturating_add(1)).unwrap_or(u32::MAX);
+        if next > self.next_seq {
+            self.next_seq = next;
+        }
+    }
+
     pub fn simple_string(&self) -> String {
         format!(
             "id={}, pid={}, len={}, nlink={}, blocks={:?}",
@@ -387,6 +404,59 @@ impl InodeFile {
                     .ok()?;
                 self.blocks.get(idx + 1)
             }
+        }
+    }
+
+    /// Swaps replicas of a block that no data has reached yet (#2966).
+    ///
+    /// Only the last block qualifies, and only while it is empty, uncommitted
+    /// (it keeps its pre-assigned `locs`) and not fallocated: the same
+    /// conditions as `release_unwritten_block`. `failed` worker ids are
+    /// removed from `locs` and `added` ones appended (skipping ids already
+    /// present). Returns the resulting `locs`.
+    pub fn replace_unwritten_block_workers(
+        &mut self,
+        block_id: i64,
+        failed: &[u32],
+        added: &[u32],
+    ) -> FsResult<Vec<BlockLocation>> {
+        let locs = self.unwritten_block_locs(block_id)?.to_vec();
+        let mut next: Vec<BlockLocation> = locs
+            .into_iter()
+            .filter(|loc| !failed.contains(&loc.worker_id))
+            .collect();
+        for id in added {
+            if !next.iter().any(|loc| loc.worker_id == *id) {
+                next.push(BlockLocation::with_id(*id));
+            }
+        }
+        // unwritten_block_locs checked that the last block is this block.
+        if let Some(block) = self.blocks.last_mut() {
+            block.locs = Some(next.clone());
+        }
+        Ok(next)
+    }
+
+    /// Pre-assigned `locs` of the last block, if it is still unwritten (see
+    /// `replace_unwritten_block_workers`); an error otherwise.
+    pub fn unwritten_block_locs(&self, block_id: i64) -> FsResult<&[BlockLocation]> {
+        match self.blocks.last() {
+            Some(block)
+                if block.id == block_id && block.is_empty() && block.alloc_opts.is_none() =>
+            {
+                match &block.locs {
+                    Some(locs) => Ok(locs),
+                    None => err_box!("Block {} is already committed", block_id),
+                }
+            }
+            Some(block) if block.id == block_id => {
+                err_box!("Block {} already has data", block_id)
+            }
+            _ => err_box!(
+                "Block {} is not the last block of file {}",
+                block_id,
+                self.id
+            ),
         }
     }
 
@@ -864,6 +934,33 @@ mod tests {
         let mut opts = CreateFileOpts::with_create(false);
         opts.block_size = block_size;
         InodeFile::with_opts(1, 0, opts)
+    }
+
+    /// Replaying `AddBlock` restores the block list only. The allocator must
+    /// follow it up, and never move down (#1716).
+    #[test]
+    fn advance_next_seq_from_blocks_only_moves_up() {
+        let mut leader = test_file(1 << 20);
+        for _ in 0..3 {
+            let id = leader.next_block_id().unwrap();
+            leader.add_block(BlockMeta::with_pre(id, &[]));
+        }
+
+        let mut replayed = test_file(1 << 20);
+        replayed.advance_next_seq_from_blocks();
+        assert_eq!(replayed.next_seq, 0, "no blocks, nothing to advance");
+
+        replayed.blocks = leader.blocks.clone();
+        replayed.advance_next_seq_from_blocks();
+        assert_eq!(replayed.next_seq, leader.next_seq);
+        let next = replayed.next_block_id().unwrap();
+        assert!(leader.blocks.iter().all(|b| b.id != next));
+
+        // A shorter list (a block was released) must not lower the counter.
+        let before = replayed.next_seq;
+        replayed.blocks.truncate(1);
+        replayed.advance_next_seq_from_blocks();
+        assert_eq!(replayed.next_seq, before);
     }
 
     /// A truncate whose live block count would exceed `MAX_FILE_BLOCKS` must

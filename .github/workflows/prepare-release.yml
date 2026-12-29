@@ -1,8 +1,9 @@
 name: Prepare Release
 
 # Bumps the hand-maintained release version, opens a version bump PR and a
-# release tracking issue. Run this before creating the v* tag: the Release
-# workflow rejects a tag that does not match [workspace.package].version.
+# release tracking issue. Run this before creating the v* tag so the tag and
+# [workspace.package].version agree; release.yml aligns the checked-out tree to
+# the tag on a mismatch (with a warning) rather than blocking the release.
 #
 # Set a RELEASE_BOT_TOKEN secret (PAT with contents, issues and pull-requests
 # write access) so the bump PR triggers pull_request workflows. PRs created

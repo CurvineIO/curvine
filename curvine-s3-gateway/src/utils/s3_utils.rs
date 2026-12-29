@@ -158,22 +158,30 @@ pub fn create_owner_info(file_status: &FileStatus) -> Owner {
     }
 }
 
-/// Fill TTL/Expiration information for HeadObjectResult
+/// Fill TTL/Expiration information for HeadObjectResult.
+///
+/// Curvine expires an object at `mtime + ttl_ms` when `ttl_ms > 0` and
+/// `ttl_action` is `Delete` or `Free`. The result is formatted for the S3
+/// `x-amz-expiration` header (`expiry-date="<HTTP-date>", rule-id="<id>"`).
+/// `Expires` is left to the user-uploaded header because Curvine's TTL is a
+/// lifecycle policy, not an HTTP cache directive.
 pub fn fill_ttl_info(head: &mut HeadObjectResult, file_status: &FileStatus) {
-    if file_status.storage_policy.ttl_ms > 0 {
-        // The TTL is reported through `x-amz-expiration` only. `Expires` must
-        // be an HTTP-date; an RFC 3339 value there makes every cache treat the
-        // object as already stale (RFC 9111 5.3), and the TTL moves with each
-        // read because it is `atime + ttl_ms`.
-        // Set expiration rule info
-        head.expiration = Some(
-            match file_status.storage_policy.ttl_action {
-                TtlAction::Delete => "expiry-date=\"{}\" rule-id=\"ttl-delete\"",
-                TtlAction::Free => "expiry-date=\"{}\" rule-id=\"ttl-free\"",
-                _ => "rule-id=\"no-expiry\"",
-            }
-            .to_string(),
-        );
+    let ttl_ms = file_status.storage_policy.ttl_ms;
+    if ttl_ms <= 0 {
+        return;
+    }
+    let rule_id = match file_status.storage_policy.ttl_action {
+        TtlAction::Delete => "ttl-delete",
+        TtlAction::Free => "ttl-free",
+        TtlAction::None => return,
+    };
+    let Some(expiry_ms) = file_status.mtime.checked_add(ttl_ms) else {
+        return;
+    };
+    if let Some(expiry_date) = format_http_timestamp(expiry_ms) {
+        head.expiration = Some(format!(
+            "expiry-date=\"{expiry_date}\", rule-id=\"{rule_id}\""
+        ));
     }
 }
 
@@ -259,6 +267,7 @@ pub fn object_response_headers(head: &HeadObjectResult) -> Vec<(&'static str, St
         ("content-encoding", head.content_encoding.as_deref()),
         ("content-language", head.content_language.as_deref()),
         ("expires", head.expires.as_deref()),
+        ("x-amz-expiration", head.expiration.as_deref()),
     ]
     .into_iter()
     .filter_map(|(name, value)| value.map(|v| (name, v.to_string())))
@@ -737,6 +746,120 @@ mod metadata_visibility_tests {
         }
         let expected = [("owner".to_string(), "me".to_string())];
         assert_eq!(meta(&status), Some(expected.into()));
+    }
+}
+
+#[cfg(test)]
+mod ttl_expiration_tests {
+    use super::*;
+
+    // 2023-11-14T22:13:20Z; +1h = Tue, 14 Nov 2023 23:13:20 GMT.
+    const MTIME_MS: i64 = 1_700_000_000_000;
+    const ONE_HOUR_MS: i64 = 3_600_000;
+    const EXPECTED_EXPIRY_DATE: &str = "Tue, 14 Nov 2023 23:13:20 GMT";
+
+    fn status_with_ttl(mtime: i64, ttl_ms: i64, ttl_action: TtlAction) -> FileStatus {
+        let mut status = FileStatus {
+            id: 7,
+            mtime,
+            ..Default::default()
+        };
+        status.storage_policy.ttl_ms = ttl_ms;
+        status.storage_policy.ttl_action = ttl_action;
+        status
+    }
+
+    #[test]
+    fn ttl_delete_formats_and_emits_x_amz_expiration() {
+        let status = status_with_ttl(MTIME_MS, ONE_HOUR_MS, TtlAction::Delete);
+        let head = file_status_to_head_object_result(&status, "obj.bin");
+        let expected = format!("expiry-date=\"{EXPECTED_EXPIRY_DATE}\", rule-id=\"ttl-delete\"");
+
+        assert_eq!(head.expiration.as_deref(), Some(expected.as_str()));
+        assert_eq!(head.expires, None);
+
+        let headers = get_response_headers(&head, |_| None).expect("valid headers");
+        assert!(
+            headers
+                .iter()
+                .any(|(name, value)| *name == "x-amz-expiration" && value == &expected),
+            "{headers:?}"
+        );
+    }
+
+    #[test]
+    fn ttl_free_formats_and_emits_x_amz_expiration() {
+        let status = status_with_ttl(MTIME_MS, ONE_HOUR_MS, TtlAction::Free);
+        let head = file_status_to_head_object_result(&status, "obj.bin");
+        let expected = format!("expiry-date=\"{EXPECTED_EXPIRY_DATE}\", rule-id=\"ttl-free\"");
+
+        assert_eq!(head.expiration.as_deref(), Some(expected.as_str()));
+
+        let headers = get_response_headers(&head, |_| None).expect("valid headers");
+        assert!(
+            headers
+                .iter()
+                .any(|(name, value)| *name == "x-amz-expiration" && value == &expected),
+            "{headers:?}"
+        );
+    }
+
+    #[test]
+    fn inactive_ttl_omits_x_amz_expiration() {
+        let cases = [
+            status_with_ttl(MTIME_MS, 0, TtlAction::Delete),
+            status_with_ttl(MTIME_MS, -1, TtlAction::Delete),
+            status_with_ttl(MTIME_MS, ONE_HOUR_MS, TtlAction::None),
+        ];
+        for status in cases {
+            let head = file_status_to_head_object_result(&status, "obj.bin");
+            assert_eq!(head.expiration, None);
+
+            let headers = get_response_headers(&head, |_| None).expect("valid headers");
+            assert!(
+                !headers.iter().any(|(name, _)| *name == "x-amz-expiration"),
+                "{headers:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn overflowing_or_unrepresentable_ttl_omits_x_amz_expiration() {
+        let cases = [
+            status_with_ttl(i64::MAX - 10, 100, TtlAction::Delete),
+            status_with_ttl(MTIME_MS, i64::MAX / 2, TtlAction::Delete),
+        ];
+        for status in cases {
+            let head = file_status_to_head_object_result(&status, "obj.bin");
+            assert_eq!(head.expiration, None);
+        }
+    }
+
+    #[test]
+    fn ttl_expiration_coexists_with_uploaded_expires_header() {
+        let mut status = status_with_ttl(MTIME_MS, ONE_HOUR_MS, TtlAction::Delete);
+        let uploaded_expires = "Wed, 21 Oct 2026 07:28:00 GMT";
+        status
+            .x_attr
+            .insert(XATTR_S3_EXPIRES.to_string(), uploaded_expires.into());
+
+        let head = file_status_to_head_object_result(&status, "obj.bin");
+        let expected_expiration =
+            format!("expiry-date=\"{EXPECTED_EXPIRY_DATE}\", rule-id=\"ttl-delete\"");
+
+        let headers = get_response_headers(&head, |_| None).expect("valid headers");
+        assert!(
+            headers
+                .iter()
+                .any(|(name, value)| *name == "expires" && value == uploaded_expires),
+            "{headers:?}"
+        );
+        assert!(
+            headers
+                .iter()
+                .any(|(name, value)| *name == "x-amz-expiration" && value == &expected_expiration),
+            "{headers:?}"
+        );
     }
 }
 
