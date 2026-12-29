@@ -17,6 +17,8 @@ mod macros;
 
 pub mod client;
 pub mod grpc;
+#[cfg(feature = "transport")]
+pub mod grpc_reactor;
 pub mod handler;
 pub mod message;
 pub mod server;

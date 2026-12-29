@@ -19,42 +19,51 @@ use curvine_net::net::{InetAddr, NodeAddr};
 use curvine_net::retry::TimeBondedRetryBuilder;
 use curvine_proto::{master_service_client::MasterServiceClient, *};
 use curvine_rpc::client::ClusterConnector;
+use curvine_rpc::grpc_reactor::ReactorPool;
 use curvine_rpc::message::{Builder, Message};
-use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use dashmap::DashMap;
 use futures::{stream::FuturesUnordered, StreamExt};
 use std::{
     future::Future,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, Weak,
+        Arc,
     },
     time::Duration,
 };
 use tonic::{transport::Channel, Code, Request, Status};
 
+// Bound the number of large typed call futures on each HTTP/2 connection.
+// Callers beyond this window wait with just their original message, within
+// the attempt deadline. One busy master must not consume another's permits.
+const MAX_ACTIVE_CALLS_PER_CHANNEL: usize = 512;
+
+struct MasterChannel {
+    client: MasterServiceClient<Channel>,
+    slots: tokio::sync::Semaphore,
+}
+
 pub(crate) struct GrpcMasterClient {
     connector: Arc<ClusterConnector>,
     grpc: curvine_rpc::grpc::GrpcConfig,
     transport: curvine_rpc::grpc::TransportConfig,
-    channels: DashMap<InetAddr, Vec<Channel>>,
+    channels: DashMap<InetAddr, Vec<Arc<MasterChannel>>>,
     next_channel: AtomicUsize,
     conn_size: usize,
     retry: TimeBondedRetryBuilder,
     timeout: Duration,
-    rt: Weak<Runtime>,
+    // Lazy so unused clients and legacy ORPC clients start no extra threads.
+    reactor: tokio::sync::OnceCell<ReactorPool>,
+    shards: usize,
 }
 
 impl GrpcMasterClient {
-    pub(crate) fn new(
-        conf: &ClusterConf,
-        rt: Arc<Runtime>,
-        connector: Arc<ClusterConnector>,
-    ) -> FsResult<Self> {
+    pub(crate) fn new(conf: &ClusterConf, connector: Arc<ClusterConnector>) -> FsResult<Self> {
         let client = conf.client_rpc_conf();
         let transport = curvine_rpc::grpc::TransportConfig {
             connect_timeout: Duration::from_millis(client.conn_timeout_ms),
-            request_timeout: Some(Duration::from_millis(client.rpc_timeout_ms)),
+            // attempt_node bounds the entire RPC, including readiness and trailers.
+            request_timeout: None,
             ..Default::default()
         };
         // Validate configured transport and TLS options during client creation.
@@ -69,6 +78,8 @@ impl GrpcMasterClient {
                 .map_err(|error| FsError::common(error.to_string()))?;
         }
         Ok(Self {
+            reactor: tokio::sync::OnceCell::new(),
+            shards: client.conn_size.max(1).min(conf.client.io_threads.max(1)),
             connector,
             grpc: conf.client.grpc.clone(),
             transport,
@@ -77,7 +88,6 @@ impl GrpcMasterClient {
             conn_size: client.conn_size.max(1),
             retry: client.io_retry_builder(),
             timeout: Duration::from_millis(client.rpc_timeout_ms),
-            rt: Arc::downgrade(&rt),
         })
     }
 
@@ -94,24 +104,22 @@ impl GrpcMasterClient {
         let mut last = None;
         let mut retry = self.retry.build();
         let no_retry_budget = self.retry.max_duration().is_zero();
-        if let Some(id) = self.connector.leader_id() {
-            if let Ok(peer) = self.connector.get_addr(id) {
-                let remaining = retry.remaining();
-                if !no_retry_budget && remaining.is_zero() {
-                    return Err(FsError::common("master RPC retry budget exhausted"));
+        if let Some((peer, peer_count)) = self.connector.leader_with_peer_count() {
+            let remaining = retry.remaining();
+            if !no_retry_budget && remaining.is_zero() {
+                return Err(FsError::common("master RPC retry budget exhausted"));
+            }
+            let mut timeout = self.timeout;
+            if !no_retry_budget {
+                timeout = timeout.min(remaining);
+                if peer_count > 1 {
+                    timeout = timeout.min(remaining / 2);
                 }
-                let mut timeout = self.timeout;
-                if !no_retry_budget {
-                    timeout = timeout.min(remaining);
-                    if self.connector.peer_snapshot().len() > 1 {
-                        timeout = timeout.min(remaining / 2);
-                    }
-                }
-                match self.attempt_node(&peer, &msg, timeout).await {
-                    Ok(response) => return Ok(response),
-                    Err((false, error)) => return Err(error),
-                    Err((true, error)) => last = Some(error),
-                }
+            }
+            match self.attempt_node(&peer, &msg, timeout).await {
+                Ok(response) => return Ok(response),
+                Err((false, error)) => return Err(error),
+                Err((true, error)) => last = Some(error),
             }
         }
         self.connector
@@ -217,10 +225,13 @@ impl GrpcMasterClient {
     }
 
     fn next_channel_index(&self) -> usize {
+        if self.conn_size == 1 {
+            return 0;
+        }
         self.next_channel.fetch_add(1, Ordering::Relaxed) % self.conn_size
     }
 
-    async fn channel(&self, peer: &NodeAddr) -> FsResult<Channel> {
+    async fn channel(&self, peer: &NodeAddr) -> FsResult<Arc<MasterChannel>> {
         let index = self.next_channel_index();
         if let Some(pool) = self.channels.get(&peer.addr) {
             return Ok(pool[index].clone());
@@ -233,19 +244,28 @@ impl GrpcMasterClient {
             .transport
             .endpoint(uri, tls.as_ref())
             .map_err(|error| FsError::common(error.to_string()))?;
-        let size = self.conn_size;
-        let pool = self
-            .rt
-            .upgrade()
-            .ok_or_else(|| FsError::common("master client runtime stopped"))?
-            .spawn(async move {
-                (0..size)
-                    .map(|_| endpoint.connect_lazy())
-                    .collect::<Vec<_>>()
-            })
+        let reactor = self
+            .reactor
+            .get_or_try_init(|| ReactorPool::new("master-grpc", self.shards))
             .await
-            .map_err(|error| FsError::common(format!("master channel setup failed: {error}")))?;
-        let pool = self.channels.entry(peer.addr.clone()).or_insert(pool);
+            .map_err(|error| FsError::common(format!("master gRPC reactor: {error}")))?;
+        let pool = self.channels.entry(peer.addr.clone()).or_insert_with(|| {
+            (0..self.conn_size)
+                .map(|index| {
+                    let channel = endpoint
+                        .clone()
+                        .executor(reactor.executor(index))
+                        .connect_lazy();
+                    let client = MasterServiceClient::new(channel)
+                        .max_decoding_message_size(curvine_rpc::grpc::MAX_MASTER_MESSAGE_BYTES)
+                        .max_encoding_message_size(curvine_rpc::grpc::MAX_MASTER_MESSAGE_BYTES);
+                    Arc::new(MasterChannel {
+                        client,
+                        slots: tokio::sync::Semaphore::new(MAX_ACTIVE_CALLS_PER_CHANNEL),
+                    })
+                })
+                .collect()
+        });
         Ok(pool[index].clone())
     }
 
@@ -267,10 +287,13 @@ impl GrpcMasterClient {
         }
         let call = async {
             let channel = self.channel(peer).await.map_err(|error| (true, error))?;
-            let client = MasterServiceClient::new(channel)
-                .max_decoding_message_size(curvine_rpc::grpc::MAX_MASTER_MESSAGE_BYTES)
-                .max_encoding_message_size(curvine_rpc::grpc::MAX_MASTER_MESSAGE_BYTES);
-            match Self::invoke(client, msg).await {
+            let _permit = channel
+                .slots
+                .acquire()
+                .await
+                .map_err(|_| (true, FsError::common("master channel closed")))?;
+            // Allocate the typed dispatch state only once we have a slot.
+            match Box::pin(Self::invoke(channel.client.clone(), msg)).await {
                 Ok(response) => Ok(response),
                 Err(status) => {
                     let transport_retry = status.details().is_empty()
@@ -287,7 +310,7 @@ impl GrpcMasterClient {
                 }
             }
         };
-        match tokio::time::timeout(timeout, call).await {
+        match tokio::time::timeout(timeout.min(self.timeout), call).await {
             Ok(result) => result,
             Err(error) => Err((
                 true,
@@ -378,6 +401,37 @@ impl GrpcMasterClient {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn queued_master_calls_obey_deadlines_and_do_not_block_other_peers() {
+        let rt = Arc::new(curvine_runtime::runtime::AsyncRuntime::single());
+        let conf = ClusterConf::default();
+        let connector = Arc::new(ClusterConnector::with_rt(conf.client_rpc_conf(), rt));
+        let peer = NodeAddr::new(1, "127.0.0.1", 8995);
+        let other = NodeAddr::new(2, "127.0.0.1", 8996);
+        connector.add_node(peer.clone()).unwrap();
+        connector.add_node(other.clone()).unwrap();
+        let client = GrpcMasterClient::new(&conf, connector).unwrap();
+        let channel = client.channel(&peer).await.unwrap();
+        let held = channel
+            .slots
+            .try_acquire_many(MAX_ACTIVE_CALLS_PER_CHANNEL as u32)
+            .unwrap();
+        let request = Builder::new_rpc(RpcCode::GetFilesystemInfo).build();
+        let result = client
+            .attempt_node(&peer, &request, Duration::from_millis(10))
+            .await;
+        assert!(
+            matches!(result, Err((true, FsError::IO(e))) if e.source.kind() == std::io::ErrorKind::TimedOut)
+        );
+        let other_channel = client.channel(&other).await.unwrap();
+        assert!(other_channel.slots.try_acquire().is_ok());
+        drop(held);
+        assert_eq!(
+            channel.slots.available_permits(),
+            MAX_ACTIVE_CALLS_PER_CHANNEL
+        );
+    }
+
     #[test]
     fn round_robin_uses_every_configured_master_connection() {
         let rt = Arc::new(curvine_runtime::runtime::AsyncRuntime::single());
@@ -386,7 +440,8 @@ mod tests {
             conf.client_rpc_conf(),
             rt.clone(),
         ));
-        let mut client = GrpcMasterClient::new(&conf, rt, connector).unwrap();
+        let mut client = GrpcMasterClient::new(&conf, connector).unwrap();
+        assert!(!client.reactor.initialized());
         client.conn_size = 3;
         let indices: Vec<_> = (0..7).map(|_| client.next_channel_index()).collect();
         assert_eq!(indices, [0, 1, 2, 0, 1, 2, 0]);

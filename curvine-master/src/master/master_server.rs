@@ -356,9 +356,16 @@ impl Master {
             } else {
                 1
             };
+            // Each shard has its own I/O driver. Do not start more than
+            // the configured I/O threads or the available CPU parallelism.
+            let shards = service
+                .conf
+                .master
+                .io_threads
+                .min(std::thread::available_parallelism().map_or(1, usize::from));
             let tls = service.conf.master.grpc.server_tls()?;
             let transport = curvine_rpc::grpc::TransportConfig::default();
-            let mut grpc_server = transport
+            let grpc_server = transport
                 .server(tls.as_ref())?
                 .concurrency_limit_per_connection(conn_limit);
             let embedded = self.embedded_transfer.clone();
@@ -373,6 +380,8 @@ impl Master {
             } else {
                 None
             };
+            let reactor =
+                curvine_rpc::grpc_reactor::ReactorPool::new("master-grpc", shards).await?;
             let legacy = if service.conf.master.grpc.dual_port_offset.is_some() {
                 Some(
                     RpcServer::with_rt(
@@ -386,13 +395,14 @@ impl Master {
             } else {
                 None
             };
-            let handler = Arc::new(MasterGrpcHandler::new(service, rt, tracker.clone()));
+            let service = Arc::new(service);
+            let handler = Arc::new(MasterGrpcHandler::new(service.clone(), rt, tracker.clone()));
             let transfer_service = embedded.as_ref().map(|_| {
                 TransferServiceServer::from_arc(handler.clone())
                     .max_decoding_message_size(curvine_rpc::grpc::MAX_MESSAGE_BYTES)
                     .max_encoding_message_size(curvine_rpc::grpc::MAX_MESSAGE_BYTES)
             });
-            let (health, health_service) = curvine_rpc::grpc::health_reporter();
+            let (mut health, health_service) = curvine_rpc::grpc::health_reporter();
             health
                 .set_serving::<MasterServiceServer<MasterGrpcHandler>>()
                 .await;
@@ -402,57 +412,98 @@ impl Master {
                     .set_serving::<TransferServiceServer<MasterGrpcHandler>>()
                     .await;
             }
+            let master_service = MasterServiceServer::from_arc(handler)
+                .max_decoding_message_size(curvine_rpc::grpc::MAX_MASTER_MESSAGE_BYTES)
+                .max_encoding_message_size(curvine_rpc::grpc::MAX_MASTER_MESSAGE_BYTES);
+            // Each router runs on its own shard. Hand over sockets, never
+            // the blocking metadata handlers or their dedicated executors.
+            let mut feeds = Vec::new();
+            let mut served = tokio::task::JoinSet::new();
+            for handle in reactor.handles() {
+                let (feed, mut accepted) = tokio::sync::mpsc::channel::<std::net::TcpStream>(64);
+                feeds.push(feed);
+                let router = grpc_server
+                    .clone()
+                    .add_service(health_service.clone())
+                    .add_optional_service(reflection.clone())
+                    .add_optional_service(transfer_service.clone())
+                    .add_service(master_service.clone());
+                let service = service.clone();
+                served.spawn_on(
+                    async move {
+                        let incoming = async_stream_incoming(&mut accepted, &service, metrics);
+                        // Closing the feed ends `incoming`, which makes tonic stop
+                        // accepting and drain this shard's connections gracefully.
+                        router
+                            .serve_with_incoming_shutdown(
+                                incoming,
+                                futures::future::pending::<()>(),
+                            )
+                            .await
+                    },
+                    handle,
+                );
+            }
             monitor.advance_running();
             tokio::spawn(async move {
-                let shutdown_tracker = tracker.clone();
-                let shutdown_monitor = task_monitor.clone();
-                let incoming = futures::stream::unfold(
-                    (listener, transport),
-                    |(listener, transport)| async move {
-                        let accepted = listener.accept().await.and_then(|(stream, _)| {
+                let accept = async {
+                    let mut next = 0;
+                    loop {
+                        let stream = listener.accept().await.and_then(|(stream, _)| {
                             transport.configure_socket(&stream)?;
-                            Ok(TrackedStream::new(stream, metrics))
+                            stream.into_std()
                         });
-                        Some((accepted, (listener, transport)))
-                    },
-                );
-                let service = MasterServiceServer::from_arc(handler)
-                    .max_decoding_message_size(curvine_rpc::grpc::MAX_MASTER_MESSAGE_BYTES)
-                    .max_encoding_message_size(curvine_rpc::grpc::MAX_MASTER_MESSAGE_BYTES);
-                let shutting_down = embedded.clone();
-                let result = grpc_server
-                    .add_service(health_service)
-                    .add_optional_service(reflection)
-                    .add_optional_service(transfer_service)
-                    .add_service(service)
-                    .serve_with_incoming_shutdown(incoming, async move {
-                        master_shutdown_signal().await;
-                        shutdown_tracker.shutdown();
-                        shutdown_monitor.advance_shutdown();
-                        if let Some(transfer) = shutting_down {
-                            transfer.shutdown();
-                            health
-                                .set_not_serving::<TransferServiceServer<MasterGrpcHandler>>()
-                                .await;
+                        match stream {
+                            Ok(stream) => {
+                                if !hand_off(&feeds, &mut next, stream).await {
+                                    error!("master gRPC reactor stopped accepting connections");
+                                    break;
+                                }
+                            }
+                            Err(error) => log::debug!("master gRPC accept failed: {}", error),
                         }
-                        health
-                            .set_not_serving::<MasterServiceServer<MasterGrpcHandler>>()
-                            .await;
-                    })
-                    .await;
-                if let Err(error) = result {
-                    error!("master gRPC server failed: {}", error);
+                    }
+                };
+                tokio::select! {
+                    _ = accept => {}
+                    _ = master_shutdown_signal() => {}
+                    result = served.join_next() => {
+                        error!("master gRPC reactor exited unexpectedly: {result:?}");
+                    }
                 }
+                tracker.shutdown();
+                task_monitor.advance_shutdown();
+                drop(listener);
+                drop(feeds);
                 if let Some(transfer) = embedded {
                     transfer.shutdown();
+                    health
+                        .set_not_serving::<TransferServiceServer<MasterGrpcHandler>>()
+                        .await;
                 }
-                task_monitor.advance_shutdown();
+                health
+                    .set_not_serving::<MasterServiceServer<MasterGrpcHandler>>()
+                    .await;
+                // End active Health/Watch streams so they do not hold a
+                // connection open indefinitely during graceful shutdown.
+                health.clear_service_status("proto.TransferService").await;
+                health.clear_service_status("proto.MasterService").await;
+                health.clear_service_status("").await;
+                while let Some(finished) = served.join_next().await {
+                    match finished {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => error!("master gRPC server failed: {}", error),
+                        Err(error) => {
+                            error!("master gRPC reactor stopped before draining: {error}")
+                        }
+                    }
+                }
+                drop(reactor);
                 if let Some(legacy) = legacy {
                     if let Err(error) = legacy.stop().await {
                         error!("master ORPC shutdown: {error}");
                     }
                 }
-                tracker.shutdown();
                 tracker.wait_drained().await;
                 task_monitor.advance_stop();
             });
@@ -524,6 +575,42 @@ impl Master {
     }
 }
 
+/// Prefer round-robin placement. Only backpressure the accept loop when
+/// every shard is full. A closed receiver indicates a failed router.
+async fn hand_off<T>(
+    feeds: &[tokio::sync::mpsc::Sender<T>],
+    next: &mut usize,
+    mut item: T,
+) -> bool {
+    use tokio::sync::mpsc::error::TrySendError;
+    for _ in 0..feeds.len() {
+        let feed = &feeds[*next];
+        *next = (*next + 1) % feeds.len();
+        match feed.try_send(item) {
+            Ok(()) => return true,
+            Err(TrySendError::Full(value)) => item = value,
+            Err(TrySendError::Closed(_)) => return false,
+        }
+    }
+    feeds[*next].send(item).await.is_ok()
+}
+
+/// Sockets handed to one reactor shard, registered with that shard's driver.
+fn async_stream_incoming<'a>(
+    accepted: &'a mut tokio::sync::mpsc::Receiver<std::net::TcpStream>,
+    service: &'a MasterService,
+    metrics: &'static MasterMetrics,
+) -> impl futures::Stream<Item = std::io::Result<TrackedStream>> + 'a {
+    futures::stream::poll_fn(move |cx| {
+        accepted.poll_recv(cx).map(|stream| {
+            stream.map(|stream| {
+                tokio::net::TcpStream::from_std(stream)
+                    .map(|stream| TrackedStream::new(stream, service, metrics))
+            })
+        })
+    })
+}
+
 async fn master_shutdown_signal() {
     #[cfg(target_os = "linux")]
     {
@@ -567,6 +654,27 @@ mod tests {
             Utils::rand_str(6)
         ));
         conf
+    }
+
+    #[tokio::test]
+    async fn grpc_handoff_skips_a_full_reactor() {
+        let (first, mut a) = tokio::sync::mpsc::channel(1);
+        let (second, mut b) = tokio::sync::mpsc::channel(1);
+        let feeds = [first, second];
+        let mut next = 0;
+        feeds[0].try_send(1).unwrap();
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            super::hand_off(&feeds, &mut next, 2)
+        )
+        .await
+        .unwrap());
+        assert_eq!(a.try_recv(), Ok(1));
+        assert_eq!(b.try_recv(), Ok(2));
+        assert!(super::hand_off(&feeds, &mut next, 3).await);
+        assert_eq!(a.try_recv(), Ok(3));
+        drop(b);
+        assert!(!super::hand_off(&feeds, &mut next, 4).await);
     }
 
     #[test]

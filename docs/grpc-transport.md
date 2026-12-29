@@ -34,6 +34,22 @@ Reads and writes use the upstream ORPC buffering settings. Remove
 created for the earlier full gRPC prototype. Block stream lifecycle requests
 use the same ORPC connection as their data.
 
+## Master connection scheduling
+
+Each master gRPC connection runs its HTTP/2 driver and stream tasks on one
+dedicated I/O thread. The master shares these threads across connections
+and starts up to `master.io_threads`, capped by the CPU parallelism available
+to the process. Blocking metadata and heartbeat work still uses the existing
+worker pools. The connection and global request limits apply as before.
+
+The native client starts its transport threads on the first master gRPC
+call. A client context uses up to the smaller of `client.io_threads` and
+`client.master_conn_pool_size` threads, shared across master addresses.
+Legacy-only clients start none. Allow for these additional threads when
+setting process limits. Each pooled connection admits up to 512 active
+master calls. Additional calls wait on that connection and the wait counts
+toward the RPC deadline.
+
 ## Rolling upgrade and rollback
 
 The wire protocol is selected explicitly. A gRPC client talking directly to an old ORPC endpoint fails its handshake. An old client needs an ORPC listener. During the rollout an upgraded server can serve both clients against the same metadata, session state and retry cache. A connection or authentication failure never switches a mutation to a different transport.

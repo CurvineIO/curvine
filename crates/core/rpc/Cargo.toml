@@ -28,6 +28,7 @@ tonic = { version = "0.14.9", default-features = false, features = ["codegen"] }
 tonic-health = { version = "0.14.9", optional = true }
 tonic-reflection = { version = "0.14.9", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
+hyper = { workspace = true, optional = true }
 
 [dev-dependencies]
 curvine-test-tls = { workspace = true }
@@ -38,7 +39,7 @@ tokio = { workspace = true, features = ["test-util"] }
 
 [features]
 default = []
-transport = ["tonic/transport", "tonic/router", "tonic/tls-ring", "dep:tonic-health", "dep:tonic-reflection", "dep:rustls"]
+transport = ["tonic/transport", "tonic/router", "tonic/tls-ring", "dep:tonic-health", "dep:tonic-reflection", "dep:rustls", "dep:hyper"]
 
 [[test]]
 name = "grpc_tls"

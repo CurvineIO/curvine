@@ -164,7 +164,7 @@ impl FsContext {
             connector.add_node(node)?;
         }
         let grpc_master =
-            super::grpc_master_client::GrpcMasterClient::new(&conf, rt, connector.clone())?;
+            super::grpc_master_client::GrpcMasterClient::new(&conf, connector.clone())?;
 
         let os_cache = CacheManager::new(
             conf.client.enable_read_ahead,

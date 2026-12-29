@@ -137,6 +137,13 @@ impl ClusterConnector {
         Ok(())
     }
 
+    /// Snapshot the leader and peer count together for the initial RPC deadline.
+    pub fn leader_with_peer_count(&self) -> Option<(Arc<NodeAddr>, usize)> {
+        let membership = self.membership.read().unwrap();
+        let leader = membership.peers.get(&membership.leader_id)?;
+        Some((leader.clone(), membership.peers.len()))
+    }
+
     /// Return the current membership in stable ID order.
     pub fn peer_snapshot(&self) -> Vec<NodeAddr> {
         let membership = self.membership.read().unwrap();
@@ -731,6 +738,9 @@ mod tests {
         let initial = vec![peer(2, "master-2", 9020), peer(1, "master-1", 9010)];
         connector.reconcile_nodes(initial.clone()).unwrap();
         connector.change_leader(1);
+        let (leader, count) = connector.leader_with_peer_count().unwrap();
+        assert_eq!(*leader, initial[1]);
+        assert_eq!(count, 2);
 
         assert_eq!(connector.leader_id(), Some(1));
         assert_eq!(
@@ -750,6 +760,7 @@ mod tests {
             ])
             .unwrap();
         assert_eq!(connector.leader_id(), None);
+        assert!(connector.leader_with_peer_count().is_none());
         assert_eq!(
             connector.peer_snapshot(),
             vec![peer(1, "master-1-new", 9110), peer(3, "master-3", 9030)]

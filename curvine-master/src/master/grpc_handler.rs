@@ -20,7 +20,7 @@ use curvine_net::net::ConnState;
 use curvine_proto::{master_service_server::MasterService as GrpcService, *};
 use curvine_rpc::{
     handler::{HandlerService, MessageHandler},
-    message::{Builder, FOLLOWER_READ_SEQ_ID, WORKER_MIRROR_SEQ_ID},
+    message::{Builder, RequestStatus, FOLLOWER_READ_SEQ_ID, WORKER_MIRROR_SEQ_ID},
 };
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use prost::Message as ProtoMessage;
@@ -28,30 +28,31 @@ use std::{
     fmt::Debug,
     io,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     task::{Context, Poll},
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
-use tonic::transport::server::{Connected, TcpConnectInfo};
+use tonic::transport::server::Connected;
 use tonic::{Request, Response, Status};
 
 /// Typed gRPC front end for the existing master dispatch and leadership gate.
 pub(crate) struct MasterGrpcHandler {
-    service: MasterService,
+    service: Arc<MasterService>,
     rt: Arc<Runtime>,
     tracker: RequestTracker,
 }
 
-#[derive(Default)]
-struct TrackerState {
-    closing: bool,
-    active: usize,
-}
+const CLOSING_BIT: usize = 1 << (usize::BITS - 1);
+const ACTIVE_MASK: usize = !CLOSING_BIT;
+
 #[derive(Default)]
 struct TrackerInner {
-    state: Mutex<TrackerState>,
+    state: AtomicUsize,
     drained: Notify,
 }
 #[derive(Default, Clone)]
@@ -59,35 +60,41 @@ pub(crate) struct RequestTracker(Arc<TrackerInner>);
 struct RequestGuard(RequestTracker);
 impl Drop for RequestGuard {
     fn drop(&mut self) {
-        let mut state = self.0 .0.state.lock().expect("master tracker poisoned");
-        state.active -= 1;
-        if state.active == 0 {
+        let prev = self.0 .0.state.fetch_sub(1, Ordering::AcqRel);
+        // Only the final request during shutdown has a drain waiter.
+        if prev == (CLOSING_BIT | 1) {
             self.0 .0.drained.notify_waiters();
         }
     }
 }
 impl RequestTracker {
     fn register(&self) -> Option<RequestGuard> {
-        let mut state = self.0.state.lock().expect("master tracker poisoned");
-        if state.closing {
-            return None;
+        let mut current = self.0.state.load(Ordering::Acquire);
+        loop {
+            if (current & CLOSING_BIT) != 0 {
+                return None;
+            }
+            match self.0.state.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(RequestGuard(self.clone())),
+                Err(next) => current = next,
+            }
         }
-        state.active += 1;
-        Some(RequestGuard(self.clone()))
     }
     pub(crate) fn shutdown(&self) {
-        self.0
-            .state
-            .lock()
-            .expect("master tracker poisoned")
-            .closing = true;
+        self.0.state.fetch_or(CLOSING_BIT, Ordering::AcqRel);
     }
+    /// Called after shutdown has closed admission.
     pub(crate) async fn wait_drained(&self) {
         loop {
             let notified = self.0.drained.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.0.state.lock().expect("master tracker poisoned").active == 0 {
+            if (self.0.state.load(Ordering::Acquire) & ACTIVE_MASK) == 0 {
                 return;
             }
             notified.await;
@@ -98,12 +105,26 @@ impl RequestTracker {
 /// Counts a gRPC connection once for its entire HTTP/2 lifetime.
 pub(crate) struct TrackedStream {
     stream: TcpStream,
+    handler: Arc<super::MasterHandler>,
     metrics: &'static MasterMetrics,
 }
 impl TrackedStream {
-    pub(crate) fn new(stream: TcpStream, metrics: &'static MasterMetrics) -> Self {
+    pub(crate) fn new(
+        stream: TcpStream,
+        service: &MasterService,
+        metrics: &'static MasterMetrics,
+    ) -> Self {
+        let peer = stream
+            .peer_addr()
+            .ok()
+            .map(|address| ConnState::new(address.into(), Default::default()));
+        let handler = Arc::new(service.grpc_message_handler(peer));
         metrics.active_connections.inc();
-        Self { stream, metrics }
+        Self {
+            stream,
+            handler,
+            metrics,
+        }
     }
 }
 impl Drop for TrackedStream {
@@ -112,9 +133,9 @@ impl Drop for TrackedStream {
     }
 }
 impl Connected for TrackedStream {
-    type ConnectInfo = TcpConnectInfo;
+    type ConnectInfo = Arc<super::MasterHandler>;
     fn connect_info(&self) -> Self::ConnectInfo {
-        self.stream.connect_info()
+        self.handler.clone()
     }
 }
 impl AsyncRead for TrackedStream {
@@ -134,6 +155,18 @@ impl AsyncWrite for TrackedStream {
     ) -> Poll<io::Result<usize>> {
         Pin::new(&mut self.stream).poll_write(cx, buf)
     }
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+    }
+
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.stream).poll_flush(cx)
     }
@@ -143,7 +176,11 @@ impl AsyncWrite for TrackedStream {
 }
 
 impl MasterGrpcHandler {
-    pub(crate) fn new(service: MasterService, rt: Arc<Runtime>, tracker: RequestTracker) -> Self {
+    pub(crate) fn new(
+        service: Arc<MasterService>,
+        rt: Arc<Runtime>,
+        tracker: RequestTracker,
+    ) -> Self {
         Self {
             service,
             rt,
@@ -151,27 +188,45 @@ impl MasterGrpcHandler {
         }
     }
 
+    // Tonic inserts the connection info for both plaintext and TLS. Unit
+    // tests and servers built directly on a TCP listener may lack it.
+    fn handler_for<Q>(&self, request: &mut Request<Q>) -> Arc<super::MasterHandler> {
+        request
+            .extensions_mut()
+            .remove::<Arc<super::MasterHandler>>()
+            .unwrap_or_else(|| {
+                let peer = request
+                    .remote_addr()
+                    .map(|address| ConnState::new(address.into(), Default::default()));
+                Arc::new(self.service.grpc_message_handler(peer))
+            })
+    }
+
     // This adapter implements tonic's Status-returning service contract.
     #[allow(clippy::result_large_err)]
     async fn dispatch<Q, R>(
         &self,
         code: RpcCode,
-        request: Request<Q>,
+        mut request: Request<Q>,
     ) -> Result<Response<R>, Status>
     where
         Q: ProtoMessage + Debug + Send + 'static,
         R: ProtoMessage + Default + Send + 'static,
     {
-        let mut builder = Builder::new_rpc(code);
         // TransferService uses its own submission and attempt IDs. Its clients may
         // omit transport metadata, just as they can on a standalone transfer server.
-        if !super::MasterHandler::is_transfer_rpc(code)
+        let builder = if !super::MasterHandler::is_transfer_rpc(code)
             || request
                 .metadata()
                 .contains_key(curvine_rpc::grpc::REQUEST_ID_METADATA)
         {
-            builder = builder.req_id(curvine_rpc::grpc::request_id(&request)?);
-        }
+            Builder::new()
+                .code(code)
+                .request(RequestStatus::Rpc)
+                .req_id(curvine_rpc::grpc::request_id(&request)?)
+        } else {
+            Builder::new_rpc(code)
+        };
         let mode = curvine_rpc::grpc::request_mode(&request)?;
         if (mode == FOLLOWER_READ_SEQ_ID && !(code.is_follower_read() || code == RpcCode::OpenFile))
             || (mode == WORKER_MIRROR_SEQ_ID
@@ -185,15 +240,12 @@ impl MasterGrpcHandler {
             .tracker
             .register()
             .ok_or_else(|| Status::unavailable("master is shutting down"))?;
-        let peer = request
-            .remote_addr()
-            .map(|address| ConnState::new(address.into(), Default::default()));
+        let handler = self.handler_for(&mut request);
         let mut message = builder
             .seq_id(mode)
             .proto_header(request.into_inner())
             .build();
         message.set_time();
-        let handler = Arc::new(self.service.grpc_message_handler(peer));
         let permit = self
             .service
             .get_limit()

@@ -45,6 +45,7 @@ fn main() {
     let proto_paths = proto_files.map(|name| proto_dir.join(name));
     tonic_prost_build::configure()
         .build_transport(false)
+        .codec_path("crate::ControlCodec")
         .out_dir(&output)
         .file_descriptor_set_path(PathBuf::from(&output).join("descriptor.bin"))
         .compile_with_config(build, &proto_paths, &[proto_dir])

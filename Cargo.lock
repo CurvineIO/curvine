@@ -2826,6 +2826,7 @@ dependencies = [
  "curvine-sys",
  "curvine-test-tls",
  "futures",
+ "hyper 1.13.1",
  "log",
  "num_enum",
  "once_cell",

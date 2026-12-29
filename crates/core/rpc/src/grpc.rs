@@ -251,7 +251,7 @@ pub fn set_request_id<T>(request: &mut Request<T>, id: i64) {
     // An ASCII decimal representation of an i64 is always valid metadata.
     request
         .metadata_mut()
-        .insert(REQUEST_ID_METADATA, id.to_string().parse().unwrap());
+        .insert(REQUEST_ID_METADATA, id.into());
 }
 
 /// Preserve control-plane routing markers when converting from an internal RPC
