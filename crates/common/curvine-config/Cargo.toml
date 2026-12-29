@@ -24,7 +24,6 @@ toml = { workspace = true }
 clap = { workspace = true }
 log = { workspace = true }
 if-addrs = { workspace = true }
-regex = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
