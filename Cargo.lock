@@ -2276,7 +2276,6 @@ dependencies = [
  "curvine-sys",
  "if-addrs",
  "log",
- "regex",
  "serde",
  "serde_json",
  "toml",
