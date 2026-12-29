@@ -22,6 +22,7 @@ use std::fs;
 use std::fs::{Metadata, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::time::SystemTime;
 
 #[cfg(target_os = "linux")]
 use std::os::unix::io::{AsRawFd, RawFd};
@@ -207,6 +208,12 @@ impl LocalFile {
         Ok(())
     }
 
+    /// Push data and metadata (including mtime) to stable storage.
+    pub fn sync_all(&mut self) -> IOResult<()> {
+        try_err!(self.inner.sync_all());
+        Ok(())
+    }
+
     pub fn read_all(&mut self, buf: &mut [u8]) -> IOResult<()> {
         try_err!(self.inner.read_exact(buf));
         self.pos += buf.len() as i64;
@@ -384,6 +391,11 @@ impl LocalFile {
 
     pub fn metadata(&self) -> IOResult<Metadata> {
         Ok(self.inner.metadata()?)
+    }
+
+    pub fn set_modified(&self, time: SystemTime) -> IOResult<()> {
+        self.inner.set_modified(time)?;
+        Ok(())
     }
 }
 

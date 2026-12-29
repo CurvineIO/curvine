@@ -17,7 +17,7 @@ use curvine_client_core::file::{FsContext, FsReader};
 use curvine_core_error::err_box;
 use curvine_error::FsError;
 use curvine_error::FsResult;
-use curvine_fs_api::{FileSystem, Path, Reader, UfsReadSource};
+use curvine_fs_api::{Path, Reader, UfsReadSource};
 use curvine_io::DataSlice;
 use curvine_model::{FileBlocks, FileStatus};
 use log::warn;
@@ -92,7 +92,10 @@ impl FallbackFsReader {
     /// Returns an error if UFS data cannot be trusted (modified externally or never flushed).
     async fn validate_ufs_consistency(&self) -> FsResult<()> {
         let cv_status = self.cv_reader.status();
-        let ufs_status = self.ufs_fs.get_status(&self.ufs_path).await?;
+        let ufs_status = self
+            .ufs_fs
+            .get_status_hinted(&self.ufs_path, cv_status.is_dir)
+            .await?;
 
         if !cv_status.ufs_valid(&ufs_status) {
             return err_box!(
