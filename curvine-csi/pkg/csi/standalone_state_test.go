@@ -21,6 +21,9 @@ import (
 	"sync/atomic"
 	"testing"
 
+	csipb "github.com/container-storage-interface/spec/lib/go/csi"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -146,5 +149,101 @@ func TestSaveStateRetriesOnConflict(t *testing.T) {
 	}
 	if cm.Data["state.json"] == "" {
 		t.Fatal("state.json is empty after retried save")
+	}
+}
+
+func TestStandaloneStageAndPublishMatchNormalizedFSPath(t *testing.T) {
+	ctx := context.Background()
+	cs := fake.NewSimpleClientset()
+	cs.PrependReactor("create", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		pod := action.(k8stesting.CreateAction).GetObject().(*corev1.Pod).DeepCopy()
+		pod.Status.Phase = corev1.PodRunning
+		pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+		if err := cs.Tracker().Add(pod); err != nil {
+			return true, nil, err
+		}
+		return true, pod, nil
+	})
+
+	m := NewStandaloneManager(cs, "curvine", "node-1", "test-image", "sa").(*standaloneMountManagerImpl)
+	m.hostMountBaseDir = t.TempDir()
+	m.mountReady = func(context.Context, string) error { return nil }
+	m.mountCleanup = &mountCleanup{readInfo: func() ([]byte, error) { return []byte(rootMountInfo), nil }}
+
+	n := &nodeServiceStandalone{
+		nodeID:            "node-1",
+		standaloneManager: m,
+		k8sClient:         &K8sClient{clientset: cs, namespace: "curvine"},
+	}
+
+	masterAddrs := "m1:8995"
+	rawFSPath := "/data/"
+	normalizedFSPath := "/data"
+	volumeID := GenerateVolumeHandle(masterAddrs, rawFSPath, "pvc-1")
+
+	_, err := n.NodeStageVolume(ctx, &csipb.NodeStageVolumeRequest{
+		VolumeId:          volumeID,
+		StagingTargetPath: "/stage/pvc-1",
+		VolumeCapability:  &csipb.VolumeCapability{},
+		VolumeContext: map[string]string{
+			"master-addrs": masterAddrs,
+			"fs-path":      rawFSPath,
+			"curvine-path": "/data/pvc-1",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NodeStageVolume() error = %v", err)
+	}
+
+	canonicalKey := GenerateMountKeyWithFuseParams(masterAddrs, normalizedFSPath, nil)
+	gotKey, found := m.FindMountKeyByVolumeID(volumeID)
+	if !found {
+		t.Fatal("staged volume was not recorded in standalone state")
+	}
+	if gotKey != canonicalKey {
+		t.Fatalf("staged mountKey = %q, want canonical %q", gotKey, canonicalKey)
+	}
+
+	_, release, err := m.AcquirePublishVolume(ctx, &StandaloneOptions{
+		ClusterID:   GenerateClusterID(masterAddrs),
+		MountKey:    canonicalKey,
+		MasterAddrs: masterAddrs,
+		FSPath:      normalizedFSPath,
+		NodeName:    "node-1",
+		Namespace:   "curvine",
+	}, volumeID)
+	if err != nil {
+		t.Fatalf("AcquirePublishVolume with normalized fs-path failed: %v", err)
+	}
+	release()
+}
+
+func TestStandaloneNodeStageRejectsInvalidFSPath(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	cs.PrependReactor("create", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, fmt.Errorf("unexpected pod creation for invalid fs-path")
+	})
+	m := newStateTestManager()
+	m.client = cs
+	n := &nodeServiceStandalone{
+		nodeID:            "node-1",
+		standaloneManager: m,
+		k8sClient:         &K8sClient{clientset: cs, namespace: "curvine"},
+	}
+
+	_, err := n.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
+		VolumeId:          GenerateVolumeHandle("m1:8995", "/data", "pvc-bad"),
+		StagingTargetPath: "/stage/pvc-bad",
+		VolumeCapability:  &csipb.VolumeCapability{},
+		VolumeContext: map[string]string{
+			"master-addrs": "m1:8995",
+			"fs-path":      "/data/../etc",
+		},
+	})
+	if err == nil {
+		t.Fatal("expected InvalidArgument for traversal fs-path")
+	}
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("status code = %v, want InvalidArgument (err=%v)", status.Code(err), err)
 	}
 }
