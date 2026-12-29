@@ -14,6 +14,7 @@
 
 //! Positional reads of a local file on a Compio shard's ring.
 
+use super::compio_splice::page_size;
 use bytes::BytesMut;
 use compio::buf::{BufResult, IntoInner, IoBuf, IoBufMut};
 use compio::driver::op::{BufResultExt, ReadAt, Splice, SpliceFlags};
@@ -23,7 +24,7 @@ use curvine_io::{IOError, IOResult};
 use std::cell::Cell;
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 
 thread_local!(static READS_IN_FLIGHT: Cell<usize> = const { Cell::new(0) });
 
@@ -53,6 +54,26 @@ impl AsFd for ReadFd {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.0.as_fd()
     }
+}
+
+/// `cachestat`, Linux 6.5. `libc` does not name it for every target, and the
+/// number is the same on x86_64 and aarch64.
+const SYS_CACHESTAT: libc::c_long = 451;
+
+#[repr(C)]
+struct CachestatRange {
+    off: u64,
+    len: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Cachestat {
+    nr_cache: u64,
+    nr_dirty: u64,
+    nr_writeback: u64,
+    nr_evicted: u64,
+    nr_recently_evicted: u64,
 }
 
 /// A file read at explicit offsets. Its cursor is neither used nor moved, so
@@ -103,6 +124,56 @@ impl CompioLocalFile {
     ) -> io::Result<usize> {
         let splice = self.splice_op(pipe, offset, len)?;
         compio::runtime::submit(splice).await.0
+    }
+
+    /// Whether the page cache holds all of the `len` bytes at `offset`. `false`
+    /// if the kernel cannot tell: before Linux 6.5, and for a file whose pages
+    /// it does not see, such as one on overlayfs.
+    ///
+    /// A page that is held may still be loading, and may be dropped at any time.
+    pub(super) fn is_cached(&self, offset: u64, len: usize) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let range = CachestatRange {
+            off: offset,
+            len: len as u64,
+        };
+        let mut stat = Cachestat::default();
+        // SAFETY: the kernel reads `range` and writes `stat`, which have the
+        // layouts it expects.
+        let result = unsafe {
+            libc::syscall(
+                SYS_CACHESTAT,
+                self.fd.as_fd().as_raw_fd(),
+                &range,
+                &mut stat,
+                0 as libc::c_uint,
+            )
+        };
+        let page = page_size() as u64;
+        let pages = offset.saturating_add(len as u64 - 1) / page - offset / page + 1;
+        result == 0 && stat.nr_cache == pages
+    }
+
+    /// [`Self::splice_to`] with a direct call on this thread. It waits for the
+    /// disk where a page is not cached, and so do the other connections of the
+    /// shard: only call it for a range that [`Self::is_cached`].
+    pub(super) fn splice_now(&self, pipe: &File, offset: u64, len: usize) -> io::Result<usize> {
+        let mut offset = i64::try_from(offset).map_err(|_| io::ErrorKind::InvalidInput)?;
+        // SAFETY: both descriptors are open for the call, which reads and moves
+        // on `offset`.
+        let moved = unsafe {
+            libc::splice(
+                self.fd.as_fd().as_raw_fd(),
+                &mut offset,
+                pipe.as_raw_fd(),
+                std::ptr::null_mut(),
+                len,
+                libc::SPLICE_F_NONBLOCK,
+            )
+        };
+        usize::try_from(moved).map_err(|_| io::Error::last_os_error())
     }
 
     /// The operation of [`Self::splice_to`], for a caller that submits it.

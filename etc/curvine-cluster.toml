@@ -335,6 +335,11 @@ log = { level = "info", log_dir = "logs", file_name = "worker.log" }
 # Submit both splices of such a read as one linked io_uring pair. Needs
 # splice_read, and Linux support for IOSQE_IO_LINK.
 # linked_splice_read = false
+# Splice reads whose range is in the page cache with direct system calls, which
+# saves a hand-off to a kernel thread. Needs splice_read, Linux 6.5 and a
+# filesystem other than overlayfs. A page dropped just after the check makes
+# the shard wait for the disk, and all its connections with it.
+# cached_splice_read = false
 
 # Customer service configuration.
 # [job.adaptive_concurrency]

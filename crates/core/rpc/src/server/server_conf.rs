@@ -97,8 +97,15 @@ impl ServerConf {
     pub fn validate(&self) -> IOResult<()> {
         self.network_backend.validate()?;
         match self.network_backend {
-            NetworkBackend::Tokio if self.compio.splice_read || self.compio.linked_splice_read => {
-                err_box!("compio.splice_read and compio.linked_splice_read need network_backend = \"compio\"")
+            NetworkBackend::Tokio
+                if self.compio.splice_read
+                    || self.compio.linked_splice_read
+                    || self.compio.cached_splice_read =>
+            {
+                err_box!(
+                    "compio.splice_read, compio.linked_splice_read and compio.cached_splice_read \
+                     need network_backend = \"compio\""
+                )
             }
             NetworkBackend::Tokio => Ok(()),
             NetworkBackend::Compio => self.validate_compio(),
@@ -188,6 +195,10 @@ mod tests {
         conf.compio.linked_splice_read = true;
         let error = conf.validate().unwrap_err().to_string();
         assert!(error.contains("compio.linked_splice_read"), "{error}");
+        conf.compio.linked_splice_read = false;
+        conf.compio.cached_splice_read = true;
+        let error = conf.validate().unwrap_err().to_string();
+        assert!(error.contains("compio.cached_splice_read"), "{error}");
         conf.compio.splice_read = true;
 
         // Independent of the splice of the Tokio path.
