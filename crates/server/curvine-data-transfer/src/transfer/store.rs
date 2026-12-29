@@ -552,6 +552,9 @@ pub struct StaleTaskDeferral {
     pub progress: TransferProgress,
     pub stale_deadline_at: i64,
     pub now_ms: i64,
+    pub observed_updated_at: i64,
+    pub observed_last_report_at: i64,
+    pub observed_stale_deadline_at: i64,
 }
 
 pub struct TransferRequeueUpdate {
