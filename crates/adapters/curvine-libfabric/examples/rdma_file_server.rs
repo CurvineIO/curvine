@@ -23,21 +23,31 @@
 //! Control protocol (one line per message):
 //! * client: `PUT <path> <size>` / `GET <path>`
 //! * server: `OK <file_len> <ep_addr_hex> <region_addr> <region_key> <region_len> <slots> <chunk>`
-//! * PUT: client `CHUNK <seq> <slot> <len> <crc32c>` → server `ACK <slot>`
-//! * GET: client `REQ <seq> <slot> <len>` → server `READY <seq> <slot> <len> <crc32c>`
+//!   where the region fields grant the first PUT chunk and are zero for GET or
+//!   an empty PUT
+//! * PUT: client `CHUNK <seq> <slot> <len> <crc32c>` → server
+//!   `ACK <slot> <next_region_addr> <next_region_key> <next_region_len>`
+//! * GET: client `REQ <seq> <slot> <len>` → server
+//!   `READY <seq> <slot> <len> <crc32c> <region_addr> <region_key> <region_len>`
 //!   then client `DONE <slot>`
 //! * finish: client `DONE` (PUT) or `FINISH` (GET) → server `OK <file_len>`
+//!
+//! Each PUT chunk and GET chunk uses a fresh memory registration scoped to the
+//! active slot. PUT registrations grant remote write only and are revoked before
+//! local CRC/file work; GET registrations grant remote read only and are
+//! revoked before the slot is reused.
 
 #[path = "common/mod.rs"]
 mod common;
 
 use common::{
-    chunk_len, hex_encode, sanitize_message, total_chunks, BufferPtr, ControlReader, RootDir,
-    SlotPtr, StagedFile, RDMA_CHUNK_SIZE, RDMA_RING_SLOTS,
+    chunk_len, hex_encode, sanitize_message, total_chunks, BufferPtr, ConnectionGuard,
+    ControlReader, RegisteredBuffer, RootDir, SlotPtr, StagedFile, RDMA_CHUNK_SIZE,
+    RDMA_RING_SLOTS,
 };
 use crc32c::crc32c;
 use curvine_libfabric::{LibfabricDomain, LibfabricEndpoint};
-use curvine_rdma::{Access, AlignedBuffer, RdmaEndpoint};
+use curvine_rdma::{Access, MemoryRegion, RdmaEndpoint};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::unix::fs::FileExt;
@@ -47,6 +57,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
 const TX_DEPTH: usize = 64;
@@ -55,6 +66,8 @@ const HANDSHAKE_TIMEOUT_MS: u64 = 30_000;
 const POLL_INTERVAL: Duration = Duration::from_micros(100);
 const PUT_RETRY_DELAY: Duration = Duration::from_millis(1);
 const PUT_ARRIVAL_TIMEOUT_MS: u64 = 30_000;
+const MAX_CONCURRENT_CONNECTIONS: usize = 8;
+const ACTIVE_SLOT: usize = 0;
 
 type SResult<T> = Result<T, String>;
 
@@ -67,6 +80,32 @@ fn parse_arg(args: &[String], flag: &str) -> Result<String, String> {
         .position(|arg| arg == flag)
         .and_then(|index| args.get(index + 1).cloned())
         .ok_or_else(|| format!("missing required argument {flag}"))
+}
+
+fn put_access() -> SResult<Access> {
+    Access::from_bits(Access::REMOTE_WRITE).map_err(err_str)
+}
+
+fn get_access() -> SResult<Access> {
+    Access::from_bits(Access::REMOTE_READ).map_err(err_str)
+}
+
+fn register_put_grant(
+    conn: &mut ConnectionGuard,
+    slot_base: &BufferPtr,
+    file_size: u64,
+    seq: u64,
+) -> SResult<MemoryRegion> {
+    let len = chunk_len(file_size, seq, RDMA_CHUNK_SIZE);
+    let mut slot = slot_base.slot(ACTIVE_SLOT * RDMA_CHUNK_SIZE, len);
+    conn.register(slot.as_mut_slice(), put_access()?)
+}
+
+fn put_ack(slot: usize, grant: Option<&MemoryRegion>) -> String {
+    match grant {
+        Some(region) => format!("ACK {slot} {} {} {}\n", region.addr, region.key, region.len),
+        None => format!("ACK {slot} 0 0 0\n"),
+    }
 }
 
 async fn send_line<W: AsyncWrite + Unpin>(writer: &mut W, line: &str) -> SResult<()> {
@@ -93,7 +132,8 @@ async fn verify_put_chunk(
     let deadline = Instant::now() + Duration::from_millis(PUT_ARRIVAL_TIMEOUT_MS);
     let mut completions = Vec::new();
     loop {
-        let actual = tokio::task::spawn_blocking(move || crc32c(data.as_slice()))
+        let snapshot = data.clone();
+        let actual = tokio::task::spawn_blocking(move || crc32c(snapshot.as_slice()))
             .await
             .map_err(err_str)?;
         if actual == expected_crc {
@@ -106,6 +146,9 @@ async fn verify_put_chunk(
         }
         completions.clear();
         ep.poll_completions(&mut completions).map_err(err_str)?;
+        for completion in completions.drain(..) {
+            completion.result.map_err(err_str)?;
+        }
         tokio::time::sleep(PUT_RETRY_DELAY).await;
     }
 }
@@ -151,9 +194,10 @@ struct PutWriteResult {
 async fn serve_put<R, W>(
     control: &mut ControlReader<R>,
     writer: &mut W,
-    ep: &mut LibfabricEndpoint,
+    conn: &mut ConnectionGuard,
     staged: &mut StagedFile,
     slot_base: BufferPtr,
+    initial_grant: Option<MemoryRegion>,
     file_size: u64,
 ) -> SResult<()>
 where
@@ -183,6 +227,7 @@ where
     let mut next_seq = 0u64;
     let mut pending_writes = 0usize;
     let mut slot_in_use = [false; RDMA_RING_SLOTS];
+    let mut active_grant = initial_grant;
     let mut done_received = false;
     let mut outbox = String::new();
 
@@ -200,7 +245,21 @@ where
             }
             slot_in_use[result.slot] = false;
             match result.outcome {
-                Ok(()) => outbox.push_str(&format!("ACK {}\n", result.slot)),
+                Ok(()) => {
+                    if pending_writes != 0 || active_grant.is_some() {
+                        break 'serve Err("cannot grant slot while writes are active".to_string());
+                    }
+                    let next_grant = if next_seq < chunks {
+                        match register_put_grant(conn, &slot_base, file_size, next_seq) {
+                            Ok(region) => Some(region),
+                            Err(err) => break 'serve Err(err),
+                        }
+                    } else {
+                        None
+                    };
+                    outbox.push_str(&put_ack(result.slot, next_grant.as_ref()));
+                    active_grant = next_grant;
+                }
                 Err(message) => {
                     break 'serve Err(format!("chunk {} write failed: {message}", result.seq))
                 }
@@ -216,7 +275,7 @@ where
         }
 
         completions.clear();
-        if let Err(err) = ep.poll_completions(&mut completions) {
+        if let Err(err) = conn.ep_mut().poll_completions(&mut completions) {
             break 'serve Err(err_str(err));
         }
 
@@ -253,6 +312,11 @@ where
                         if slot >= RDMA_RING_SLOTS {
                             break 'serve Err(format!("invalid slot: {slot}"));
                         }
+                        if slot != ACTIVE_SLOT {
+                            break 'serve Err(format!(
+                                "invalid slot: {slot} (expected {ACTIVE_SLOT})"
+                            ));
+                        }
                         if slot_in_use[slot] {
                             break 'serve Err(format!("slot {slot} is already in use"));
                         }
@@ -262,11 +326,17 @@ where
                                 "invalid chunk length for seq {seq}: expected {expected_len}, got {len}"
                             ));
                         }
+                        let region = match active_grant.take() {
+                            Some(region) => region,
+                            None => break 'serve Err(format!("chunk {seq} arrived without a grant")),
+                        };
+                        if let Err(err) = conn.deregister(&region) {
+                            break 'serve Err(err);
+                        }
                         let slot_off = slot * RDMA_CHUNK_SIZE;
-                        // SAFETY: `slot_base` stays valid until the writer worker is awaited.
                         let data = slot_base.slot(slot_off, len);
                         slot_in_use[slot] = true;
-                        if let Err(err) = verify_put_chunk(ep, data, crc, seq).await {
+                        if let Err(err) = verify_put_chunk(conn.ep_mut(), data.clone(), crc, seq).await {
                             break 'serve Err(err);
                         }
                         next_seq += 1;
@@ -276,7 +346,10 @@ where
                         }
                     }
                     ["DONE"] => {
-                        if next_seq != chunks || pending_writes != 0 {
+                        if done_received {
+                            break 'serve Err("duplicate DONE".to_string());
+                        }
+                        if next_seq != chunks || pending_writes != 0 || active_grant.is_some() {
                             break 'serve Err(format!(
                                 "DONE before all chunks completed: {next_seq}/{chunks}, pending={pending_writes}"
                             ));
@@ -301,7 +374,28 @@ where
                         }
                         slot_in_use[result.slot] = false;
                         match result.outcome {
-                            Ok(()) => outbox.push_str(&format!("ACK {}\n", result.slot)),
+                            Ok(()) => {
+                                if pending_writes != 0 || active_grant.is_some() {
+                                    break 'serve Err(
+                                        "cannot grant slot while writes are active".to_string()
+                                    );
+                                }
+                                let next_grant = if next_seq < chunks {
+                                    match register_put_grant(
+                                        conn,
+                                        &slot_base,
+                                        file_size,
+                                        next_seq,
+                                    ) {
+                                        Ok(region) => Some(region),
+                                        Err(err) => break 'serve Err(err),
+                                    }
+                                } else {
+                                    None
+                                };
+                                outbox.push_str(&put_ack(result.slot, next_grant.as_ref()));
+                                active_grant = next_grant;
+                            }
                             Err(message) => {
                                 break 'serve Err(format!(
                                     "chunk {} write failed: {message}",
@@ -360,7 +454,11 @@ struct GetState {
 }
 
 impl GetState {
-    fn apply_result(&mut self, result: GetTaskResult) -> SResult<()> {
+    fn apply_result(
+        &mut self,
+        result: GetTaskResult,
+        region: Option<&MemoryRegion>,
+    ) -> SResult<()> {
         self.in_flight = self
             .in_flight
             .checked_sub(1)
@@ -370,9 +468,17 @@ impl GetState {
         }
         match result.outcome {
             Ok(crc) => {
+                let region =
+                    region.ok_or_else(|| format!("missing GET grant for slot {}", result.slot))?;
+                if region.len != result.len {
+                    return Err(format!(
+                        "GET grant length {} does not match chunk length {}",
+                        region.len, result.len
+                    ));
+                }
                 self.outbox.push_str(&format!(
-                    "READY {} {} {} {:08x}\n",
-                    result.seq, result.slot, result.len, crc
+                    "READY {} {} {} {:08x} {} {} {}\n",
+                    result.seq, result.slot, result.len, crc, region.addr, region.key, region.len
                 ));
                 self.slot_phase[result.slot] = GetSlotPhase::Ready;
                 Ok(())
@@ -386,7 +492,7 @@ impl GetState {
 async fn serve_get<R, W>(
     control: &mut ControlReader<R>,
     writer: &mut W,
-    ep: &mut LibfabricEndpoint,
+    conn: &mut ConnectionGuard,
     file: &Arc<File>,
     slot_base: BufferPtr,
     file_size: u64,
@@ -414,12 +520,13 @@ where
                 seq: job.seq,
                 slot: job.slot,
                 len: job.len,
-                data: job.data,
+                data,
                 outcome,
             });
         }
     });
     let mut handles: Vec<JoinHandle<()>> = Vec::new();
+    let mut active_regions: [Option<MemoryRegion>; RDMA_RING_SLOTS] = std::array::from_fn(|_| None);
     let mut completions = Vec::new();
     let mut state = GetState {
         next_seq: 0,
@@ -432,11 +539,6 @@ where
         if let Err(err) = flush_outbox(writer, &mut state.outbox).await {
             break 'serve Err(err);
         }
-        while let Ok(result) = rx.try_recv() {
-            if let Err(err) = state.apply_result(result) {
-                break 'serve Err(err);
-            }
-        }
         if !state.outbox.is_empty() {
             if let Err(err) = flush_outbox(writer, &mut state.outbox).await {
                 break 'serve Err(err);
@@ -444,9 +546,10 @@ where
         }
 
         completions.clear();
-        if let Err(err) = ep.poll_completions(&mut completions) {
+        if let Err(err) = conn.ep_mut().poll_completions(&mut completions) {
             break 'serve Err(err_str(err));
         }
+        handles.retain(|handle| !handle.is_finished());
 
         tokio::select! {
             line = control.read_line() => {
@@ -478,7 +581,9 @@ where
                         if slot >= RDMA_RING_SLOTS {
                             break 'serve Err(format!("invalid slot: {slot}"));
                         }
-                        if state.slot_phase[slot] != GetSlotPhase::Free {
+                        if state.slot_phase[slot] != GetSlotPhase::Free
+                            || active_regions[slot].is_some()
+                        {
                             break 'serve Err(format!("slot {slot} is already in use"));
                         }
                         let expected_len = chunk_len(file_size, seq, RDMA_CHUNK_SIZE);
@@ -514,6 +619,15 @@ where
                                 "invalid DONE for slot {slot}: chunk is not ready"
                             ));
                         }
+                        let region = match active_regions[slot].take() {
+                            Some(region) => region,
+                            None => {
+                                break 'serve Err(format!("missing GET grant for slot {slot}"))
+                            }
+                        };
+                        if let Err(err) = conn.deregister(&region) {
+                            break 'serve Err(err);
+                        }
                         state.slot_phase[slot] = GetSlotPhase::Free;
                     }
                     ["FINISH"] => {
@@ -532,6 +646,11 @@ where
                         }
                         if state.in_flight != 0 {
                             break 'serve Err("finish while reads are still running".to_string());
+                        }
+                        if active_regions.iter().any(Option::is_some) {
+                            break 'serve Err(
+                                "finish while GET grants are still active".to_string()
+                            );
                         }
                         break 'serve Ok(());
                     }
@@ -572,7 +691,42 @@ where
             result = rx.recv() => {
                 match result {
                     Some(result) => {
-                        if let Err(err) = state.apply_result(result) {
+                        if result.slot >= RDMA_RING_SLOTS
+                            || state.slot_phase[result.slot] != GetSlotPhase::Reading
+                            || state.in_flight == 0
+                        {
+                            break 'serve Err(format!(
+                                "unexpected GET result for slot {}",
+                                result.slot
+                            ));
+                        }
+                        let region = match &result.outcome {
+                            Ok(_) => {
+                                if active_regions[result.slot].is_some() {
+                                    break 'serve Err(format!(
+                                        "slot {} already has an active GET grant",
+                                        result.slot
+                                    ));
+                                }
+                                let slot_off = result.slot * RDMA_CHUNK_SIZE;
+                                let mut slot_ptr = slot_base.slot(slot_off, result.len);
+                                let access = match get_access() {
+                                    Ok(access) => access,
+                                    Err(err) => break 'serve Err(err),
+                                };
+                                let region = match conn.register(
+                                    slot_ptr.as_mut_slice(),
+                                    access,
+                                ) {
+                                    Ok(region) => region,
+                                    Err(err) => break 'serve Err(err),
+                                };
+                                active_regions[result.slot] = Some(region.clone());
+                                Some(region)
+                            }
+                            Err(_) => None,
+                        };
+                        if let Err(err) = state.apply_result(result, region.as_ref()) {
                             break 'serve Err(err);
                         }
                     }
@@ -639,41 +793,48 @@ async fn handle_connection(
         Request::Get { size, .. } => *size,
     };
 
-    let mut ep = domain
+    let ep = domain
         .create_endpoint(TX_DEPTH, RX_DEPTH)
         .map_err(err_str)?;
-    let mut buf = AlignedBuffer::new(RDMA_RING_SLOTS * RDMA_CHUNK_SIZE).map_err(err_str)?;
-    // SAFETY: `buf` lives until the matching deregister below, and all RMA
-    // operations on its slots are ordered by the control protocol.
-    let region = unsafe {
-        domain
-            .register(buf.as_mut_slice(), Access::data_plane())
-            .map_err(err_str)?
+    let buffer = RegisteredBuffer::new(RDMA_RING_SLOTS * RDMA_CHUNK_SIZE).map_err(err_str)?;
+    let mut conn = ConnectionGuard::new(domain, ep, buffer);
+    let slot_base = conn.base();
+    let initial_grant = match &request {
+        Request::Put { size, .. } if total_chunks(*size, RDMA_CHUNK_SIZE) > 0 => {
+            let len = chunk_len(*size, 0, RDMA_CHUNK_SIZE);
+            let mut slot = slot_base.slot(ACTIVE_SLOT * RDMA_CHUNK_SIZE, len);
+            Some(conn.register(slot.as_mut_slice(), put_access()?)?)
+        }
+        _ => None,
     };
-    let slot_base = BufferPtr::new(buf.as_ptr() as *mut u8);
+    let (region_addr, region_key, region_len) = match &initial_grant {
+        Some(region) => (region.addr, region.key, region.len),
+        None => (0, 0, 0),
+    };
 
-    let ep_addr = ep.local_addr().map_err(err_str)?;
+    let ep_addr = conn.ep_mut().local_addr().map_err(err_str)?;
     let handshake = format!(
-        "OK {file_size} {} {} {} {} {} {}\n",
+        "OK {file_size} {} {region_addr} {region_key} {region_len} {} {}\n",
         hex_encode(ep_addr.as_bytes()),
-        region.addr,
-        region.key,
-        region.len,
         RDMA_RING_SLOTS,
         RDMA_CHUNK_SIZE
     );
     let mut request = request;
-    let result = async {
+    let result: SResult<()> = async {
         send_line(&mut write_half, &handshake).await?;
-        ep.accept(HANDSHAKE_TIMEOUT_MS).await.map_err(err_str)?;
+        conn.ep_mut()
+            .accept(HANDSHAKE_TIMEOUT_MS)
+            .await
+            .map_err(err_str)?;
         match &mut request {
             Request::Put { staged, size } => {
                 serve_put(
                     &mut control,
                     &mut write_half,
-                    &mut ep,
+                    &mut conn,
                     staged,
-                    slot_base,
+                    slot_base.clone(),
+                    initial_grant,
                     *size,
                 )
                 .await
@@ -682,9 +843,9 @@ async fn handle_connection(
                 serve_get(
                     &mut control,
                     &mut write_half,
-                    &mut ep,
+                    &mut conn,
                     file,
-                    slot_base,
+                    slot_base.clone(),
                     *size,
                 )
                 .await
@@ -696,29 +857,7 @@ async fn handle_connection(
     if let Err(err) = &result {
         let _ = send_line(&mut write_half, &format!("ERR {}\n", sanitize_message(err))).await;
     }
-
-    let shutdown = ep.shutdown();
-    let deregister = if shutdown.is_ok() {
-        domain.deregister(&region)
-    } else {
-        Ok(())
-    };
-    let cleanup = match (shutdown, deregister) {
-        (Err(err), _) => Err(format!("shutdown failed: {err}")),
-        (Ok(()), Err(err)) => Err(format!("deregister failed: {err}")),
-        (Ok(()), Ok(())) => Ok(()),
-    };
-    if cleanup.is_ok() {
-        drop(buf);
-    } else {
-        eprintln!("RDMA cleanup failed; retaining registered buffer allocation");
-        std::mem::forget(buf);
-    }
-    match (result, cleanup) {
-        (Err(err), _) => Err(err),
-        (Ok(()), Err(err)) => Err(err),
-        (Ok(()), Ok(())) => Ok(()),
-    }
+    conn.finish(result)
 }
 
 #[tokio::main]
@@ -760,6 +899,7 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    let connections = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     let local = listener
         .local_addr()
         .map(|a| a.to_string())
@@ -770,15 +910,21 @@ async fn main() {
     );
     loop {
         match listener.accept().await {
-            Ok((stream, peer)) => {
-                let root = root_dir.clone();
-                let domain = domain.clone();
-                tokio::spawn(async move {
-                    if let Err(err) = handle_connection(stream, root, domain).await {
-                        eprintln!("connection {peer} failed: {err}");
-                    }
-                });
-            }
+            Ok((stream, peer)) => match connections.clone().try_acquire_owned() {
+                Ok(permit) => {
+                    let root = root_dir.clone();
+                    let domain = domain.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        if let Err(err) = handle_connection(stream, root, domain).await {
+                            eprintln!("connection {peer} failed: {err}");
+                        }
+                    });
+                }
+                Err(_) => {
+                    eprintln!("connection {peer} rejected: too many concurrent connections");
+                }
+            },
             Err(err) => eprintln!("accept failed: {err}"),
         }
     }

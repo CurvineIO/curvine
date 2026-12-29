@@ -21,13 +21,13 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use common::{sanitize_message, RootDir, StagedFile, CHUNK_SIZE};
+use common::{sanitize_message, ControlReader, RootDir, StagedFile, CHUNK_SIZE};
 use crc32c::crc32c_append;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 type IoResult<T> = Result<T, String>;
@@ -42,13 +42,13 @@ async fn send_line<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W, line: &str)
 }
 
 async fn handle_put<R, W>(
-    reader: &mut R,
+    reader: &mut ControlReader<R>,
     writer: &mut W,
     staged: &mut StagedFile,
     size: u64,
 ) -> IoResult<()>
 where
-    R: tokio::io::AsyncRead + Unpin,
+    R: AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
     let mut buffer = vec![0u8; CHUNK_SIZE];
@@ -68,7 +68,12 @@ where
 
     let mut trailer = [0u8; 8];
     reader.read_exact(&mut trailer).await.map_err(map_err)?;
-    let expected = u64::from_be_bytes(trailer) as u32;
+    let expected_u64 = u64::from_be_bytes(trailer);
+    if expected_u64 > u32::MAX as u64 {
+        send_line(writer, "ERR invalid crc trailer\n").await?;
+        return Ok(());
+    }
+    let expected = expected_u64 as u32;
     if expected != crc {
         send_line(
             writer,
@@ -108,15 +113,12 @@ where
 async fn handle_connection(stream: TcpStream, root: Arc<RootDir>) -> IoResult<()> {
     stream.set_nodelay(true).map_err(map_err)?;
     let (read_half, mut write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
+    let mut reader = ControlReader::new(read_half);
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line).await.map_err(map_err)?;
-        if n == 0 {
+        let Some(line) = reader.read_line_opt().await? else {
             return Ok(());
-        }
-        let trimmed = line.trim();
+        };
+        let trimmed = line.as_str();
         if trimmed.is_empty() {
             continue;
         }
@@ -132,7 +134,17 @@ async fn handle_connection(stream: TcpStream, root: Arc<RootDir>) -> IoResult<()
                 };
                 match root.prepare_put(rel) {
                     Ok(mut staged) => {
-                        handle_put(&mut reader, &mut write_half, &mut staged, size).await
+                        if let Err(err) =
+                            handle_put(&mut reader, &mut write_half, &mut staged, size).await
+                        {
+                            let _ = send_line(
+                                &mut write_half,
+                                &format!("ERR {}\n", sanitize_message(&err)),
+                            )
+                            .await;
+                            return Ok(());
+                        }
+                        Ok(())
                     }
                     Err(err) => {
                         send_line(
@@ -160,10 +172,7 @@ async fn handle_connection(stream: TcpStream, root: Arc<RootDir>) -> IoResult<()
                 return Ok(());
             }
         };
-        if let Err(err) = result {
-            let _ = send_line(&mut write_half, &format!("ERR {err}\n")).await;
-            return Ok(());
-        }
+        result?;
     }
 }
 

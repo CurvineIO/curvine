@@ -17,10 +17,10 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use common::{chunk_len, Pattern, TransferReport, CHUNK_SIZE};
+use common::{chunk_len, ControlReader, Pattern, TransferReport, CHUNK_SIZE};
 use crc32c::crc32c_append;
 use std::time::Instant;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 type IoResult<T> = Result<T, String>;
@@ -36,13 +36,8 @@ fn parse_arg(args: &[String], flag: &str) -> Result<String, String> {
         .ok_or_else(|| format!("missing required argument {flag}"))
 }
 
-async fn read_response<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> IoResult<String> {
-    let mut line = String::new();
-    let n = reader.read_line(&mut line).await.map_err(map_err)?;
-    if n == 0 {
-        return Err("server closed the connection".to_string());
-    }
-    let trimmed = line.trim().to_string();
+async fn read_response<R: AsyncRead + Unpin>(reader: &mut ControlReader<R>) -> IoResult<String> {
+    let trimmed = reader.read_line().await?;
     if let Some(message) = trimmed.strip_prefix("ERR ") {
         return Err(format!("server error: {message}"));
     }
@@ -53,7 +48,7 @@ async fn run_put(connect: &str, path: &str, size: u64) -> IoResult<()> {
     let stream = TcpStream::connect(connect).await.map_err(map_err)?;
     stream.set_nodelay(true).map_err(map_err)?;
     let (read_half, mut write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
+    let mut reader = ControlReader::new(read_half);
 
     write_half
         .write_all(format!("PUT {path} {size}\n").as_bytes())
@@ -100,7 +95,7 @@ async fn run_get(connect: &str, path: &str) -> IoResult<()> {
     let stream = TcpStream::connect(connect).await.map_err(map_err)?;
     stream.set_nodelay(true).map_err(map_err)?;
     let (read_half, mut write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
+    let mut reader = ControlReader::new(read_half);
 
     write_half
         .write_all(format!("GET {path}\n").as_bytes())
@@ -132,8 +127,12 @@ async fn run_get(connect: &str, path: &str) -> IoResult<()> {
     }
 
     let mut trailer = [0u8; 8];
-    reader.read_exact(&mut trailer).await.map_err(map_err)?;
-    let expected = u64::from_be_bytes(trailer) as u32;
+    reader.read_exact(&mut trailer).await?;
+    let expected_u64 = u64::from_be_bytes(trailer);
+    if expected_u64 > u32::MAX as u64 {
+        return Err("invalid crc trailer from server".to_string());
+    }
+    let expected = expected_u64 as u32;
     if expected != crc {
         return Err(format!(
             "crc mismatch: server={expected:08x} client={crc:08x}"

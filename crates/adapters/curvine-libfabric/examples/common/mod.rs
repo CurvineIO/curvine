@@ -16,6 +16,9 @@
 
 #![allow(dead_code)]
 
+use curvine_libfabric::{LibfabricDomain, LibfabricEndpoint};
+use curvine_rdma::{Access, AlignedBuffer, MemoryRegion, RdmaEndpoint};
+use std::cell::UnsafeCell;
 use std::ffi::{CString, OsStr};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -24,7 +27,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub const CHUNK_SIZE: usize = 4 * 1024 * 1024;
@@ -168,6 +172,9 @@ fn path_components(rel: &str) -> Result<Vec<CString>, String> {
     for component in path.components() {
         match component {
             Component::Normal(name) => {
+                if name.as_bytes().starts_with(b".curvine-upload-") {
+                    return Err("staging file names are reserved".to_string());
+                }
                 let c_name = CString::new(OsStr::new(name).as_bytes())
                     .map_err(|_| "file path contains NUL".to_string())?;
                 components.push(c_name);
@@ -214,7 +221,7 @@ impl RootDir {
     pub fn open(root: &Path) -> Result<Self, String> {
         let dir = OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(root)
             .map_err(|err| format!("open root {} failed: {err}", root.display()))?;
         Ok(Self { dir })
@@ -261,13 +268,16 @@ impl RootDir {
         let parent = self.open_parent(parents, true)?;
         let dir_flags =
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        loop {
+        for _ in 0..128 {
             let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-            let temp_name =
-                CString::new(format!(".curvine-upload-{}-{seq}.tmp", std::process::id()))
-                    .expect("temp name contains no NUL");
+            let temp_name = CString::new(format!(
+                ".curvine-upload-{}-{seq}-{:016x}.tmp",
+                std::process::id(),
+                temp_suffix()
+            ))
+            .expect("temp name contains no NUL");
             let fd =
-                unsafe { libc::openat(parent.as_raw_fd(), temp_name.as_ptr(), dir_flags, 0o644) };
+                unsafe { libc::openat(parent.as_raw_fd(), temp_name.as_ptr(), dir_flags, 0o600) };
             if fd >= 0 {
                 // SAFETY: `fd` is a newly opened owned descriptor.
                 let file = unsafe { File::from_raw_fd(fd) };
@@ -285,7 +295,20 @@ impl RootDir {
             }
             return Err(format!("create staging file failed: {err}"));
         }
+        Err("create staging file failed: too many collisions".to_string())
     }
+}
+
+fn temp_suffix() -> u64 {
+    let mut bytes = [0u8; 8];
+    let got = unsafe { libc::getrandom(bytes.as_mut_ptr() as *mut libc::c_void, bytes.len(), 0) };
+    if got == bytes.len() as isize {
+        return u64::from_ne_bytes(bytes);
+    }
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64
 }
 
 /// Temporary upload file that is atomically renamed over the destination only
@@ -309,9 +332,13 @@ impl StagedFile {
 
     pub fn commit(&mut self) -> Result<(), String> {
         if self.committed {
-            return Ok(());
+            return self
+                .parent
+                .sync_all()
+                .map_err(|err| format!("sync parent directory failed: {err}"));
         }
         self.file.flush().map_err(|err| err.to_string())?;
+        self.file.sync_all().map_err(|err| err.to_string())?;
         let ret = unsafe {
             libc::renameat(
                 self.parent.as_raw_fd(),
@@ -327,7 +354,9 @@ impl StagedFile {
             ));
         }
         self.committed = true;
-        Ok(())
+        self.parent
+            .sync_all()
+            .map_err(|err| format!("sync parent directory failed: {err}"))
     }
 }
 
@@ -415,60 +444,214 @@ impl TransferReport {
     }
 }
 
-/// Sendable raw base pointer for a registered buffer.
-#[derive(Clone, Copy)]
-pub struct BufferPtr(*mut u8);
+struct BufferAllocation {
+    inner: UnsafeCell<AlignedBuffer>,
+}
 
-// SAFETY: the pointer refers to the registered allocation, which outlives the
-// handler/task using it; slot ownership is enforced by the protocol state.
-unsafe impl Send for BufferPtr {}
-unsafe impl Sync for BufferPtr {}
+// SAFETY: `AlignedBuffer` is Send, and the protocol state machine gives each
+// slot to at most one local task at a time while RDMA keys are scoped to the
+// slot and revoked before local access.
+unsafe impl Send for BufferAllocation {}
+unsafe impl Sync for BufferAllocation {}
 
-impl BufferPtr {
-    pub fn new(ptr: *mut u8) -> Self {
-        Self(ptr)
+impl BufferAllocation {
+    fn len(&self) -> usize {
+        // SAFETY: the allocation is immutable in size and only moved behind Arc.
+        unsafe { (*self.inner.get()).len() }
     }
 
-    pub fn slot(self, offset: usize, len: usize) -> SlotPtr {
-        // SAFETY: callers pass an in-bounds slot offset for the registered buffer.
-        unsafe { SlotPtr::new(self.0.add(offset), len) }
+    fn as_ptr(&self) -> *mut u8 {
+        // SAFETY: `inner` stays initialized until the last Arc is dropped.
+        unsafe { (*self.inner.get()).as_ptr() as *mut u8 }
+    }
+
+    unsafe fn slice(&self, offset: usize, len: usize) -> &[u8] {
+        std::slice::from_raw_parts(self.as_ptr().add(offset), len)
     }
 }
 
-/// Raw pointer to one slot in the registered buffer.
+/// Owned registered buffer whose backing allocation stays alive while any
+/// [`BufferPtr`] or [`SlotPtr`] clone is alive.
+pub struct RegisteredBuffer {
+    allocation: Arc<BufferAllocation>,
+}
+
+impl RegisteredBuffer {
+    pub fn new(len: usize) -> Result<Self, String> {
+        let buffer = AlignedBuffer::new(len).map_err(|err| sanitize_message(&err.to_string()))?;
+        Ok(Self {
+            allocation: Arc::new(BufferAllocation {
+                inner: UnsafeCell::new(buffer),
+            }),
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.allocation.len()
+    }
+
+    pub fn base(&self) -> BufferPtr {
+        BufferPtr {
+            allocation: Arc::clone(&self.allocation),
+        }
+    }
+}
+
+/// Owned handle to the start of a registered buffer.
+#[derive(Clone)]
+pub struct BufferPtr {
+    allocation: Arc<BufferAllocation>,
+}
+
+impl BufferPtr {
+    pub fn slot(&self, offset: usize, len: usize) -> SlotPtr {
+        let end = offset
+            .checked_add(len)
+            .expect("slot range must not overflow");
+        assert!(end <= self.allocation.len(), "slot exceeds buffer length");
+        SlotPtr {
+            allocation: Arc::clone(&self.allocation),
+            offset,
+            len,
+        }
+    }
+}
+
+/// Ownership-backed pointer to one slot in the registered buffer.
 ///
-/// The protocol guarantees that each slot is owned by at most one blocking task
-/// at a time, and all tasks are awaited before the backing buffer is released.
-#[derive(Clone, Copy)]
+/// The protocol guarantees that each slot is owned by at most one local task
+/// at a time, and blocking jobs keep the backing allocation alive even if the
+/// connection future is cancelled before it can join them.
+#[derive(Clone)]
 pub struct SlotPtr {
-    ptr: *mut u8,
+    allocation: Arc<BufferAllocation>,
+    offset: usize,
     len: usize,
 }
 
-// SAFETY: SlotPtr only moves the raw address; exclusive slot ownership is
-// enforced by the caller's state machine.
-unsafe impl Send for SlotPtr {}
-
 impl SlotPtr {
-    /// # Safety
-    /// `ptr` must point to `len` bytes that stay valid until all tasks using
-    /// this handle have completed.
-    pub unsafe fn new(ptr: *mut u8, len: usize) -> Self {
-        Self { ptr, len }
-    }
-
     pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: the constructor contract guarantees the range is valid.
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        // SAFETY: the allocation outlives this handle and the protocol keeps
+        // concurrent access to the slot excluded.
+        unsafe { self.allocation.slice(self.offset, self.len) }
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: the caller owns this slot exclusively while the task runs.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+        // SAFETY: the allocation outlives this handle and the caller owns this
+        // slot exclusively while the task runs.
+        unsafe {
+            std::slice::from_raw_parts_mut(self.allocation.as_ptr().add(self.offset), self.len)
+        }
     }
 
     pub fn len(&self) -> usize {
         self.len
+    }
+}
+
+/// Cancellation-safe owner for a libfabric endpoint, its buffer allocation and
+/// all memory registrations created for one connection.
+pub struct ConnectionGuard {
+    domain: Arc<LibfabricDomain>,
+    ep: Option<LibfabricEndpoint>,
+    buffer: Option<RegisteredBuffer>,
+    registrations: Vec<MemoryRegion>,
+    cleaned: bool,
+}
+
+impl ConnectionGuard {
+    pub fn new(
+        domain: Arc<LibfabricDomain>,
+        ep: LibfabricEndpoint,
+        buffer: RegisteredBuffer,
+    ) -> Self {
+        Self {
+            domain,
+            ep: Some(ep),
+            buffer: Some(buffer),
+            registrations: Vec::new(),
+            cleaned: false,
+        }
+    }
+
+    pub fn ep_mut(&mut self) -> &mut LibfabricEndpoint {
+        self.ep.as_mut().expect("endpoint is present until cleanup")
+    }
+
+    pub fn base(&self) -> BufferPtr {
+        self.buffer
+            .as_ref()
+            .expect("buffer is present until cleanup")
+            .base()
+    }
+
+    pub fn register(&mut self, data: &mut [u8], access: Access) -> Result<MemoryRegion, String> {
+        let region = unsafe { self.domain.register(data, access) }
+            .map_err(|err| sanitize_message(&err.to_string()))?;
+        self.registrations.push(region.clone());
+        Ok(region)
+    }
+
+    pub fn deregister(&mut self, region: &MemoryRegion) -> Result<(), String> {
+        self.domain
+            .deregister(region)
+            .map_err(|err| sanitize_message(&err.to_string()))?;
+        self.registrations.retain(|item| item.id != region.id);
+        Ok(())
+    }
+
+    fn cleanup_resources(&mut self) -> Result<(), String> {
+        let mut error = None;
+        if let Some(mut ep) = self.ep.take() {
+            if let Err(err) = ep.shutdown() {
+                error = Some(format!(
+                    "shutdown failed: {}",
+                    sanitize_message(&err.to_string())
+                ));
+            }
+        }
+        if error.is_none() {
+            let registrations = std::mem::take(&mut self.registrations);
+            for region in registrations {
+                if let Err(err) = self.domain.deregister(&region) {
+                    error = Some(format!(
+                        "deregister failed: {}",
+                        sanitize_message(&err.to_string())
+                    ));
+                    break;
+                }
+            }
+        }
+        if let Some(error) = error {
+            if let Some(buffer) = self.buffer.take() {
+                std::mem::forget(buffer);
+            }
+            return Err(error);
+        }
+        self.buffer.take();
+        Ok(())
+    }
+
+    pub fn finish(mut self, result: Result<(), String>) -> Result<(), String> {
+        let cleanup = self.cleanup_resources();
+        self.cleaned = true;
+        match (result, cleanup) {
+            (Err(err), _) => Err(err),
+            (Ok(()), Err(err)) => Err(err),
+            (Ok(()), Ok(())) => Ok(()),
+        }
+    }
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        if self.cleaned {
+            return;
+        }
+        if self.cleanup_resources().is_err() {
+            eprintln!("RDMA cleanup failed; retaining registered buffer allocation");
+        }
+        self.cleaned = true;
     }
 }
 
@@ -488,26 +671,56 @@ impl<R: AsyncRead + Unpin> ControlReader<R> {
     }
 
     pub async fn read_line(&mut self) -> Result<String, String> {
+        self.read_line_opt()
+            .await?
+            .ok_or_else(|| "unexpected EOF".to_string())
+    }
+
+    pub async fn read_line_opt(&mut self) -> Result<Option<String>, String> {
         loop {
             if let Some(pos) = self.pending.iter().position(|&byte| byte == b'\n') {
+                if pos > MAX_CONTROL_LINE {
+                    self.pending.clear();
+                    return Err("control line too long".to_string());
+                }
                 let raw: Vec<u8> = self.pending.drain(..=pos).collect();
                 let text = String::from_utf8(raw[..pos].to_vec())
                     .map_err(|_| "invalid utf-8 in control line".to_string())?;
-                return Ok(text.trim().to_string());
+                return Ok(Some(text.trim().to_string()));
             }
             if self.pending.len() > MAX_CONTROL_LINE {
                 return Err("control line too long".to_string());
             }
             let mut chunk = [0u8; 4096];
+            let want = (MAX_CONTROL_LINE + 1)
+                .saturating_sub(self.pending.len())
+                .min(chunk.len());
             let n = self
                 .reader
-                .read(&mut chunk)
+                .read(&mut chunk[..want])
                 .await
                 .map_err(|err| sanitize_message(&err.to_string()))?;
             if n == 0 {
-                return Err("unexpected EOF".to_string());
+                return Ok(None);
             }
             self.pending.extend_from_slice(&chunk[..n]);
         }
+    }
+
+    pub async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), String> {
+        let mut offset = 0;
+        if !self.pending.is_empty() {
+            let take = buf.len().min(self.pending.len());
+            buf[..take].copy_from_slice(&self.pending[..take]);
+            self.pending.drain(..take);
+            offset = take;
+        }
+        if offset < buf.len() {
+            self.reader
+                .read_exact(&mut buf[offset..])
+                .await
+                .map_err(|err| sanitize_message(&err.to_string()))?;
+        }
+        Ok(())
     }
 }

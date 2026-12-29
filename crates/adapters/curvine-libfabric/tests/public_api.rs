@@ -408,7 +408,7 @@ mod libfabric_tests {
         let t_before = client.tx_size_left();
         let inject_remote = RemoteRegion::from_local(&dst_region, 16, 4).unwrap();
         client.post_inject_write(b"tiny", inject_remote).unwrap();
-        assert_eq!(client.tx_size_left(), t_before);
+        assert_eq!(client.tx_size_left(), t_before - 1);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             server.poll_completions(&mut Vec::new()).unwrap();
@@ -417,6 +417,12 @@ mod libfabric_tests {
                 break;
             }
             assert!(Instant::now() < deadline, "inject write did not land");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while client.tx_size_left() != t_before {
+            client.poll_completions(&mut Vec::new()).unwrap();
+            assert!(Instant::now() < deadline, "inject completion not reaped");
             std::thread::sleep(Duration::from_millis(1));
         }
 

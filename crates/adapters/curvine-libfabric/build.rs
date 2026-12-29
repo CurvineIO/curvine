@@ -15,22 +15,28 @@ fn build_libfabric() {
 
     if let Ok(dir) = std::env::var("LIBFABRIC_DIR") {
         let root = PathBuf::from(dir);
-        for rel in ["include", "include/rdma/.."] {
+        for rel in ["include", "", "include/rdma/.."] {
             let candidate = root.join(rel);
             if candidate.join("rdma/fabric.h").exists() {
                 include_dirs.push(candidate);
                 break;
             }
         }
+        let lib_root = include_dirs
+            .first()
+            .and_then(|dir| dir.parent())
+            .unwrap_or(&root);
         for rel in [
             "lib",
             "lib64",
             "lib/x86_64-linux-gnu",
             "lib/aarch64-linux-gnu",
         ] {
-            let candidate = root.join(rel);
-            if candidate.exists() {
-                lib_dirs.push(candidate);
+            for base in [&root, lib_root] {
+                let candidate = base.join(rel);
+                if candidate.exists() && !lib_dirs.contains(&candidate) {
+                    lib_dirs.push(candidate);
+                }
             }
         }
     }
@@ -47,6 +53,19 @@ fn build_libfabric() {
             let candidate = PathBuf::from(rel);
             if candidate.join("rdma/fabric.h").exists() {
                 include_dirs.push(candidate);
+            }
+        }
+    }
+    if lib_dirs.is_empty() {
+        for rel in [
+            "/usr/local/lib",
+            "/usr/local/lib64",
+            "/usr/lib",
+            "/usr/lib64",
+        ] {
+            let candidate = PathBuf::from(rel);
+            if candidate.exists() {
+                lib_dirs.push(candidate);
             }
         }
     }

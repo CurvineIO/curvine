@@ -242,12 +242,10 @@ impl DomainInner {
     }
 
     fn app_key_max(&self) -> u64 {
-        let bytes = if self.mr_key_size == 0 {
-            8
-        } else {
-            self.mr_key_size.min(8)
-        };
-        if bytes >= 8 {
+        let bytes = self.mr_key_size.min(8);
+        if bytes == 0 {
+            0
+        } else if bytes >= 8 {
             u64::MAX
         } else {
             (1u64 << (bytes * 8)) - 1
@@ -285,6 +283,12 @@ impl DomainInner {
         if !self.virt_addr && buffer.len() as u64 > MAX_REGION_LEN {
             return Err(RdmaError::InvalidConfig(
                 "registered buffer exceeds libfabric offset address range".into(),
+            ));
+        }
+        if !self.prov_key && self.mr_key_size == 0 {
+            return Err(RdmaError::InvalidConfig(
+                "libfabric provider requires application memory keys but reported zero key size"
+                    .into(),
             ));
         }
         let seq = self.allocate_region_seq()?;
@@ -334,6 +338,7 @@ impl DomainInner {
         if key_available && regions.by_key.contains_key(&key) {
             let ret = unsafe { ffi::cvfi_mr_close(mr) };
             if ret != 0 {
+                regions.by_id.insert(id, record);
                 return Err(map_fi_error(-ret));
             }
             return Err(RdmaError::InvalidConfig(
@@ -455,9 +460,16 @@ impl DomainInner {
         op: &str,
         trust_local: bool,
     ) -> RdmaResult<RemoteInfo> {
+        let remote_len = u64::try_from(remote.len)
+            .map_err(|_| RdmaError::InvalidConfig("rma range overflow".into()))?;
+        if remote_len > MAX_REGION_LEN {
+            return Err(RdmaError::InvalidConfig(
+                "remote region exceeds maximum supported length".into(),
+            ));
+        }
         remote
             .addr
-            .checked_add(remote.len as u64)
+            .checked_add(remote_len)
             .ok_or_else(|| RdmaError::InvalidConfig("rma range overflow".into()))?;
 
         if !trust_local {
@@ -500,7 +512,7 @@ impl DomainInner {
             .checked_sub(base)
             .ok_or_else(|| RdmaError::InvalidConfig("remote address below region base".into()))?;
         let end = offset
-            .checked_add(remote.len as u64)
+            .checked_add(remote_len)
             .ok_or_else(|| RdmaError::InvalidConfig("rma range overflow".into()))?;
         if end > len as u64 {
             return Err(RdmaError::InvalidConfig(format!(
@@ -563,8 +575,6 @@ impl OpSlot {
     }
 }
 
-const INJECT_TRACK_SLOTS: usize = 16;
-
 #[derive(Clone, Copy, Default)]
 struct InjectSlot {
     context: ffi::CvfiContext,
@@ -585,6 +595,12 @@ enum EpState {
 
 pub struct LibfabricDomain {
     inner: Arc<DomainInner>,
+}
+
+impl std::fmt::Debug for LibfabricDomain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LibfabricDomain").finish_non_exhaustive()
+    }
 }
 
 impl LibfabricDomain {
@@ -689,7 +705,7 @@ impl LibfabricDomain {
             tx_depth,
             rx_depth,
             slots: slots.into_boxed_slice(),
-            inject_slots: [InjectSlot::default(); INJECT_TRACK_SLOTS],
+            inject_slots: (0..tx_depth).map(|_| InjectSlot::default()).collect(),
             pending_cq_error: None,
             tx_free,
             rx_free,
@@ -713,7 +729,7 @@ pub struct LibfabricEndpoint {
     tx_depth: usize,
     rx_depth: usize,
     slots: Box<[OpSlot]>,
-    inject_slots: [InjectSlot; INJECT_TRACK_SLOTS],
+    inject_slots: Box<[InjectSlot]>,
     pending_cq_error: Option<i32>,
     tx_free: Vec<usize>,
     rx_free: Vec<usize>,
@@ -803,19 +819,16 @@ impl LibfabricEndpoint {
         unsafe { std::ptr::addr_of_mut!((*slot).context) as *mut c_void }
     }
 
-    fn reserve_inject_index(&self) -> Option<usize> {
-        self.inject_slots.iter().position(|slot| !slot.active)
-    }
-
     fn release_inject_slot(&mut self, idx: usize) -> Option<InjectSlot> {
-        if !self.inject_slots[idx].active {
+        let slot = self.inject_slots.get(idx).copied()?;
+        if !slot.active {
             return None;
         }
-        let slot = self.inject_slots[idx];
         self.inject_slots[idx] = InjectSlot::default();
         if slot.has_remote_key {
             self.domain.release_key(slot.remote_key);
         }
+        self.tx_free.push(idx);
         Some(slot)
     }
 
@@ -893,6 +906,8 @@ impl LibfabricEndpoint {
             let _ = self.drain_cq_into_ready();
             self.close_c_resources()?;
         }
+        // Release slots only after the provider endpoint is closed; a failed
+        // close must keep in-flight registrations alive for retry/drop.
         self.flush_active_slots();
         Ok(())
     }
@@ -930,6 +945,12 @@ impl LibfabricEndpoint {
         let addr_ret =
             unsafe { ffi::cvfi_ep_local_addr(self.raw.0, addr_buf.0.as_mut_ptr(), &mut addr_len) };
         if addr_ret != 0 || addr_len == 0 || addr_len > addr_buf.0.len() {
+            self.last_error = Some(if addr_ret != 0 {
+                -addr_ret
+            } else {
+                libc::EINVAL
+            });
+            self.pending_cq_error = None;
             let close_result = self.close_and_flush();
             self.state = EpState::Disconnected;
             self.mark_disconnected();
@@ -948,12 +969,25 @@ impl LibfabricEndpoint {
         }
         self.state = EpState::Listening;
         self.last_error = None;
-        {
+        self.pending_cq_error = None;
+        let old_peer = {
             let mut meta = lock(&self.meta);
+            let old_peer = meta.peer.take();
             meta.state = MetaState::Listening;
             meta.remote_addr = None;
             meta.pending = 0;
-            meta.peer = None;
+            old_peer
+        };
+        if let Some(weak) = old_peer {
+            if let Some(peer_meta) = weak.upgrade() {
+                let mut meta = lock(&peer_meta);
+                if meta.state != MetaState::Closed {
+                    meta.state = MetaState::Disconnected;
+                    meta.remote_addr = None;
+                    meta.pending = 0;
+                }
+                meta.peer = None;
+            }
         }
         self.domain
             .register_meta(self.local_raw.clone(), self.meta.clone());
@@ -999,6 +1033,7 @@ impl LibfabricEndpoint {
                 if meta.state != MetaState::Closed {
                     meta.state = MetaState::Disconnected;
                     meta.remote_addr = None;
+                    meta.pending = 0;
                 }
                 meta.peer = None;
             }
@@ -1012,17 +1047,8 @@ impl LibfabricEndpoint {
                     .push_back(Completion::err(slot.user_ctx, RdmaError::NotConnected));
             }
         }
-        let mut keys = Vec::new();
-        for slot in &mut self.inject_slots {
-            if slot.active {
-                let released = std::mem::take(slot);
-                if released.has_remote_key {
-                    keys.push(released.remote_key);
-                }
-            }
-        }
-        for key in keys {
-            self.domain.release_key(key);
+        for idx in 0..self.inject_slots.len() {
+            let _ = self.release_inject_slot(idx);
         }
     }
 
@@ -1034,6 +1060,13 @@ impl LibfabricEndpoint {
             };
             let completion = if is_error {
                 Completion::err(slot.user_ctx, map_fi_error(err))
+            } else if slot.is_rx && len > slot.local_len {
+                Completion::err(
+                    slot.user_ctx,
+                    RdmaError::InvalidConfig(
+                        "receive completion length exceeds posted buffer".into(),
+                    ),
+                )
             } else {
                 let transferred = if slot.is_rx { len } else { slot.expected_len };
                 Completion::ok(slot.user_ctx, transferred)
@@ -1127,6 +1160,11 @@ impl LibfabricEndpoint {
             let restore = self.restore_listening();
             return Err(restore.err().unwrap_or(RdmaError::NotConnected));
         };
+        let reserved_target = if was_accepting {
+            None
+        } else {
+            self.reserved_target.clone()
+        };
         self.state = EpState::Connected;
         self.last_error = None;
         self.release_target_reservation();
@@ -1141,7 +1179,7 @@ impl LibfabricEndpoint {
             }
             meta.pending = 0;
         }
-        let peer_meta = self.domain.lookup_meta(&raw);
+        let peer_meta = self.domain.lookup_meta(&raw).or(reserved_target);
         self.peer_same_domain = peer_meta.is_some();
         if let Some(peer_meta) = peer_meta {
             {
@@ -1162,12 +1200,14 @@ impl LibfabricEndpoint {
 
     fn handle_disconnect(&mut self, err: Option<i32>) -> RdmaResult<()> {
         if matches!(self.state, EpState::Closed | EpState::Disconnected) {
+            let state = self.state;
+            self.release_target_reservation();
+            if state == EpState::Disconnected && !self.c_closed {
+                self.close_and_flush()?;
+            }
             if let Some(code) = err {
                 self.last_error = Some(code);
-            }
-            self.release_target_reservation();
-            if self.state == EpState::Disconnected && !self.c_closed {
-                self.close_and_flush()?;
+                return Err(map_fi_error(code));
             }
             return Ok(());
         }
@@ -1208,7 +1248,18 @@ impl LibfabricEndpoint {
             let mut event = ffi::CvfiEqEvent::default();
             let ret = unsafe { ffi::cvfi_ep_poll_eq(self.raw_ptr(), &mut event) };
             if ret < 0 {
-                return Err(map_fi_error(-ret));
+                let code = -ret;
+                if self.state == EpState::Connecting {
+                    self.last_error = Some(code);
+                    let restore = self.restore_listening();
+                    return Err(restore.err().unwrap_or_else(|| map_fi_error(code)));
+                }
+                if matches!(self.state, EpState::Closed | EpState::Disconnected) {
+                    self.last_error = Some(code);
+                    return Err(map_fi_error(code));
+                }
+                self.handle_disconnect(Some(code))?;
+                return Err(map_fi_error(code));
             }
             if ret == 0 {
                 break;
@@ -1308,6 +1359,8 @@ impl Drop for LibfabricEndpoint {
         } else {
             let slots = std::mem::replace(&mut self.slots, Box::new([]));
             let _ = Box::into_raw(slots);
+            let inject_slots = std::mem::replace(&mut self.inject_slots, Box::new([]));
+            let _ = Box::into_raw(inject_slots);
             let keep_domain = self.domain.clone();
             std::mem::forget(keep_domain);
             self.state = EpState::Closed;
@@ -1360,7 +1413,9 @@ impl RdmaEndpoint for LibfabricEndpoint {
                 if let Some(target) = &target_meta {
                     let mut meta = lock(target);
                     match meta.state {
-                        MetaState::Closed => return Err(RdmaError::NotConnected),
+                        MetaState::Closed | MetaState::Disconnected => {
+                            return Err(RdmaError::NotConnected);
+                        }
                         MetaState::Listening if meta.pending == 0 => {
                             meta.pending += 1;
                         }
@@ -1455,6 +1510,9 @@ impl RdmaEndpoint for LibfabricEndpoint {
                         .unwrap_or(RdmaError::NotConnected));
                 }
                 if timeout_ms == 0 || deadline.is_none_or(|d| Instant::now() >= d) {
+                    if self.state == EpState::Accepting {
+                        self.restore_listening_with(true)?;
+                    }
                     return Err(RdmaError::Timeout);
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -1475,9 +1533,11 @@ impl RdmaEndpoint for LibfabricEndpoint {
                     first_error = Some(err);
                 }
             }
-            if let Err(err) = self.pump_eq_events() {
-                if first_error.is_none() {
-                    first_error = Some(err);
+            if !matches!(self.state, EpState::Listening | EpState::Accepting) {
+                if let Err(err) = self.pump_eq_events() {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
                 }
             }
         }
@@ -1720,8 +1780,6 @@ impl RdmaEndpoint for LibfabricEndpoint {
     }
 
     fn post_inject_write(&mut self, buf: &[u8], remote: RemoteRegion) -> RdmaResult<()> {
-        // Inject writes complete inside the provider without a CQ entry, so
-        // they are not tracked against tx_depth.
         self.ensure_connected()?;
         let max_inject = self.domain.max_inject;
         if buf.len() > max_inject {
@@ -1747,17 +1805,17 @@ impl RdmaEndpoint for LibfabricEndpoint {
             }
             return Ok(());
         }
-        let inject_idx = match self.reserve_inject_index() {
-            Some(idx) => idx,
-            None => {
+        let tx_idx = match self.reserve_tx_index() {
+            Ok(idx) => idx,
+            Err(err) => {
                 if let Some(key) = remote_info.tracked_key {
                     self.domain.release_key(key);
                 }
-                return Err(RdmaError::QueueFull);
+                return Err(err);
             }
         };
-        let slot_ptr = self.inject_ctx_ptr(inject_idx);
-        self.inject_slots[inject_idx] = InjectSlot {
+        let slot_ptr = self.inject_ctx_ptr(tx_idx);
+        self.inject_slots[tx_idx] = InjectSlot {
             context: ffi::CvfiContext::default(),
             active: true,
             remote_key: remote_info.tracked_key.unwrap_or(0),
@@ -1774,7 +1832,7 @@ impl RdmaEndpoint for LibfabricEndpoint {
             )
         };
         if ret != 0 {
-            self.release_inject_slot(inject_idx);
+            self.release_inject_slot(tx_idx);
             return Err(map_fi_error(-ret));
         }
         Ok(())

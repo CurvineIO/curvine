@@ -23,13 +23,14 @@
 mod common;
 
 use common::{
-    chunk_len, hex_decode, parse_u64, sanitize_message, total_chunks, BufferPtr, ControlReader,
-    Pattern, SlotPtr, TransferReport, RDMA_CHUNK_SIZE, RDMA_RING_SLOTS,
+    chunk_len, hex_decode, parse_u64, sanitize_message, total_chunks, BufferPtr, ConnectionGuard,
+    ControlReader, Pattern, RegisteredBuffer, SlotPtr, TransferReport, RDMA_CHUNK_SIZE,
+    RDMA_RING_SLOTS,
 };
 use crc32c::crc32c;
 use curvine_libfabric::{LibfabricDomain, LibfabricEndpoint};
 use curvine_rdma::{
-    Access, AlignedBuffer, EndpointAddr, MemoryRegion, RdmaEndpoint, RegisteredSlice, RemoteRegion,
+    Access, EndpointAddr, MemoryRegion, RdmaEndpoint, RegisteredSlice, RemoteRegion,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -54,11 +55,42 @@ fn parse_arg(args: &[String], flag: &str) -> Result<String, String> {
         .ok_or_else(|| format!("missing required argument {flag}"))
 }
 
+#[derive(Clone, Copy)]
+struct RegionGrant {
+    addr: u64,
+    key: u64,
+    len: usize,
+}
+
 struct Handshake {
     file_len: u64,
     ep_addr: Vec<u8>,
-    region_addr: u64,
-    region_key: u64,
+    region: Option<RegionGrant>,
+}
+
+fn parse_region_grant(
+    region_addr: &str,
+    region_key: &str,
+    region_len: &str,
+) -> CResult<Option<RegionGrant>> {
+    let addr = parse_u64(region_addr, "region_addr")?;
+    let key = parse_u64(region_key, "region_key")?;
+    let len = parse_u64(region_len, "region_len")?;
+    if len == 0 {
+        if addr != 0 || key != 0 {
+            return Err("empty region grant has a non-zero address or key".to_string());
+        }
+        return Ok(None);
+    }
+    if len > RDMA_CHUNK_SIZE as u64 {
+        return Err(format!(
+            "region grant length {len} exceeds chunk size {RDMA_CHUNK_SIZE}"
+        ));
+    }
+    let len = usize::try_from(len).map_err(|_| "region grant length overflows".to_string())?;
+    addr.checked_add(len as u64)
+        .ok_or_else(|| "region grant address range overflows".to_string())?;
+    Ok(Some(RegionGrant { addr, key, len }))
 }
 
 fn parse_handshake(line: &str) -> CResult<Handshake> {
@@ -70,9 +102,7 @@ fn parse_handshake(line: &str) -> CResult<Handshake> {
             if ep_addr.is_empty() {
                 return Err("server returned an empty endpoint address".to_string());
             }
-            let region_addr = parse_u64(region_addr, "region_addr")?;
-            let region_key = parse_u64(region_key, "region_key")?;
-            let region_len = parse_u64(region_len, "region_len")?;
+            let region = parse_region_grant(region_addr, region_key, region_len)?;
             let slots = slots.parse::<usize>().map_err(err_str)?;
             let chunk = chunk.parse::<usize>().map_err(err_str)?;
             if slots != RDMA_RING_SLOTS || chunk != RDMA_CHUNK_SIZE {
@@ -80,16 +110,10 @@ fn parse_handshake(line: &str) -> CResult<Handshake> {
                     "unsupported server geometry: slots={slots}, chunk={chunk}"
                 ));
             }
-            if region_len != (slots * chunk) as u64 {
-                return Err(format!(
-                    "server region length {region_len} does not match {slots}x{chunk}"
-                ));
-            }
             Ok(Handshake {
                 file_len,
                 ep_addr,
-                region_addr,
-                region_key,
+                region,
             })
         }
         _ => Err(format!("unexpected handshake: {line}")),
@@ -120,8 +144,7 @@ async fn client_put<R, W>(
     ep: &mut LibfabricEndpoint,
     region: &MemoryRegion,
     slot_base: BufferPtr,
-    server_region_addr: u64,
-    server_region_key: u64,
+    mut grant: Option<RegionGrant>,
     file_size: u64,
 ) -> CResult<()>
 where
@@ -136,15 +159,24 @@ where
 
     for seq in 0..chunks {
         let len = chunk_len(file_size, seq, RDMA_CHUNK_SIZE);
+        let current = grant
+            .take()
+            .ok_or_else(|| format!("missing PUT grant for chunk {seq}"))?;
+        if current.len != len {
+            return Err(format!(
+                "invalid PUT grant length for chunk {seq}: expected {len}, got {}",
+                current.len
+            ));
+        }
         let slot_off = SLOT * RDMA_CHUNK_SIZE;
         let data = slot_base.slot(slot_off, len);
         let crc = prepare_put_chunk(Arc::clone(&pattern), data, seq).await?;
 
         let local = RegisteredSlice::new(region, slot_off, len).map_err(err_str)?;
         let remote = RemoteRegion {
-            addr: server_region_addr + slot_off as u64,
+            addr: current.addr,
             len,
-            key: server_region_key,
+            key: current.key,
         };
         ep.post_write(local, remote, SLOT as u64).map_err(err_str)?;
 
@@ -175,12 +207,33 @@ where
         writer.flush().await.map_err(err_str)?;
 
         let line = read_response(reader).await?;
-        let rest = line
-            .strip_prefix("ACK ")
-            .ok_or_else(|| format!("unexpected ACK line: {line}"))?;
-        let slot = rest.trim().parse::<usize>().map_err(err_str)?;
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let (slot, next_grant) = match tokens.as_slice() {
+            ["ACK", slot_s, addr_s, key_s, len_s] => {
+                let slot = slot_s.parse::<usize>().map_err(err_str)?;
+                (slot, parse_region_grant(addr_s, key_s, len_s)?)
+            }
+            _ => return Err(format!("unexpected ACK line: {line}")),
+        };
         if slot != SLOT {
             return Err(format!("unexpected ACK for slot {slot}"));
+        }
+        let next_seq = seq
+            .checked_add(1)
+            .ok_or_else(|| "chunk sequence overflow".to_string())?;
+        if next_seq < chunks {
+            let next_grant =
+                next_grant.ok_or_else(|| format!("missing next PUT grant after chunk {seq}"))?;
+            let expected_len = chunk_len(file_size, next_seq, RDMA_CHUNK_SIZE);
+            if next_grant.len != expected_len {
+                return Err(format!(
+                    "invalid next PUT grant length for chunk {next_seq}: expected {expected_len}, got {}",
+                    next_grant.len
+                ));
+            }
+            grant = Some(next_grant);
+        } else if next_grant.is_some() {
+            return Err(format!("unexpected PUT grant after final chunk {seq}"));
         }
     }
 
@@ -227,8 +280,6 @@ async fn client_get<R, W>(
     ep: &mut LibfabricEndpoint,
     region: &MemoryRegion,
     slot_base: BufferPtr,
-    server_region_addr: u64,
-    server_region_key: u64,
     file_size: u64,
 ) -> CResult<()>
 where
@@ -251,20 +302,22 @@ where
         writer.flush().await.map_err(err_str)?;
 
         let line = reader.read_line().await?;
-        if line.starts_with("ERR") {
-            return Err(line);
+        if let Some(message) = line.strip_prefix("ERR ") {
+            return Err(format!("server error: {message}"));
         }
         let rest = line
             .strip_prefix("READY ")
             .ok_or_else(|| format!("unexpected line: {line}"))?;
         let tokens: Vec<&str> = rest.split_whitespace().collect();
-        let (ready_seq, slot, ready_len, server_crc) = match tokens.as_slice() {
-            [seq_s, slot_s, len_s, crc_s] => {
+        let (ready_seq, slot, ready_len, server_crc, grant) = match tokens.as_slice() {
+            [seq_s, slot_s, len_s, crc_s, addr_s, key_s, region_len_s] => {
                 let ready_seq = parse_u64(seq_s, "seq")?;
                 let slot = slot_s.parse::<usize>().map_err(err_str)?;
                 let ready_len = len_s.parse::<usize>().map_err(err_str)?;
                 let crc = u32::from_str_radix(crc_s, 16).map_err(err_str)?;
-                (ready_seq, slot, ready_len, crc)
+                let grant = parse_region_grant(addr_s, key_s, region_len_s)?
+                    .ok_or_else(|| format!("missing READY grant for seq {seq}"))?;
+                (ready_seq, slot, ready_len, crc, grant)
             }
             _ => return Err(format!("unexpected READY line: {line}")),
         };
@@ -273,13 +326,19 @@ where
                 "unexpected READY for seq={seq} slot={SLOT} len={len}: got seq={ready_seq} slot={slot} len={ready_len}"
             ));
         }
+        if grant.len != len {
+            return Err(format!(
+                "invalid READY grant length for seq={seq}: expected {len}, got {}",
+                grant.len
+            ));
+        }
 
         let slot_off = SLOT * RDMA_CHUNK_SIZE;
         let local = RegisteredSlice::new(region, slot_off, len).map_err(err_str)?;
         let remote = RemoteRegion {
-            addr: server_region_addr + slot_off as u64,
+            addr: grant.addr,
             len,
-            key: server_region_key,
+            key: grant.key,
         };
         ep.post_read(local, remote, SLOT as u64).map_err(err_str)?;
 
@@ -352,24 +411,34 @@ async fn run(connect: &str, path: &str, node: &str, op: Op) -> CResult<()> {
     let response = read_response(&mut reader).await?;
     let handshake = parse_handshake(&response)?;
     let file_size = handshake.file_len;
+    let requested_put_size = match &op {
+        Op::Put { size } => Some(*size),
+        Op::Get => None,
+    };
+    if let Some(size) = requested_put_size {
+        if file_size != size {
+            return Err(format!(
+                "server echoed PUT size {file_size}, expected {size}"
+            ));
+        }
+    }
 
-    let domain = LibfabricDomain::open_with_node(node).map_err(err_str)?;
-    let mut ep = domain
+    let domain = Arc::new(LibfabricDomain::open_with_node(node).map_err(err_str)?);
+    let ep = domain
         .create_endpoint(TX_DEPTH, RX_DEPTH)
         .map_err(err_str)?;
-    let mut buf = AlignedBuffer::new(RDMA_RING_SLOTS * RDMA_CHUNK_SIZE).map_err(err_str)?;
-    // SAFETY: `buf` lives until the matching deregister below, and the control
-    // protocol keeps each slot stable while an RMA operation is in flight.
-    let region = unsafe {
-        domain
-            .register(buf.as_mut_slice(), Access::data_plane())
-            .map_err(err_str)?
-    };
-    let slot_base = BufferPtr::new(buf.as_ptr() as *mut u8);
+    let buffer = RegisteredBuffer::new(RDMA_RING_SLOTS * RDMA_CHUNK_SIZE).map_err(err_str)?;
+    let mut conn = ConnectionGuard::new(domain, ep, buffer);
+    let slot_base = conn.base();
+    let buffer_len = RDMA_RING_SLOTS * RDMA_CHUNK_SIZE;
+    let mut local_slot = slot_base.slot(0, buffer_len);
+    let local_access = Access::from_bits(Access::LOCAL_WRITE).map_err(err_str)?;
+    let region = conn.register(local_slot.as_mut_slice(), local_access)?;
     let server_addr = EndpointAddr::from_bytes(handshake.ep_addr.clone());
 
-    let transfer = async {
-        ep.connect(&server_addr, HANDSHAKE_TIMEOUT_MS)
+    let transfer: CResult<()> = async {
+        conn.ep_mut()
+            .connect(&server_addr, HANDSHAKE_TIMEOUT_MS)
             .await
             .map_err(err_str)?;
         match op {
@@ -377,11 +446,10 @@ async fn run(connect: &str, path: &str, node: &str, op: Op) -> CResult<()> {
                 client_put(
                     &mut reader,
                     &mut writer,
-                    &mut ep,
+                    conn.ep_mut(),
                     &region,
-                    slot_base,
-                    handshake.region_addr,
-                    handshake.region_key,
+                    slot_base.clone(),
+                    handshake.region,
                     file_size,
                 )
                 .await
@@ -390,11 +458,9 @@ async fn run(connect: &str, path: &str, node: &str, op: Op) -> CResult<()> {
                 client_get(
                     &mut reader,
                     &mut writer,
-                    &mut ep,
+                    conn.ep_mut(),
                     &region,
-                    slot_base,
-                    handshake.region_addr,
-                    handshake.region_key,
+                    slot_base.clone(),
                     file_size,
                 )
                 .await
@@ -409,28 +475,7 @@ async fn run(connect: &str, path: &str, node: &str, op: Op) -> CResult<()> {
             .await;
         let _ = writer.flush().await;
     }
-    let shutdown = ep.shutdown();
-    let deregister = if shutdown.is_ok() {
-        domain.deregister(&region)
-    } else {
-        Ok(())
-    };
-    let cleanup = match (shutdown, deregister) {
-        (Err(err), _) => Err(format!("shutdown failed: {err}")),
-        (Ok(()), Err(err)) => Err(format!("deregister failed: {err}")),
-        (Ok(()), Ok(())) => Ok(()),
-    };
-    if cleanup.is_ok() {
-        drop(buf);
-    } else {
-        eprintln!("RDMA cleanup failed; retaining registered buffer allocation");
-        std::mem::forget(buf);
-    }
-    match (transfer, cleanup) {
-        (Err(err), _) => Err(err),
-        (Ok(()), Err(err)) => Err(err),
-        (Ok(()), Ok(())) => Ok(()),
-    }
+    conn.finish(transfer)
 }
 
 #[tokio::main]
