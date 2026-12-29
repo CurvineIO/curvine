@@ -374,7 +374,7 @@ func TestStageVolumeLockedSkipsFuseRootMkdir(t *testing.T) {
 			return fmt.Errorf("unexpected mkdir for FUSE root %s", path)
 		},
 	}
-	if _, err := n.stageVolumeLocked(context.Background(), "req-root", "72b342c5@/data@vol-root", master, "/data", nil, mnt, cluster, mnt); err != nil {
+	if _, _, err := n.stageVolumeLocked(context.Background(), "req-root", "72b342c5@/data@vol-root", master, "/data", nil, mnt, cluster, mnt, true); err != nil {
 		t.Fatalf("stageVolumeLocked(FUSE root): %v", err)
 	}
 	if got := mkdirCalls.Load(); got != 0 {
@@ -386,7 +386,7 @@ func TestStageVolumeLockedSkipsFuseRootMkdir(t *testing.T) {
 		mkdirCalls.Add(1)
 		return os.MkdirAll(path, perm)
 	}
-	if _, err := n.stageVolumeLocked(context.Background(), "req-stage", "72b342c5@/data@vol-stage", master, "/data", nil, mnt, cluster, stagePath); err != nil {
+	if _, _, err := n.stageVolumeLocked(context.Background(), "req-stage", "72b342c5@/data@vol-stage", master, "/data", nil, mnt, cluster, stagePath, true); err != nil {
 		t.Fatalf("stageVolumeLocked(explicit staging path): %v", err)
 	}
 	if got := mkdirCalls.Load(); got != 1 {

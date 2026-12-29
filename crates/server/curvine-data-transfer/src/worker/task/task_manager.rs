@@ -23,13 +23,14 @@ use crate::worker::task::{
     TaskEnvelope, TaskOutcome, TaskStore, TaskTerminalReport, TransferPlugin,
 };
 use curvine_client_core::file::{CurvineFileSystem, FsContext};
-use curvine_config::{ClusterConf, JobConf};
+use curvine_config::{ClusterConf, JobConf, TransferConf};
 use curvine_error::FsResult;
 use curvine_metrics::{Gauge, GaugeVec, Metrics};
 use curvine_model::{
     TransferKind, TransferTaskInfo, TransferTaskReportInfo, TransferTaskResult, WorkerTaskProgress,
     WorkerTaskState,
 };
+use curvine_runtime::common::DurationUnit;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use curvine_transfer_client::TransferClient;
 use dashmap::mapref::entry::Entry;
@@ -120,6 +121,14 @@ pub struct TaskManager {
     terminal_report_pending: Arc<Semaphore>,
     terminal_recovery: TerminalRecovery,
     retained_task_limit: usize,
+    /// Cadence of the queued-attempt heartbeat: an accepted task waiting for an
+    /// execution permit reports Loading progress at this interval so the
+    /// scheduler's stale timer does not expire before the copy starts.
+    report_interval: Duration,
+    /// Scheduler stale timeout for accepted tasks. The first queued heartbeat
+    /// waits half of it (plus a per-task offset) so short queue waits send no
+    /// report traffic and a dispatch burst does not align all heartbeats.
+    task_stale_timeout: Duration,
     /// Tasks the worker has admitted and not finished: running, or waiting for
     /// a concurrency permit. Beyond `max_queued_tasks` new submissions are
     /// rejected with a retryable "queue full" response so the master paces its
@@ -295,6 +304,12 @@ impl TaskManager {
             terminal_report_semaphore,
             terminal_recovery,
             retained_task_limit,
+            report_interval: conf.job.task_report_interval,
+            task_stale_timeout: if conf.transfer.task_stale_timeout.is_zero() {
+                default_task_stale_timeout()
+            } else {
+                conf.transfer.task_stale_timeout
+            },
             terminal_report_pending: Arc::new(Semaphore::new(
                 conf.job
                     .worker_max_queued_tasks
@@ -481,6 +496,23 @@ impl TaskManager {
             .as_ref()
             .map(|metric| InFlightMetric::new(metric, kind));
 
+        // `ClusterConf::default()` carries a zero duration because only
+        // `init()` parses the string form; fall back to the configured default
+        // so the queued heartbeat never spins without waiting.
+        let report_interval = if self.report_interval.is_zero() {
+            default_task_report_interval()
+        } else {
+            self.report_interval
+        };
+        let heartbeat_interval =
+            queued_heartbeat_interval(report_interval, self.task_stale_timeout);
+        let initial_heartbeat_delay = queued_heartbeat_delay(
+            &context.info.task_id,
+            self.task_stale_timeout,
+            heartbeat_interval,
+        );
+        let heartbeat_reporter = reporter.clone();
+        let heartbeat_rt = self.rt.clone();
         // Spawn task with concurrency control: count slot first, then the
         // adaptive byte reservation when enabled.
         self.rt.spawn(async move {
@@ -497,6 +529,33 @@ impl TaskManager {
                 }),
                 ..outcome.into()
             };
+            // A queued attempt holds no permit yet; report Loading progress in
+            // its own task so a slow report endpoint never delays cancellation
+            // or a freed execution permit.
+            let queued_heartbeat = if context.info.transfer_report.is_some() {
+                let reporter = heartbeat_reporter;
+                let heartbeat_context = context.clone();
+                let job_id = heartbeat_context.info.job.job_id.clone();
+                let task_id = heartbeat_context.info.task_id.clone();
+                Some(heartbeat_rt.spawn(async move {
+                    tokio::time::sleep(initial_heartbeat_delay).await;
+                    loop {
+                        if heartbeat_context.is_cancel() {
+                            break;
+                        }
+                        let progress = heartbeat_context.progress();
+                        if let Err(err) = reporter.report(progress, None).await {
+                            debug!(
+                                "queued transfer task heartbeat report failed: job={} task={} err={}",
+                                job_id, task_id, err
+                            );
+                        }
+                        tokio::time::sleep(heartbeat_interval).await;
+                    }
+                }))
+            } else {
+                None
+            };
             let permits = tokio::select! {
                 biased;
                 _ = context.wait_for_cancel() => None,
@@ -508,6 +567,12 @@ impl TaskManager {
                     declared_bytes,
                 ) => Some(permits),
             };
+            if let Some(heartbeat) = queued_heartbeat {
+                heartbeat.abort();
+                // Wait for the aborted heartbeat to drop any in-flight report
+                // future before the executor starts sending its own progress.
+                let _ = heartbeat.await;
+            }
             // Cancellation may race a permit becoming ready on another thread.
             let permits = permits.filter(|_| !context.is_cancel());
             let mut execution = match permits {
@@ -967,6 +1032,49 @@ fn probe_sample_interval(probe_window: Duration, report_interval: Duration) -> D
     probe_window.max(report_interval)
 }
 
+fn default_task_report_interval() -> Duration {
+    DurationUnit::from_str(JobConf::DEFAULT_TASK_REPORT_INTERVAL)
+        .expect("default task report interval must be valid")
+        .as_duration()
+}
+
+fn default_task_stale_timeout() -> Duration {
+    DurationUnit::from_str(TransferConf::DEFAULT_TASK_STALE_TIMEOUT)
+        .expect("default transfer task stale timeout must be valid")
+        .as_duration()
+}
+
+/// Interval between queued attempt heartbeats. Never sleep past half the stale
+/// window, otherwise the next heartbeat can arrive after the deadline renewed
+/// by the previous one; keep a 1ms floor so the loop always yields.
+fn queued_heartbeat_interval(report_interval: Duration, stale_timeout: Duration) -> Duration {
+    report_interval
+        .min(stale_timeout / 2)
+        .max(Duration::from_millis(1))
+}
+
+/// Delay before a queued attempt's first heartbeat. Waiting half the stale
+/// timeout means tasks admitted before then send no queued report at all, and
+/// the per-task offset spreads the heartbeats of one dispatch wave.
+fn queued_heartbeat_delay(
+    task_id: &str,
+    stale_timeout: Duration,
+    report_interval: Duration,
+) -> Duration {
+    let half = stale_timeout / 2;
+    let jitter_span = report_interval.min(stale_timeout / 4);
+    let span_nanos = u64::try_from(jitter_span.as_nanos()).unwrap_or(u64::MAX);
+    if span_nanos == 0 {
+        return half;
+    }
+    let mut hash: u64 = 14695981039346656037;
+    for byte in task_id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(1099511628211);
+    }
+    half.saturating_add(Duration::from_nanos(hash % span_nanos))
+}
+
 fn sample_key(info: &TransferTaskInfo) -> String {
     let (run_id, attempt_id) = info
         .transfer_report
@@ -1040,8 +1148,9 @@ mod task_result_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        admit_task, priced_inflight_bytes, publish, release_admission, reserve_slot, AdmissionSlot,
-        JobExecutor, JobRegistry, Published, TaskContext, TaskEnvelope, TaskManager, TaskStore,
+        admit_task, priced_inflight_bytes, publish, queued_heartbeat_delay,
+        queued_heartbeat_interval, release_admission, reserve_slot, AdmissionSlot, JobExecutor,
+        JobRegistry, Published, TaskContext, TaskEnvelope, TaskManager, TaskStore,
         TaskSubmitResult,
     };
     use crate::worker::task::{JobFuture, JobPlugin, ProgressReporter, ResourceClass, TaskOutcome};
@@ -1055,6 +1164,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
     use std::thread;
+    use std::time::Duration;
 
     #[test]
     fn dropping_manager_aborts_the_probe_driver() {
@@ -1086,6 +1196,41 @@ mod tests {
             gate.upgrade().is_none(),
             "probe driver outlived its TaskManager"
         );
+    }
+
+    #[test]
+    fn queued_heartbeat_delay_stays_inside_the_stale_window() {
+        let stale = Duration::from_secs(60);
+        let interval = Duration::from_secs(10);
+        for task_id in ["task-a", "task-b", "task-c", "task-d"] {
+            let delay = queued_heartbeat_delay(task_id, stale, interval);
+            assert!(
+                delay >= stale / 2,
+                "delay must wait at least half the stale timeout"
+            );
+            assert!(
+                delay < stale,
+                "delay plus jitter must stay before the stale deadline"
+            );
+        }
+    }
+
+    #[test]
+    fn queued_heartbeat_interval_stays_inside_the_stale_window() {
+        let stale = Duration::from_secs(60);
+        let interval = queued_heartbeat_interval(Duration::from_secs(10), stale);
+        assert_eq!(interval, Duration::from_secs(10));
+        assert!(interval <= stale / 2);
+        assert!(interval >= Duration::from_millis(1));
+
+        // A report interval larger than half the stale window is clamped.
+        let clamped = queued_heartbeat_interval(Duration::from_secs(10), Duration::from_secs(20));
+        assert_eq!(clamped, Duration::from_secs(10));
+        assert!(clamped <= Duration::from_secs(20) / 2);
+
+        // Degenerate inputs still yield a non-zero interval.
+        let floor = queued_heartbeat_interval(Duration::ZERO, Duration::ZERO);
+        assert_eq!(floor, Duration::from_millis(1));
     }
 
     #[test]

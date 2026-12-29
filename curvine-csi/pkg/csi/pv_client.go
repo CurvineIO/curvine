@@ -30,7 +30,7 @@ import (
 
 // PVClient wraps Kubernetes client for PersistentVolume operations
 type PVClient struct {
-	clientset *kubernetes.Clientset
+	clientset kubernetes.Interface
 }
 
 // NewPVClient creates a new PV client
@@ -51,6 +51,8 @@ func NewPVClient() (*PVClient, error) {
 			return nil, fmt.Errorf("failed to create k8s config: %v", err)
 		}
 	}
+
+	applyK8sRequestTimeout(config)
 
 	clientset, err := kubernetes.NewForConfig(config)
 	if err != nil {

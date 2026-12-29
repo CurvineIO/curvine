@@ -244,6 +244,35 @@ fn apply_to_updates_c6_fields() {
 }
 
 #[test]
+fn failed_worker_breaker_defaults_and_cli_overrides() {
+    let conf = ClientConf::default();
+    assert_eq!(conf.failed_worker_transient_threshold, 3);
+    assert_eq!(conf.failed_worker_failure_window_ms, 60 * 1000);
+
+    let parsed = CliHarness::try_parse_from([
+        "curvine-fuse",
+        "--client.failed-worker-transient-threshold",
+        "5",
+        "--client.failed-worker-failure-window-ms",
+        "1000",
+    ])
+    .unwrap();
+    let mut conf = ClientConf::default();
+    parsed.overrides.apply_to(&mut conf).unwrap();
+    conf.init().unwrap();
+    assert_eq!(conf.failed_worker_transient_threshold, 5);
+    assert_eq!(conf.failed_worker_failure_window_ms, 1000);
+
+    let toml = r#"
+failed_worker_transient_threshold = 1
+failed_worker_failure_window_ms = 0
+"#;
+    let conf: ClientConf = toml::from_str(toml).unwrap();
+    assert_eq!(conf.failed_worker_transient_threshold, 1);
+    assert_eq!(conf.failed_worker_failure_window_ms, 0);
+}
+
+#[test]
 fn toml_legacy_time_field_aliases_preserved() {
     // The *_ms time fields were renamed from String (e.g. failed_worker_ttl = "10m")
     // to u64 milliseconds (issue #1023-style hygiene). ClientConf is #[serde(default)]

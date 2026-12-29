@@ -35,6 +35,7 @@ pub struct MountTableInner {
     bind_view_source_roots: BTreeSet<String>,
     bind_view_missing_source: Option<(String, u32)>,
     mount_child_parents: HashSet<String>,
+    fs_mode_count: usize,
 }
 
 impl MountTableInner {
@@ -110,7 +111,11 @@ impl MountTableInner {
         self.bind_view_source_roots.clear();
         self.bind_view_missing_source = None;
         self.mount_child_parents.clear();
+        self.fs_mode_count = 0;
         for entry in self.mountid2entry.values() {
+            if entry.is_fs_mode() {
+                self.fs_mode_count += 1;
+            }
             if let Some((parent, name)) = entry.cv_path.rsplit_once(Path::SEPARATOR) {
                 if !name.is_empty() {
                     self.mount_child_parents.insert(parent.to_string());
@@ -175,8 +180,8 @@ struct MountTableWriteGuard<'a> {
 }
 
 impl MountTableWriteGuard<'_> {
-    /// Keep the derived path indexes: the write does not change any mount path
-    /// or binding, so they still match `mountid2entry`.
+    /// Keep the derived indexes: the write does not change any mount path,
+    /// binding, or write type (the last is rejected by `MountManager::update_mount`).
     fn keep_path_indexes(&mut self) {
         self.refresh_indexes = false;
     }
@@ -217,6 +222,7 @@ impl MountTable {
             bind_view_source_roots: BTreeSet::new(),
             bind_view_missing_source: None,
             mount_child_parents: HashSet::new(),
+            fs_mode_count: 0,
         };
         MountTable {
             snapshot: ArcSwap::from_pointee(initial.clone()),
@@ -269,6 +275,7 @@ impl MountTable {
             bind_view_source_roots: BTreeSet::new(),
             bind_view_missing_source: None,
             mount_child_parents: HashSet::new(),
+            fs_mode_count: 0,
         };
 
         // Regular mounts first: a view may reference a source that appears
@@ -350,6 +357,12 @@ impl MountTable {
 
         *self.write_inner()? = restored;
         Ok(())
+    }
+
+    /// True when at least one mount writes through to UFS, so a journal
+    /// replay may owe it a UFS side effect.
+    pub fn has_fs_mode_mount(&self) -> bool {
+        self.snapshot.load().fs_mode_count > 0
     }
 
     // ufs maybe mounted already or has prefix overlap with existing mounts.

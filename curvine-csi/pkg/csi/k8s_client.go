@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -32,10 +33,11 @@ import (
 
 // K8sClient wraps Kubernetes client for Secret operations
 type K8sClient struct {
-	clientset  kubernetes.Interface
-	namespace  string
-	nodeName   string
-	secretName string
+	clientset      kubernetes.Interface
+	watchClientset kubernetes.Interface
+	namespace      string
+	nodeName       string
+	secretName     string
 }
 
 // NewK8sClient creates a new Kubernetes client
@@ -57,22 +59,53 @@ func NewK8sClient(namespace, nodeName string) (*K8sClient, error) {
 		}
 	}
 
-	clientset, err := kubernetes.NewForConfig(config)
+	requestConfig, watchConfig := splitK8sConfigs(config)
+	clientset, err := kubernetes.NewForConfig(requestConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create k8s clientset: %v", err)
+	}
+
+	watchClientset, err := kubernetes.NewForConfig(watchConfig)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create k8s watch clientset: %v", err)
 	}
 
 	secretName := fmt.Sprintf("curvine-csi-mount-%s", nodeName)
 
 	client := &K8sClient{
-		clientset:  clientset,
-		namespace:  namespace,
-		nodeName:   nodeName,
-		secretName: secretName,
+		clientset:      clientset,
+		watchClientset: watchClientset,
+		namespace:      namespace,
+		nodeName:       nodeName,
+		secretName:     secretName,
 	}
 
 	klog.Infof("Initialized K8s client: namespace=%s, nodeName=%s, secretName=%s", namespace, nodeName, secretName)
 	return client, nil
+}
+
+func applyK8sRequestTimeout(config *rest.Config) {
+	if config.Timeout == 0 {
+		config.Timeout = defaultK8sRequestTimeout
+	}
+}
+
+// splitK8sConfigs gives request clients a default response bound while leaving
+// the informer/watch client without that default, since a watch stream
+// legitimately stays open longer than a single request. Explicit timeouts are
+// preserved on both configs.
+func splitK8sConfigs(config *rest.Config) (*rest.Config, *rest.Config) {
+	requestConfig := rest.CopyConfig(config)
+	watchConfig := rest.CopyConfig(config)
+	applyK8sRequestTimeout(requestConfig)
+	return requestConfig, watchConfig
+}
+
+func (c *K8sClient) watchClient() kubernetes.Interface {
+	if c.watchClientset != nil {
+		return c.watchClientset
+	}
+	return c.clientset
 }
 
 // GetSecret retrieves the mount state Secret
@@ -141,7 +174,10 @@ func (c *K8sClient) GetSecretData(ctx context.Context, key string) (string, erro
 	return "", fmt.Errorf("key %s not found in secret", key)
 }
 
-const maxSecretUpdateAttempts = 5
+const (
+	defaultK8sRequestTimeout = 30 * time.Second
+	maxSecretUpdateAttempts  = 5
+)
 
 // SecretDataMutator computes the next value of one Secret key from the latest
 // value observed on each read-modify-write attempt. exists reports whether the

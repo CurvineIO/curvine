@@ -591,7 +591,10 @@ impl UnifiedFileSystem {
         mount: &MountValue,
     ) -> FsResult<CacheValidity> {
         if mount.info.read_verify_ufs {
-            let ufs_status = mount.ufs()?.get_status(ufs_path).await?;
+            let ufs_status = mount
+                .ufs()?
+                .get_status_hinted(ufs_path, cv_status.is_dir)
+                .await?;
             if cv_status.cv_valid(Some(&ufs_status)) {
                 Ok(CacheValidity::Valid)
             } else {
@@ -799,8 +802,7 @@ impl UnifiedFileSystem {
     /// Curvine copy from its UFS backing object (UFS -> Curvine).
     ///
     /// `requested_path` may name either side; the command always carries both.
-    /// Cache mode treats the UFS object as authoritative, so it must exist
-    /// before anything is submitted.
+    /// Cache mode treats the UFS object as authoritative.
     ///
     /// Only the cache-mode paths build transfers this way. FsMode write-back is
     /// Curvine -> UFS and belongs to the master's journal replay, so
@@ -824,9 +826,6 @@ impl UnifiedFileSystem {
         // first job's policy; a later submit with a different policy dedups
         // onto it (one inode has one policy).
         let cv_path = self.mount_cache.canonical_cv_path(&cv_path)?;
-        // Resolving the UFS handler fails for a mount without usable UFS
-        // backing, and the UFS object itself has to be there already.
-        mount.ufs()?.get_status(&ufs_path).await?;
 
         // Normalize the Curvine side: `cv://authority/path` and `/path` are
         // one job key, and the server normalizes the target but not the id.
@@ -869,8 +868,8 @@ impl UnifiedFileSystem {
     ///   [`FileStatus::ufs_valid`] holds, i.e. until the exporter has stamped the
     ///   UFS snapshot (`ufs_mtime`, `len`) that the object actually carries.
     ///
-    /// In both modes an unmounted path, or a mount without usable UFS backing,
-    /// fails before anything is submitted or awaited.
+    /// In both modes an unmounted path fails before anything is submitted or
+    /// awaited.
     pub async fn wait_job_complete(&self, path: &Path, fail_if_not_found: bool) -> FsResult<()> {
         let mount = self
             .mount_cache
@@ -1000,15 +999,17 @@ impl UnifiedFileSystem {
                 // a vanished inode can be told apart from a UFS object that has
                 // not appeared yet.
                 match self.cv.get_status(cv_path).await {
-                    Ok(cv_status) => match ufs.get_status(ufs_path).await {
-                        Ok(ufs_status) => {
-                            if cv_status.ufs_valid(&ufs_status) {
-                                return Ok(());
+                    Ok(cv_status) => {
+                        match ufs.get_status_hinted(ufs_path, cv_status.is_dir).await {
+                            Ok(ufs_status) => {
+                                if cv_status.ufs_valid(&ufs_status) {
+                                    return Ok(());
+                                }
+                                last_err = None;
                             }
-                            last_err = None;
+                            Err(err) => last_err = Some(err),
                         }
-                        Err(err) => last_err = Some(err),
-                    },
+                    }
                     Err(err) if fail_if_not_found && is_not_found(&err) => return Err(err),
                     Err(err) => last_err = Some(err),
                 }
@@ -1736,7 +1737,9 @@ impl FileSystem<UnifiedWriter, UnifiedReader> for UnifiedFileSystem {
                             Ok(v)
                         }
                         CacheValidity::Invalid(Some(ufs_status)) => Ok(ufs_status),
-                        CacheValidity::Invalid(None) => mnt.ufs()?.get_status(&ufs_path).await,
+                        CacheValidity::Invalid(None) => {
+                            mnt.ufs()?.get_status_hinted(&ufs_path, v.is_dir).await
+                        }
                     },
 
                     Err(e) => {

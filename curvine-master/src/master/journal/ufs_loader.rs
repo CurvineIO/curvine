@@ -1207,24 +1207,20 @@ impl UfsLoader {
         if !e.file.is_complete() || e.file.ufs_only() {
             return Ok(());
         }
-
-        let entry_path = Path::from_str(&e.path)?;
-        let Some((_, mnt)) = self.get_mnt(&entry_path)? else {
+        if !self.mount_manager.has_fs_mode_mount() {
             return Ok(());
-        };
+        }
 
         // Rebuild via inode id so rename-after-open still exports to the live path.
-        // Only fall back to e.path on typed not-found; store / corruption errors propagate.
+        // A missing inode has nothing to export, and its journaled request path may
+        // already name an unrelated replacement file. Store / corruption errors propagate.
         let path = match self.get_real_path(e.file.id) {
             Ok(path) => path,
-            Err(FsError::FileNotFound(_)) => {
-                warn!(
-                    "complete_file: inode {} not found, fallback to entry.path={}",
-                    e.file.id, e.path
-                );
-                entry_path
-            }
+            Err(FsError::FileNotFound(_)) => return Ok(()),
             Err(err) => return Err(err.into()),
+        };
+        let Some((_, mnt)) = self.get_mnt(&path)? else {
+            return Ok(());
         };
         self.submit_export_task(&path, &mnt).await?;
         Ok(())
