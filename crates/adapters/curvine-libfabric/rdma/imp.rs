@@ -28,8 +28,6 @@ use std::time::{Duration, Instant};
 
 const MAX_REGION_ID: u64 = (1u64 << 24) - 1;
 const MAX_REGION_LEN: u64 = 1u64 << 40;
-const OFFSET_BITS: u32 = 40;
-const OFFSET_MASK: u64 = (1u64 << OFFSET_BITS) - 1;
 const OWNER_SHIFT: u32 = 24;
 const OWNER_MASK: u64 = (1u64 << (64 - OWNER_SHIFT)) - 1;
 const CONNECT_POLL_INTERVAL: Duration = Duration::from_micros(500);
@@ -71,7 +69,6 @@ impl AddrBuf {
 
 struct RegionRecord {
     id: u64,
-    offset_slot: u64,
     key: u64,
     base_ptr: u64,
     len: usize,
@@ -85,7 +82,7 @@ impl RegionRecord {
         if virt_addr {
             self.base_ptr
         } else {
-            self.offset_slot << OFFSET_BITS
+            0
         }
     }
 }
@@ -130,17 +127,21 @@ struct DomainInner {
 
 impl Drop for DomainInner {
     fn drop(&mut self) {
-        let table = {
+        let mut all_closed = true;
+        {
             let mut regions = lock(&self.regions);
-            let mrs: Vec<usize> = regions.by_id.drain().map(|(_, record)| record.mr).collect();
+            for (_, record) in regions.by_id.drain() {
+                let ret = unsafe { ffi::cvfi_mr_close(record.mr as *mut c_void) };
+                if ret != 0 {
+                    all_closed = false;
+                }
+            }
             regions.by_key.clear();
             regions.unavailable_key_regions = 0;
-            mrs
-        };
-        for mr in table {
-            unsafe { ffi::cvfi_mr_close(mr as *mut c_void) };
         }
-        unsafe { ffi::cvfi_domain_close(self.raw.0) };
+        if all_closed {
+            let _ = unsafe { ffi::cvfi_domain_close(self.raw.0) };
+        }
     }
 }
 
@@ -321,7 +322,6 @@ impl DomainInner {
         let base_ptr = buffer.as_mut_ptr() as u64;
         let record = RegionRecord {
             id,
-            offset_slot: seq,
             key,
             base_ptr,
             len: buffer.len(),
@@ -332,8 +332,10 @@ impl DomainInner {
         let mut regions = lock(&self.regions);
         let key_available = key != FI_KEY_NOTAVAIL;
         if key_available && regions.by_key.contains_key(&key) {
-            drop(regions);
-            unsafe { ffi::cvfi_mr_close(mr) };
+            let ret = unsafe { ffi::cvfi_mr_close(mr) };
+            if ret != 0 {
+                return Err(map_fi_error(-ret));
+            }
             return Err(RdmaError::InvalidConfig(
                 "libfabric memory region key conflict".into(),
             ));
@@ -355,34 +357,34 @@ impl DomainInner {
     }
 
     fn deregister(&self, region: &MemoryRegion) -> RdmaResult<()> {
-        let record = {
-            let mut regions = lock(&self.regions);
-            let existing = regions.by_id.get(&region.id).ok_or_else(|| {
-                RdmaError::InvalidConfig(format!("region {} is not registered", region.id))
-            })?;
-            if existing.key != region.key
-                || existing.len != region.len
-                || existing.base_addr(self.virt_addr) != region.addr
-            {
-                return Err(RdmaError::InvalidConfig(
-                    "region descriptor does not match registration".into(),
-                ));
-            }
-            if existing.inflight > 0 {
-                return Err(RdmaError::InvalidConfig(format!(
-                    "region {} still has in-flight operations",
-                    region.id
-                )));
-            }
-            let record = regions.by_id.remove(&region.id).unwrap();
-            if record.key == FI_KEY_NOTAVAIL {
-                regions.unavailable_key_regions = regions.unavailable_key_regions.saturating_sub(1);
-            } else if regions.by_key.get(&record.key).copied() == Some(region.id) {
-                regions.by_key.remove(&record.key);
-            }
-            record
-        };
-        unsafe { ffi::cvfi_mr_close(record.mr as *mut c_void) };
+        let mut regions = lock(&self.regions);
+        let existing = regions.by_id.get(&region.id).ok_or_else(|| {
+            RdmaError::InvalidConfig(format!("region {} is not registered", region.id))
+        })?;
+        if existing.key != region.key
+            || existing.len != region.len
+            || existing.base_addr(self.virt_addr) != region.addr
+        {
+            return Err(RdmaError::InvalidConfig(
+                "region descriptor does not match registration".into(),
+            ));
+        }
+        if existing.inflight > 0 {
+            return Err(RdmaError::InvalidConfig(format!(
+                "region {} still has in-flight operations",
+                region.id
+            )));
+        }
+        let ret = unsafe { ffi::cvfi_mr_close(existing.mr as *mut c_void) };
+        if ret != 0 {
+            return Err(map_fi_error(-ret));
+        }
+        let record = regions.by_id.remove(&region.id).unwrap();
+        if record.key == FI_KEY_NOTAVAIL {
+            regions.unavailable_key_regions = regions.unavailable_key_regions.saturating_sub(1);
+        } else if regions.by_key.get(&record.key).copied() == Some(region.id) {
+            regions.by_key.remove(&record.key);
+        }
         Ok(())
     }
 
@@ -459,15 +461,8 @@ impl DomainInner {
             .ok_or_else(|| RdmaError::InvalidConfig("rma range overflow".into()))?;
 
         if !trust_local {
-            let lf_addr = if self.virt_addr {
-                remote.addr
-            } else if remote.addr >= MAX_REGION_LEN {
-                remote.addr & OFFSET_MASK
-            } else {
-                remote.addr
-            };
             return Ok(RemoteInfo {
-                addr: lf_addr,
+                addr: remote.addr,
                 key: remote.key,
                 tracked_key: None,
             });
@@ -500,11 +495,6 @@ impl DomainInner {
                 record.key,
             )
         };
-        if !access.contains(need_bit) {
-            return Err(RdmaError::PermissionDenied(format!(
-                "region lacks access bit {need_bit}"
-            )));
-        }
         let offset = remote
             .addr
             .checked_sub(base)
@@ -517,12 +507,16 @@ impl DomainInner {
                 "rma {op} range exceeds region"
             )));
         }
-        let lf_addr = if self.virt_addr { remote.addr } else { offset };
+        if !access.contains(need_bit) {
+            return Err(RdmaError::PermissionDenied(format!(
+                "region lacks access bit {need_bit}"
+            )));
+        }
         if let Some(record) = regions.by_id.get_mut(&record_id) {
             record.inflight += 1;
         }
         Ok(RemoteInfo {
-            addr: lf_addr,
+            addr: remote.addr,
             key,
             tracked_key: Some(remote.key),
         })
@@ -567,6 +561,16 @@ impl OpSlot {
     fn clear(&mut self) {
         *self = OpSlot::default();
     }
+}
+
+const INJECT_TRACK_SLOTS: usize = 16;
+
+#[derive(Clone, Copy, Default)]
+struct InjectSlot {
+    context: ffi::CvfiContext,
+    active: bool,
+    remote_key: u64,
+    has_remote_key: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -685,6 +689,8 @@ impl LibfabricDomain {
             tx_depth,
             rx_depth,
             slots: slots.into_boxed_slice(),
+            inject_slots: [InjectSlot::default(); INJECT_TRACK_SLOTS],
+            pending_cq_error: None,
             tx_free,
             rx_free,
             peer_raw: None,
@@ -707,6 +713,8 @@ pub struct LibfabricEndpoint {
     tx_depth: usize,
     rx_depth: usize,
     slots: Box<[OpSlot]>,
+    inject_slots: [InjectSlot; INJECT_TRACK_SLOTS],
+    pending_cq_error: Option<i32>,
     tx_free: Vec<usize>,
     rx_free: Vec<usize>,
     peer_raw: Option<Vec<u8>>,
@@ -715,19 +723,14 @@ pub struct LibfabricEndpoint {
     ready: VecDeque<Completion>,
 }
 
-struct ConnectGuard {
-    ep: *mut LibfabricEndpoint,
+struct ConnectGuard<'a> {
+    ep: &'a mut LibfabricEndpoint,
     armed: bool,
 }
 
-unsafe impl Send for ConnectGuard {}
-
-impl ConnectGuard {
-    fn new(ep: &mut LibfabricEndpoint) -> Self {
-        Self {
-            ep: ep as *mut LibfabricEndpoint,
-            armed: true,
-        }
+impl<'a> ConnectGuard<'a> {
+    fn new(ep: &'a mut LibfabricEndpoint) -> Self {
+        Self { ep, armed: true }
     }
 
     fn disarm(&mut self) {
@@ -735,12 +738,11 @@ impl ConnectGuard {
     }
 }
 
-impl Drop for ConnectGuard {
+impl Drop for ConnectGuard<'_> {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
+        if self.armed {
+            self.ep.abort_connect();
         }
-        unsafe { (*self.ep).abort_connect() };
     }
 }
 
@@ -773,6 +775,54 @@ impl LibfabricEndpoint {
     fn slot_ctx_ptr(&self, idx: usize) -> *mut c_void {
         let slot = self.slots.as_ptr().wrapping_add(idx) as *mut OpSlot;
         unsafe { std::ptr::addr_of_mut!((*slot).context) as *mut c_void }
+    }
+
+    fn inject_slot_index(&self, ctx: usize) -> Option<usize> {
+        if self.inject_slots.is_empty() {
+            return None;
+        }
+        let base = std::ptr::addr_of!(self.inject_slots[0].context) as usize;
+        if ctx < base {
+            return None;
+        }
+        let off = ctx - base;
+        let size = std::mem::size_of::<InjectSlot>();
+        if size == 0 || !off.is_multiple_of(size) {
+            return None;
+        }
+        let idx = off / size;
+        if idx < self.inject_slots.len() {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    fn inject_ctx_ptr(&self, idx: usize) -> *mut c_void {
+        let slot = self.inject_slots.as_ptr().wrapping_add(idx) as *mut InjectSlot;
+        unsafe { std::ptr::addr_of_mut!((*slot).context) as *mut c_void }
+    }
+
+    fn reserve_inject_index(&self) -> Option<usize> {
+        self.inject_slots.iter().position(|slot| !slot.active)
+    }
+
+    fn release_inject_slot(&mut self, idx: usize) -> Option<InjectSlot> {
+        if !self.inject_slots[idx].active {
+            return None;
+        }
+        let slot = self.inject_slots[idx];
+        self.inject_slots[idx] = InjectSlot::default();
+        if slot.has_remote_key {
+            self.domain.release_key(slot.remote_key);
+        }
+        Some(slot)
+    }
+
+    fn record_cq_error(&mut self, err: i32) {
+        if self.pending_cq_error.is_none() {
+            self.pending_cq_error = Some(err);
+        }
     }
 
     fn reserve_tx_index(&mut self) -> RdmaResult<usize> {
@@ -849,10 +899,65 @@ impl LibfabricEndpoint {
 
     fn abort_connect(&mut self) {
         if self.state == EpState::Connecting {
-            let _ = self.handle_disconnect(None);
+            let _ = self.restore_listening();
         } else {
             self.release_target_reservation();
         }
+    }
+
+    fn restore_listening(&mut self) -> RdmaResult<()> {
+        self.restore_listening_with(false)
+    }
+
+    fn restore_listening_with(&mut self, keep_port: bool) -> RdmaResult<()> {
+        self.release_target_reservation();
+        self.peer_raw = None;
+        self.peer_same_domain = false;
+        let ret = unsafe { ffi::cvfi_ep_relisten(self.raw.0, i32::from(keep_port)) };
+        if ret != 0 {
+            let code = -ret;
+            self.last_error = Some(code);
+            let close_result = self.close_and_flush();
+            self.state = EpState::Disconnected;
+            self.mark_disconnected();
+            return match close_result {
+                Ok(()) => Err(map_fi_error(code)),
+                Err(err) => Err(err),
+            };
+        }
+        let mut addr_buf = AddrBuf::new();
+        let mut addr_len = addr_buf.0.len();
+        let addr_ret =
+            unsafe { ffi::cvfi_ep_local_addr(self.raw.0, addr_buf.0.as_mut_ptr(), &mut addr_len) };
+        if addr_ret != 0 || addr_len == 0 || addr_len > addr_buf.0.len() {
+            let close_result = self.close_and_flush();
+            self.state = EpState::Disconnected;
+            self.mark_disconnected();
+            return match close_result {
+                Ok(()) => Err(RdmaError::InvalidConfig(
+                    "libfabric returned an invalid listener address".into(),
+                )),
+                Err(err) => Err(err),
+            };
+        }
+        let new_raw = addr_buf.0[..addr_len].to_vec();
+        if new_raw != self.local_raw {
+            self.domain.remove_meta(&self.local_raw, &self.meta);
+            self.local_raw = new_raw;
+            self.local_addr = addr::encode(&self.local_raw);
+        }
+        self.state = EpState::Listening;
+        self.last_error = None;
+        {
+            let mut meta = lock(&self.meta);
+            meta.state = MetaState::Listening;
+            meta.remote_addr = None;
+            meta.pending = 0;
+            meta.peer = None;
+        }
+        self.domain
+            .register_meta(self.local_raw.clone(), self.meta.clone());
+        Ok(())
     }
 
     fn mark_closed(&mut self, remove_registry: bool) {
@@ -907,24 +1012,45 @@ impl LibfabricEndpoint {
                     .push_back(Completion::err(slot.user_ctx, RdmaError::NotConnected));
             }
         }
+        let mut keys = Vec::new();
+        for slot in &mut self.inject_slots {
+            if slot.active {
+                let released = std::mem::take(slot);
+                if released.has_remote_key {
+                    keys.push(released.remote_key);
+                }
+            }
+        }
+        for key in keys {
+            self.domain.release_key(key);
+        }
     }
 
     fn handle_cq_entry(&mut self, ctx: usize, len: usize, is_error: bool, err: i32) {
-        let idx = match self.slot_index(ctx) {
-            Some(idx) => idx,
-            None => return,
-        };
-        let slot = match self.release_slot(idx) {
-            Some(slot) => slot,
-            None => return,
-        };
-        let completion = if is_error {
-            Completion::err(slot.user_ctx, map_fi_error(err))
-        } else {
-            let transferred = if slot.is_rx { len } else { slot.expected_len };
-            Completion::ok(slot.user_ctx, transferred)
-        };
-        self.ready.push_back(completion);
+        if let Some(idx) = self.slot_index(ctx) {
+            let slot = match self.release_slot(idx) {
+                Some(slot) => slot,
+                None => return,
+            };
+            let completion = if is_error {
+                Completion::err(slot.user_ctx, map_fi_error(err))
+            } else {
+                let transferred = if slot.is_rx { len } else { slot.expected_len };
+                Completion::ok(slot.user_ctx, transferred)
+            };
+            self.ready.push_back(completion);
+            return;
+        }
+        if let Some(idx) = self.inject_slot_index(ctx) {
+            let _ = self.release_inject_slot(idx);
+            if is_error {
+                self.record_cq_error(err);
+            }
+            return;
+        }
+        if is_error {
+            self.record_cq_error(err);
+        }
     }
 
     fn drain_cq_into_ready(&mut self) -> RdmaResult<()> {
@@ -949,6 +1075,9 @@ impl LibfabricEndpoint {
             if count < entries.len() {
                 break;
             }
+        }
+        if let Some(err) = self.pending_cq_error.take() {
+            return Err(map_fi_error(err));
         }
         Ok(())
     }
@@ -979,47 +1108,56 @@ impl LibfabricEndpoint {
         Ok(())
     }
 
-    fn on_connected_event(&mut self) {
+    fn on_connected_event(&mut self) -> RdmaResult<bool> {
         if !matches!(self.state, EpState::Connecting | EpState::Accepting) {
-            return;
+            return Ok(true);
         }
+        let was_accepting = self.state == EpState::Accepting;
+        let peer_raw = self.query_getpeer();
+        let Some(raw) = peer_raw else {
+            if was_accepting {
+                // A peer may cancel or time out before the connection request
+                // is accepted. The provider can still report FI_CONNECTED for
+                // that stale request without peer data; drop it and restore
+                // the listener on the same port so queued requests are kept.
+                self.restore_listening_with(true)?;
+                return Ok(false);
+            }
+            self.last_error = Some(libc::ENODATA);
+            let restore = self.restore_listening();
+            return Err(restore.err().unwrap_or(RdmaError::NotConnected));
+        };
         self.state = EpState::Connected;
         self.last_error = None;
         self.release_target_reservation();
-
-        let peer_raw = self.query_getpeer();
-        if let Some(raw) = peer_raw.clone() {
-            self.peer_raw = Some(raw.clone());
-            let peer_addr = addr::encode(&raw);
-            let local_addr = self.local_addr.clone();
+        self.peer_raw = Some(raw.clone());
+        let peer_addr = addr::encode(&raw);
+        let local_addr = self.local_addr.clone();
+        {
+            let mut meta = lock(&self.meta);
+            meta.state = MetaState::Connected;
+            if meta.remote_addr.is_none() {
+                meta.remote_addr = Some(peer_addr);
+            }
+            meta.pending = 0;
+        }
+        let peer_meta = self.domain.lookup_meta(&raw);
+        self.peer_same_domain = peer_meta.is_some();
+        if let Some(peer_meta) = peer_meta {
             {
-                let mut meta = lock(&self.meta);
+                let mut meta = lock(&peer_meta);
                 meta.state = MetaState::Connected;
                 if meta.remote_addr.is_none() {
-                    meta.remote_addr = Some(peer_addr);
+                    meta.remote_addr = Some(local_addr);
                 }
                 meta.pending = 0;
+                meta.peer = Some(Arc::downgrade(&self.meta));
             }
-            let peer_meta = self.domain.lookup_meta(&raw);
-            self.peer_same_domain = peer_meta.is_some();
-            if let Some(peer_meta) = peer_meta {
-                {
-                    let mut meta = lock(&peer_meta);
-                    meta.state = MetaState::Connected;
-                    if meta.remote_addr.is_none() {
-                        meta.remote_addr = Some(local_addr);
-                    }
-                    meta.pending = 0;
-                    meta.peer = Some(Arc::downgrade(&self.meta));
-                }
-                lock(&self.meta).peer = Some(Arc::downgrade(&peer_meta));
-            }
-        } else {
-            self.peer_same_domain = false;
-            lock(&self.meta).state = MetaState::Connected;
+            lock(&self.meta).peer = Some(Arc::downgrade(&peer_meta));
         }
 
         let _ = self.post_queued_recvs();
+        Ok(true)
     }
 
     fn handle_disconnect(&mut self, err: Option<i32>) -> RdmaResult<()> {
@@ -1048,7 +1186,16 @@ impl LibfabricEndpoint {
         if self.c_closed {
             return Ok(());
         }
-        if matches!(self.state, EpState::Connecting | EpState::Connected) {
+        if self.state == EpState::Connecting {
+            let disconnected = {
+                let meta = lock(&self.meta);
+                meta.state == MetaState::Disconnected || meta.remote_addr.is_none()
+            };
+            if disconnected {
+                let restore = self.restore_listening();
+                return Err(restore.err().unwrap_or(RdmaError::NotConnected));
+            }
+        } else if self.state == EpState::Connected {
             let disconnected = {
                 let meta = lock(&self.meta);
                 meta.state == MetaState::Disconnected || meta.remote_addr.is_none()
@@ -1072,13 +1219,24 @@ impl LibfabricEndpoint {
                     lock(&self.meta).state = MetaState::Accepting;
                 }
                 ffi::CVFI_EVENT_CONNECTED => {
-                    self.on_connected_event();
-                    break;
+                    if self.on_connected_event()? {
+                        break;
+                    }
+                    continue;
                 }
                 ffi::CVFI_EVENT_SHUTDOWN => {
+                    if self.state == EpState::Connecting {
+                        let restore = self.restore_listening();
+                        return Err(restore.err().unwrap_or(RdmaError::NotConnected));
+                    }
                     return self.handle_disconnect(None);
                 }
                 ffi::CVFI_EVENT_ERROR => {
+                    if self.state == EpState::Connecting {
+                        self.last_error = Some(event.err);
+                        let restore = self.restore_listening();
+                        return Err(restore.err().unwrap_or_else(|| map_fi_error(event.err)));
+                    }
                     return self.handle_disconnect(Some(event.err));
                 }
                 _ => {}
@@ -1227,25 +1385,28 @@ impl RdmaEndpoint for LibfabricEndpoint {
             if ret != 0 {
                 let code = -ret;
                 self.last_error = Some(code);
-                let _ = self.handle_disconnect(Some(code));
+                let _ = self.restore_listening();
                 return Err(map_fi_error(code));
             }
             let mut guard = ConnectGuard::new(self);
             let deadline = Instant::now().checked_add(Duration::from_millis(timeout_ms));
             loop {
-                if let Err(err) = self.pump_eq_events() {
+                if let Err(err) = guard.ep.pump_eq_events() {
                     guard.disarm();
-                    let _ = self.handle_disconnect(None);
+                    if guard.ep.state == EpState::Connecting {
+                        let _ = guard.ep.restore_listening();
+                    }
                     return Err(err);
                 }
-                match self.state {
+                match guard.ep.state {
                     EpState::Connected => {
                         guard.disarm();
                         return Ok(());
                     }
                     EpState::Disconnected | EpState::Closed => {
                         guard.disarm();
-                        let err = self
+                        let err = guard
+                            .ep
                             .last_error
                             .take()
                             .map(map_fi_error)
@@ -1256,7 +1417,7 @@ impl RdmaEndpoint for LibfabricEndpoint {
                 }
                 if timeout_ms == 0 || deadline.is_none_or(|d| Instant::now() >= d) {
                     guard.disarm();
-                    self.handle_disconnect(None)?;
+                    let _ = guard.ep.restore_listening();
                     return Err(RdmaError::Timeout);
                 }
                 tokio::time::sleep(CONNECT_POLL_INTERVAL).await;
@@ -1302,14 +1463,29 @@ impl RdmaEndpoint for LibfabricEndpoint {
     }
 
     fn poll_completions(&mut self, out: &mut Vec<Completion>) -> RdmaResult<usize> {
+        let mut first_error = None;
         if self.state == EpState::Disconnected && !self.c_closed {
-            self.close_and_flush()?;
+            if let Err(err) = self.close_and_flush() {
+                first_error = Some(err);
+            }
         }
         if !self.c_closed {
-            self.drain_cq_into_ready()?;
-            self.pump_eq_events()?;
+            if let Err(err) = self.drain_cq_into_ready() {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+            if let Err(err) = self.pump_eq_events() {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
         }
-        Ok(self.complete_ready(out))
+        let count = self.complete_ready(out);
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(count),
+        }
     }
 
     fn post_send(&mut self, local: RegisteredSlice<'_>, ctx: u64) -> RdmaResult<()> {
@@ -1565,6 +1741,28 @@ impl RdmaEndpoint for LibfabricEndpoint {
             "inject write",
             self.peer_same_domain,
         )?;
+        if buf.is_empty() {
+            if let Some(key) = remote_info.tracked_key {
+                self.domain.release_key(key);
+            }
+            return Ok(());
+        }
+        let inject_idx = match self.reserve_inject_index() {
+            Some(idx) => idx,
+            None => {
+                if let Some(key) = remote_info.tracked_key {
+                    self.domain.release_key(key);
+                }
+                return Err(RdmaError::QueueFull);
+            }
+        };
+        let slot_ptr = self.inject_ctx_ptr(inject_idx);
+        self.inject_slots[inject_idx] = InjectSlot {
+            context: ffi::CvfiContext::default(),
+            active: true,
+            remote_key: remote_info.tracked_key.unwrap_or(0),
+            has_remote_key: remote_info.tracked_key.is_some(),
+        };
         let ret = unsafe {
             ffi::cvfi_ep_post_inject_write(
                 self.raw_ptr(),
@@ -1572,12 +1770,11 @@ impl RdmaEndpoint for LibfabricEndpoint {
                 buf.len(),
                 remote_info.addr,
                 remote_info.key,
+                slot_ptr,
             )
         };
-        if let Some(key) = remote_info.tracked_key {
-            self.domain.release_key(key);
-        }
         if ret != 0 {
+            self.release_inject_slot(inject_idx);
             return Err(map_fi_error(-ret));
         }
         Ok(())

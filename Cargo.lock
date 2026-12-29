@@ -2507,6 +2507,7 @@ dependencies = [
  "cc",
  "crc32c",
  "curvine-rdma",
+ "libc",
  "pkg-config",
  "tokio",
 ]

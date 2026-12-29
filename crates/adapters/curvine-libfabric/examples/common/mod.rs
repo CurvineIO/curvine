@@ -16,7 +16,14 @@
 
 #![allow(dead_code)]
 
-use std::path::{Component, Path, PathBuf};
+use std::ffi::{CString, OsStr};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::path::{Component, Path};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -149,7 +156,7 @@ pub fn total_chunks(file_size: u64, chunk_size: usize) -> u64 {
     file_size.div_ceil(chunk_size as u64)
 }
 
-pub fn resolve_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
+fn path_components(rel: &str) -> Result<Vec<CString>, String> {
     if rel.is_empty() {
         return Err("empty file path".to_string());
     }
@@ -157,13 +164,191 @@ pub fn resolve_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
     if path.is_absolute() {
         return Err("absolute file path is not allowed".to_string());
     }
+    let mut components = Vec::new();
     for component in path.components() {
         match component {
-            Component::Normal(_) => {}
+            Component::Normal(name) => {
+                let c_name = CString::new(OsStr::new(name).as_bytes())
+                    .map_err(|_| "file path contains NUL".to_string())?;
+                components.push(c_name);
+            }
             _ => return Err("path traversal is not allowed".to_string()),
         }
     }
-    Ok(root.join(path))
+    if components.is_empty() {
+        return Err("empty file path".to_string());
+    }
+    Ok(components)
+}
+
+fn open_dir_component(parent: &File, name: &CString, create: bool) -> Result<File, String> {
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let mut fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+    if fd < 0 && create && io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+        let ret = unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o755) };
+        if ret != 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EEXIST) {
+                return Err(format!("create directory failed: {err}"));
+            }
+        }
+        fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+    }
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        return Err(format!(
+            "open directory failed: {err} (symlinks and path escapes are rejected)"
+        ));
+    }
+    // SAFETY: `fd` is a newly opened owned descriptor.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Trusted root directory handle; all file operations are resolved relative to
+/// this descriptor without following symlinks.
+pub struct RootDir {
+    dir: File,
+}
+
+impl RootDir {
+    pub fn open(root: &Path) -> Result<Self, String> {
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(root)
+            .map_err(|err| format!("open root {} failed: {err}", root.display()))?;
+        Ok(Self { dir })
+    }
+
+    fn open_parent(&self, components: &[CString], create: bool) -> Result<File, String> {
+        let mut dir = self.dir.try_clone().map_err(|err| err.to_string())?;
+        for name in components {
+            dir = open_dir_component(&dir, name, create)?;
+        }
+        Ok(dir)
+    }
+
+    pub fn open_read(&self, rel: &str) -> Result<File, String> {
+        let components = path_components(rel)?;
+        let (file_name, parents) = components
+            .split_last()
+            .ok_or_else(|| "empty file path".to_string())?;
+        let parent = self.open_parent(parents, false)?;
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                file_name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(format!(
+                "open file failed: {} (symlinks and path escapes are rejected)",
+                io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: `fd` is a newly opened owned descriptor.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    pub fn prepare_put(&self, rel: &str) -> Result<StagedFile, String> {
+        static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
+
+        let components = path_components(rel)?;
+        let (dest_name, parents) = components
+            .split_last()
+            .ok_or_else(|| "empty file path".to_string())?;
+        let parent = self.open_parent(parents, true)?;
+        let dir_flags =
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        loop {
+            let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let temp_name =
+                CString::new(format!(".curvine-upload-{}-{seq}.tmp", std::process::id()))
+                    .expect("temp name contains no NUL");
+            let fd =
+                unsafe { libc::openat(parent.as_raw_fd(), temp_name.as_ptr(), dir_flags, 0o644) };
+            if fd >= 0 {
+                // SAFETY: `fd` is a newly opened owned descriptor.
+                let file = unsafe { File::from_raw_fd(fd) };
+                return Ok(StagedFile {
+                    file,
+                    parent,
+                    temp_name,
+                    dest_name: dest_name.clone(),
+                    committed: false,
+                });
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EEXIST) {
+                continue;
+            }
+            return Err(format!("create staging file failed: {err}"));
+        }
+    }
+}
+
+/// Temporary upload file that is atomically renamed over the destination only
+/// after validation; uncommitted staging files are removed on drop.
+pub struct StagedFile {
+    file: File,
+    parent: File,
+    temp_name: CString,
+    dest_name: CString,
+    committed: bool,
+}
+
+impl StagedFile {
+    pub fn file_mut(&mut self) -> &mut File {
+        &mut self.file
+    }
+
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+
+    pub fn commit(&mut self) -> Result<(), String> {
+        if self.committed {
+            return Ok(());
+        }
+        self.file.flush().map_err(|err| err.to_string())?;
+        let ret = unsafe {
+            libc::renameat(
+                self.parent.as_raw_fd(),
+                self.temp_name.as_ptr(),
+                self.parent.as_raw_fd(),
+                self.dest_name.as_ptr(),
+            )
+        };
+        if ret != 0 {
+            return Err(format!(
+                "commit staging file failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Write for StagedFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.file.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if !self.committed {
+            unsafe {
+                libc::unlinkat(self.parent.as_raw_fd(), self.temp_name.as_ptr(), 0);
+            }
+        }
+    }
 }
 
 pub fn sanitize_message(msg: &str) -> String {

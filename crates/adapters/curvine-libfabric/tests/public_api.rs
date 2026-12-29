@@ -259,6 +259,47 @@ mod libfabric_tests {
     }
 
     #[tokio::test]
+    async fn connect_retries_after_timeout_and_cancellation() {
+        let domain = LibfabricDomain::open_with_node("127.0.0.1").unwrap();
+        let mut server = domain.create_endpoint(8, 8).unwrap();
+        let mut client = domain.create_endpoint(8, 8).unwrap();
+        let server_addr = server.local_addr().unwrap();
+
+        assert!(matches!(
+            client.connect(&server_addr, 10).await,
+            Err(RdmaError::Timeout)
+        ));
+        assert_eq!(client.remote_addr(), None);
+        assert!(matches!(server.accept(0).await, Err(RdmaError::Timeout)));
+        let client_addr = client.local_addr().unwrap();
+        let (connected, accepted) =
+            tokio::join!(client.connect(&server_addr, 1000), server.accept(1000));
+        connected.unwrap();
+        assert_eq!(accepted.unwrap(), client_addr);
+        server.shutdown().unwrap();
+        client.shutdown().unwrap();
+
+        let mut server = domain.create_endpoint(8, 8).unwrap();
+        let mut client = domain.create_endpoint(8, 8).unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(20),
+            client.connect(&server_addr, 5000),
+        )
+        .await;
+        assert!(cancelled.is_err());
+        assert_eq!(client.remote_addr(), None);
+        assert!(matches!(server.accept(0).await, Err(RdmaError::Timeout)));
+        let client_addr = client.local_addr().unwrap();
+        let (connected, accepted) =
+            tokio::join!(client.connect(&server_addr, 1000), server.accept(1000));
+        connected.unwrap();
+        assert_eq!(accepted.unwrap(), client_addr);
+        server.shutdown().unwrap();
+        client.shutdown().unwrap();
+    }
+
+    #[tokio::test]
     async fn message_send_and_recv() {
         let domain = LibfabricDomain::open_with_node("127.0.0.1").unwrap();
         let mut server = domain.create_endpoint(8, 8).unwrap();
@@ -499,7 +540,7 @@ mod libfabric_tests {
             Err(RdmaError::InvalidConfig(_))
         ));
         let bad_addr = RemoteRegion {
-            addr: src_region.addr.saturating_sub(1),
+            addr: src_region.addr.wrapping_sub(1),
             len: 8,
             key: src_region.key,
         };
@@ -625,7 +666,6 @@ mod libfabric_tests {
         let mut buf = AlignedBuffer::new(32).unwrap();
         let region = register(&domain, buf.as_mut_slice(), Access::data_plane());
         assert_ne!(region.key, 0);
-        assert_ne!(region.addr, 0);
 
         let mut ep = domain.create_endpoint(4, 4).unwrap();
         let slice = RegisteredSlice::new(&region, 0, 4).unwrap();
@@ -643,6 +683,60 @@ mod libfabric_tests {
             domain.deregister(&region),
             Err(RdmaError::InvalidConfig(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn cross_domain_shutdown_notifies_peer() {
+        let server_domain = LibfabricDomain::open_with_node("127.0.0.1").unwrap();
+        let client_domain = LibfabricDomain::open_with_node("127.0.0.1").unwrap();
+        let mut server = server_domain.create_endpoint(8, 8).unwrap();
+        let mut client = client_domain.create_endpoint(8, 8).unwrap();
+        connect_pair(&mut server, &mut client).await;
+
+        let mut recv_buf = AlignedBuffer::new(64).unwrap();
+        let mut send_buf = AlignedBuffer::new(64).unwrap();
+        let recv_region = register(
+            &server_domain,
+            recv_buf.as_mut_slice(),
+            Access::data_plane(),
+        );
+        let send_region = register(
+            &client_domain,
+            send_buf.as_mut_slice(),
+            Access::data_plane(),
+        );
+        let recv_slice = RegisteredSlice::new(&recv_region, 0, 4).unwrap();
+        let send_slice = RegisteredSlice::new(&send_region, 0, 4).unwrap();
+        server.post_recv(recv_slice, 1).unwrap();
+
+        client.shutdown().unwrap();
+        let mut server_out = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            server.poll_completions(&mut server_out).unwrap();
+            if !server_out.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "cross-domain shutdown not detected"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(server_out.len(), 1);
+        assert_eq!(server_out[0].ctx, 1);
+        assert!(matches!(server_out[0].result, Err(RdmaError::NotConnected)));
+        assert!(matches!(
+            server.post_recv(recv_slice, 2),
+            Err(RdmaError::NotConnected)
+        ));
+        assert!(matches!(
+            server.post_send(send_slice, 3),
+            Err(RdmaError::NotConnected)
+        ));
+        server.shutdown().unwrap();
+        server_domain.deregister(&recv_region).unwrap();
+        client_domain.deregister(&send_region).unwrap();
     }
 
     #[tokio::test]

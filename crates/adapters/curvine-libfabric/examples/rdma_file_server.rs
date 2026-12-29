@@ -32,8 +32,8 @@
 mod common;
 
 use common::{
-    chunk_len, hex_encode, resolve_path, sanitize_message, total_chunks, BufferPtr, ControlReader,
-    SlotPtr, RDMA_CHUNK_SIZE, RDMA_RING_SLOTS,
+    chunk_len, hex_encode, sanitize_message, total_chunks, BufferPtr, ControlReader, RootDir,
+    SlotPtr, StagedFile, RDMA_CHUNK_SIZE, RDMA_RING_SLOTS,
 };
 use crc32c::crc32c;
 use curvine_libfabric::{LibfabricDomain, LibfabricEndpoint};
@@ -132,15 +132,8 @@ fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result
 }
 
 enum Request {
-    Put {
-        path: PathBuf,
-        size: u64,
-        file: Arc<File>,
-    },
-    Get {
-        file: Arc<File>,
-        size: u64,
-    },
+    Put { size: u64, staged: StagedFile },
+    Get { file: Arc<File>, size: u64 },
 }
 
 struct PutWriteJob {
@@ -159,7 +152,7 @@ async fn serve_put<R, W>(
     control: &mut ControlReader<R>,
     writer: &mut W,
     ep: &mut LibfabricEndpoint,
-    file: &Arc<File>,
+    staged: &mut StagedFile,
     slot_base: BufferPtr,
     file_size: u64,
 ) -> SResult<()>
@@ -170,7 +163,7 @@ where
     let chunks = total_chunks(file_size, RDMA_CHUNK_SIZE);
     let (write_tx, mut write_rx) = unbounded_channel::<PutWriteJob>();
     let (done_tx, mut done_rx) = unbounded_channel::<PutWriteResult>();
-    let mut writer_file = file.try_clone().map_err(err_str)?;
+    let mut writer_file = staged.file().try_clone().map_err(err_str)?;
     let writer_handle = tokio::task::spawn_blocking(move || {
         while let Some(job) = write_rx.blocking_recv() {
             let outcome = writer_file.write_all(job.data.as_slice()).map_err(err_str);
@@ -189,6 +182,7 @@ where
     let mut completions = Vec::new();
     let mut next_seq = 0u64;
     let mut pending_writes = 0usize;
+    let mut slot_in_use = [false; RDMA_RING_SLOTS];
     let mut done_received = false;
     let mut outbox = String::new();
 
@@ -201,6 +195,10 @@ where
                 Some(value) => value,
                 None => break 'serve Err("unexpected PUT write result".to_string()),
             };
+            if result.slot >= RDMA_RING_SLOTS || !slot_in_use[result.slot] {
+                break 'serve Err(format!("unexpected PUT result for slot {}", result.slot));
+            }
+            slot_in_use[result.slot] = false;
             match result.outcome {
                 Ok(()) => outbox.push_str(&format!("ACK {}\n", result.slot)),
                 Err(message) => {
@@ -255,6 +253,9 @@ where
                         if slot >= RDMA_RING_SLOTS {
                             break 'serve Err(format!("invalid slot: {slot}"));
                         }
+                        if slot_in_use[slot] {
+                            break 'serve Err(format!("slot {slot} is already in use"));
+                        }
                         let expected_len = chunk_len(file_size, seq, RDMA_CHUNK_SIZE);
                         if len != expected_len {
                             break 'serve Err(format!(
@@ -264,6 +265,7 @@ where
                         let slot_off = slot * RDMA_CHUNK_SIZE;
                         // SAFETY: `slot_base` stays valid until the writer worker is awaited.
                         let data = slot_base.slot(slot_off, len);
+                        slot_in_use[slot] = true;
                         if let Err(err) = verify_put_chunk(ep, data, crc, seq).await {
                             break 'serve Err(err);
                         }
@@ -291,6 +293,13 @@ where
                             Some(value) => value,
                             None => break 'serve Err("unexpected PUT write result".to_string()),
                         };
+                        if result.slot >= RDMA_RING_SLOTS || !slot_in_use[result.slot] {
+                            break 'serve Err(format!(
+                                "unexpected PUT result for slot {}",
+                                result.slot
+                            ));
+                        }
+                        slot_in_use[result.slot] = false;
                         match result.outcome {
                             Ok(()) => outbox.push_str(&format!("ACK {}\n", result.slot)),
                             Err(message) => {
@@ -311,6 +320,7 @@ where
     drop(write_tx);
     let _ = writer_handle.await;
     loop_result?;
+    staged.commit()?;
     send_line(writer, &format!("OK {file_size}\n")).await
 }
 struct GetTaskResult {
@@ -335,10 +345,17 @@ struct GetReadResult {
     outcome: Result<(), String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GetSlotPhase {
+    Free,
+    Reading,
+    Ready,
+}
+
 struct GetState {
     next_seq: u64,
     in_flight: usize,
-    slot_in_use: [bool; RDMA_RING_SLOTS],
+    slot_phase: [GetSlotPhase; RDMA_RING_SLOTS],
     outbox: String,
 }
 
@@ -348,12 +365,16 @@ impl GetState {
             .in_flight
             .checked_sub(1)
             .ok_or_else(|| "unexpected GET task result".to_string())?;
+        if result.slot >= RDMA_RING_SLOTS || self.slot_phase[result.slot] != GetSlotPhase::Reading {
+            return Err(format!("unexpected GET result for slot {}", result.slot));
+        }
         match result.outcome {
             Ok(crc) => {
                 self.outbox.push_str(&format!(
                     "READY {} {} {} {:08x}\n",
                     result.seq, result.slot, result.len, crc
                 ));
+                self.slot_phase[result.slot] = GetSlotPhase::Ready;
                 Ok(())
             }
             Err(message) => Err(format!("chunk {} read failed: {message}", result.seq)),
@@ -403,7 +424,7 @@ where
     let mut state = GetState {
         next_seq: 0,
         in_flight: 0,
-        slot_in_use: [false; RDMA_RING_SLOTS],
+        slot_phase: [GetSlotPhase::Free; RDMA_RING_SLOTS],
         outbox: String::new(),
     };
 
@@ -457,7 +478,7 @@ where
                         if slot >= RDMA_RING_SLOTS {
                             break 'serve Err(format!("invalid slot: {slot}"));
                         }
-                        if state.slot_in_use[slot] {
+                        if state.slot_phase[slot] != GetSlotPhase::Free {
                             break 'serve Err(format!("slot {slot} is already in use"));
                         }
                         let expected_len = chunk_len(file_size, seq, RDMA_CHUNK_SIZE);
@@ -466,7 +487,7 @@ where
                                 "invalid chunk length for seq {seq}: expected {expected_len}, got {len}"
                             ));
                         }
-                        state.slot_in_use[slot] = true;
+                        state.slot_phase[slot] = GetSlotPhase::Reading;
                         state.next_seq += 1;
                         state.in_flight += 1;
 
@@ -486,10 +507,14 @@ where
                             Ok(value) => value,
                             Err(err) => break 'serve Err(err_str(err)),
                         };
-                        if slot >= RDMA_RING_SLOTS || !state.slot_in_use[slot] {
-                            break 'serve Err(format!("invalid DONE for slot {slot}"));
+                        if slot >= RDMA_RING_SLOTS
+                            || state.slot_phase[slot] != GetSlotPhase::Ready
+                        {
+                            break 'serve Err(format!(
+                                "invalid DONE for slot {slot}: chunk is not ready"
+                            ));
                         }
-                        state.slot_in_use[slot] = false;
+                        state.slot_phase[slot] = GetSlotPhase::Free;
                     }
                     ["FINISH"] => {
                         if state.next_seq != chunks {
@@ -498,7 +523,11 @@ where
                                 state.next_seq, chunks
                             ));
                         }
-                        if state.slot_in_use.iter().any(|&in_use| in_use) {
+                        if state
+                            .slot_phase
+                            .iter()
+                            .any(|&phase| phase != GetSlotPhase::Free)
+                        {
                             break 'serve Err("finish while chunks are still in flight".to_string());
                         }
                         if state.in_flight != 0 {
@@ -566,7 +595,7 @@ where
 
 async fn handle_connection(
     stream: TcpStream,
-    root: PathBuf,
+    root: Arc<RootDir>,
     domain: Arc<LibfabricDomain>,
 ) -> SResult<()> {
     stream.set_nodelay(true).map_err(err_str)?;
@@ -579,20 +608,11 @@ async fn handle_connection(
         match tokens.as_slice() {
             ["PUT", rel, size] => {
                 let size = common::parse_u64(size, "size")?;
-                let path = resolve_path(&root, rel)?;
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent).map_err(err_str)?;
-                }
-                let file = File::create(&path).map_err(err_str)?;
-                Ok(Request::Put {
-                    path,
-                    size,
-                    file: Arc::new(file),
-                })
+                let staged = root.prepare_put(rel)?;
+                Ok(Request::Put { size, staged })
             }
             ["GET", rel] => {
-                let path = resolve_path(&root, rel)?;
-                let file = File::open(&path).map_err(err_str)?;
+                let file = root.open_read(rel)?;
                 let size = file.metadata().map_err(err_str)?.len();
                 Ok(Request::Get {
                     file: Arc::new(file),
@@ -642,16 +662,17 @@ async fn handle_connection(
         RDMA_RING_SLOTS,
         RDMA_CHUNK_SIZE
     );
+    let mut request = request;
     let result = async {
         send_line(&mut write_half, &handshake).await?;
         ep.accept(HANDSHAKE_TIMEOUT_MS).await.map_err(err_str)?;
-        match &request {
-            Request::Put { file, size, .. } => {
+        match &mut request {
+            Request::Put { staged, size } => {
                 serve_put(
                     &mut control,
                     &mut write_half,
                     &mut ep,
-                    file,
+                    staged,
                     slot_base,
                     *size,
                 )
@@ -674,15 +695,30 @@ async fn handle_connection(
 
     if let Err(err) = &result {
         let _ = send_line(&mut write_half, &format!("ERR {}\n", sanitize_message(err))).await;
-        if let Request::Put { path, .. } = &request {
-            let _ = fs::remove_file(path);
-        }
     }
 
-    let _ = ep.shutdown();
-    let _ = domain.deregister(&region);
-    drop(buf);
-    result
+    let shutdown = ep.shutdown();
+    let deregister = if shutdown.is_ok() {
+        domain.deregister(&region)
+    } else {
+        Ok(())
+    };
+    let cleanup = match (shutdown, deregister) {
+        (Err(err), _) => Err(format!("shutdown failed: {err}")),
+        (Ok(()), Err(err)) => Err(format!("deregister failed: {err}")),
+        (Ok(()), Ok(())) => Ok(()),
+    };
+    if cleanup.is_ok() {
+        drop(buf);
+    } else {
+        eprintln!("RDMA cleanup failed; retaining registered buffer allocation");
+        std::mem::forget(buf);
+    }
+    match (result, cleanup) {
+        (Err(err), _) => Err(err),
+        (Ok(()), Err(err)) => Err(err),
+        (Ok(()), Ok(())) => Ok(()),
+    }
 }
 
 #[tokio::main]
@@ -703,6 +739,13 @@ async fn main() {
         eprintln!("cannot create root {}: {err}", root.display());
         std::process::exit(1);
     }
+    let root_dir = match RootDir::open(&root) {
+        Ok(root_dir) => Arc::new(root_dir),
+        Err(err) => {
+            eprintln!("cannot open root: {err}");
+            std::process::exit(1);
+        }
+    };
     let domain = match LibfabricDomain::open_with_node(&node) {
         Ok(domain) => Arc::new(domain),
         Err(err) => {
@@ -728,7 +771,7 @@ async fn main() {
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
-                let root = root.clone();
+                let root = root_dir.clone();
                 let domain = domain.clone();
                 tokio::spawn(async move {
                     if let Err(err) = handle_connection(stream, root, domain).await {

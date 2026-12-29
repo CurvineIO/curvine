@@ -25,7 +25,7 @@ enum cvfi_error_kind {
 
 int cvfi_domain_open(const char *node, cvfi_domain **out, char *errbuf,
                      size_t errlen);
-void cvfi_domain_close(cvfi_domain *dom);
+int cvfi_domain_close(cvfi_domain *dom);
 unsigned int cvfi_domain_mr_mode(const cvfi_domain *dom);
 int cvfi_domain_uses_virt_addr(const cvfi_domain *dom);
 size_t cvfi_domain_max_inject(const cvfi_domain *dom);
@@ -35,7 +35,7 @@ size_t cvfi_domain_mr_key_size(const cvfi_domain *dom);
 int cvfi_mr_register(cvfi_domain *dom, void *buf, size_t len, int local_write,
                      int remote_write, int remote_read, uint64_t requested_key,
                      void **mr_out);
-void cvfi_mr_close(void *mr);
+int cvfi_mr_close(void *mr);
 uint64_t cvfi_mr_key(void *mr);
 void *cvfi_mr_desc(void *mr);
 
@@ -45,6 +45,7 @@ int cvfi_ep_create(cvfi_domain *dom, size_t tx_depth, size_t rx_depth,
 int cvfi_ep_local_addr(cvfi_ep *ep, uint8_t *addr, size_t *len);
 int cvfi_ep_getpeer(cvfi_ep *ep, uint8_t *addr, size_t *len);
 int cvfi_ep_connect(cvfi_ep *ep, const uint8_t *remote, size_t remote_len);
+int cvfi_ep_relisten(cvfi_ep *ep, int keep_port);
 
 enum cvfi_eq_event_type {
     CVFI_EVENT_NONE = 0,
@@ -79,7 +80,8 @@ int cvfi_ep_post_write(cvfi_ep *ep, const void *buf, size_t len, void *desc,
 int cvfi_ep_post_read(cvfi_ep *ep, void *buf, size_t len, void *desc,
                       uint64_t remote_addr, uint64_t remote_key, void *ctx);
 int cvfi_ep_post_inject_write(cvfi_ep *ep, const uint8_t *buf, size_t len,
-                              uint64_t remote_addr, uint64_t remote_key);
+                              uint64_t remote_addr, uint64_t remote_key,
+                              void *ctx);
 int cvfi_ep_close(cvfi_ep *ep);
 
 int cvfi_error_kind(int fi_err);

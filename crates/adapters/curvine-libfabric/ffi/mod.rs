@@ -69,7 +69,7 @@ extern "C" {
         errbuf: *mut c_char,
         errlen: usize,
     ) -> c_int;
-    pub(crate) fn cvfi_domain_close(dom: *mut CvfiDomain);
+    pub(crate) fn cvfi_domain_close(dom: *mut CvfiDomain) -> c_int;
     pub(crate) fn cvfi_domain_mr_mode(dom: *const CvfiDomain) -> u32;
     pub(crate) fn cvfi_domain_uses_virt_addr(dom: *const CvfiDomain) -> c_int;
     pub(crate) fn cvfi_domain_max_inject(dom: *const CvfiDomain) -> usize;
@@ -86,7 +86,7 @@ extern "C" {
         requested_key: u64,
         mr_out: *mut *mut std::os::raw::c_void,
     ) -> c_int;
-    pub(crate) fn cvfi_mr_close(mr: *mut std::os::raw::c_void);
+    pub(crate) fn cvfi_mr_close(mr: *mut std::os::raw::c_void) -> c_int;
     pub(crate) fn cvfi_mr_key(mr: *mut std::os::raw::c_void) -> u64;
     pub(crate) fn cvfi_mr_desc(mr: *mut std::os::raw::c_void) -> *mut std::os::raw::c_void;
 
@@ -102,6 +102,7 @@ extern "C" {
     pub(crate) fn cvfi_ep_local_addr(ep: *mut CvfiEp, addr: *mut u8, len: *mut usize) -> c_int;
     pub(crate) fn cvfi_ep_getpeer(ep: *mut CvfiEp, addr: *mut u8, len: *mut usize) -> c_int;
     pub(crate) fn cvfi_ep_connect(ep: *mut CvfiEp, remote: *const u8, remote_len: usize) -> c_int;
+    pub(crate) fn cvfi_ep_relisten(ep: *mut CvfiEp, keep_port: c_int) -> c_int;
     pub(crate) fn cvfi_ep_poll_eq(ep: *mut CvfiEp, out: *mut CvfiEqEvent) -> c_int;
     pub(crate) fn cvfi_ep_poll_cq(
         ep: *mut CvfiEp,
@@ -147,6 +148,7 @@ extern "C" {
         len: usize,
         remote_addr: u64,
         remote_key: u64,
+        ctx: *mut std::os::raw::c_void,
     ) -> c_int;
     pub(crate) fn cvfi_ep_close(ep: *mut CvfiEp) -> c_int;
 

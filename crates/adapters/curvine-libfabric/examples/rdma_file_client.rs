@@ -409,10 +409,28 @@ async fn run(connect: &str, path: &str, node: &str, op: Op) -> CResult<()> {
             .await;
         let _ = writer.flush().await;
     }
-    let _ = ep.shutdown();
-    let _ = domain.deregister(&region);
-    drop(buf);
-    transfer
+    let shutdown = ep.shutdown();
+    let deregister = if shutdown.is_ok() {
+        domain.deregister(&region)
+    } else {
+        Ok(())
+    };
+    let cleanup = match (shutdown, deregister) {
+        (Err(err), _) => Err(format!("shutdown failed: {err}")),
+        (Ok(()), Err(err)) => Err(format!("deregister failed: {err}")),
+        (Ok(()), Ok(())) => Ok(()),
+    };
+    if cleanup.is_ok() {
+        drop(buf);
+    } else {
+        eprintln!("RDMA cleanup failed; retaining registered buffer allocation");
+        std::mem::forget(buf);
+    }
+    match (transfer, cleanup) {
+        (Err(err), _) => Err(err),
+        (Ok(()), Err(err)) => Err(err),
+        (Ok(()), Ok(())) => Ok(()),
+    }
 }
 
 #[tokio::main]

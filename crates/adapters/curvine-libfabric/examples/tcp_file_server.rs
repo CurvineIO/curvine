@@ -21,11 +21,12 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use common::{resolve_path, sanitize_message, CHUNK_SIZE};
+use common::{sanitize_message, RootDir, StagedFile, CHUNK_SIZE};
 use crc32c::crc32c_append;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -40,15 +41,16 @@ async fn send_line<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W, line: &str)
     writer.flush().await.map_err(map_err)
 }
 
-async fn handle_put<R, W>(reader: &mut R, writer: &mut W, path: PathBuf, size: u64) -> IoResult<()>
+async fn handle_put<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    staged: &mut StagedFile,
+    size: u64,
+) -> IoResult<()>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(map_err)?;
-    }
-    let mut file = File::create(&path).map_err(map_err)?;
     let mut buffer = vec![0u8; CHUNK_SIZE];
     let mut remaining = size;
     let mut crc = 0u32;
@@ -59,10 +61,10 @@ where
             .await
             .map_err(map_err)?;
         crc = crc32c_append(crc, &buffer[..want]);
-        file.write_all(&buffer[..want]).map_err(map_err)?;
+        staged.write_all(&buffer[..want]).map_err(map_err)?;
         remaining -= want as u64;
     }
-    file.flush().map_err(map_err)?;
+    staged.flush().map_err(map_err)?;
 
     let mut trailer = [0u8; 8];
     reader.read_exact(&mut trailer).await.map_err(map_err)?;
@@ -75,14 +77,14 @@ where
         .await?;
         return Ok(());
     }
+    staged.commit()?;
     send_line(writer, &format!("OK {crc:08x}\n")).await
 }
 
-async fn handle_get<W>(writer: &mut W, path: PathBuf) -> IoResult<()>
+async fn handle_get<W>(writer: &mut W, mut file: File) -> IoResult<()>
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let mut file = File::open(&path).map_err(map_err)?;
     let size = file.metadata().map_err(map_err)?.len();
     send_line(writer, &format!("OK {size}\n")).await?;
 
@@ -103,7 +105,7 @@ where
     writer.flush().await.map_err(map_err)
 }
 
-async fn handle_connection(stream: TcpStream, root: PathBuf) -> IoResult<()> {
+async fn handle_connection(stream: TcpStream, root: Arc<RootDir>) -> IoResult<()> {
     stream.set_nodelay(true).map_err(map_err)?;
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
@@ -128,8 +130,10 @@ async fn handle_connection(stream: TcpStream, root: PathBuf) -> IoResult<()> {
                         return Ok(());
                     }
                 };
-                match resolve_path(&root, rel) {
-                    Ok(path) => handle_put(&mut reader, &mut write_half, path, size).await,
+                match root.prepare_put(rel) {
+                    Ok(mut staged) => {
+                        handle_put(&mut reader, &mut write_half, &mut staged, size).await
+                    }
                     Err(err) => {
                         send_line(
                             &mut write_half,
@@ -140,8 +144,8 @@ async fn handle_connection(stream: TcpStream, root: PathBuf) -> IoResult<()> {
                     }
                 }
             }
-            ["GET", rel] => match resolve_path(&root, rel) {
-                Ok(path) => handle_get(&mut write_half, path).await,
+            ["GET", rel] => match root.open_read(rel) {
+                Ok(file) => handle_get(&mut write_half, file).await,
                 Err(err) => {
                     send_line(
                         &mut write_half,
@@ -185,6 +189,13 @@ async fn main() {
         eprintln!("cannot create root {}: {err}", root.display());
         std::process::exit(1);
     }
+    let root_dir = match RootDir::open(&root) {
+        Ok(root) => Arc::new(root),
+        Err(err) => {
+            eprintln!("cannot open root: {err}");
+            std::process::exit(1);
+        }
+    };
     let listener = match TcpListener::bind(&listen).await {
         Ok(listener) => listener,
         Err(err) => {
@@ -203,7 +214,7 @@ async fn main() {
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
-                let root = root.clone();
+                let root = root_dir.clone();
                 tokio::spawn(async move {
                     if let Err(err) = handle_connection(stream, root).await {
                         eprintln!("connection {peer} failed: {err}");
