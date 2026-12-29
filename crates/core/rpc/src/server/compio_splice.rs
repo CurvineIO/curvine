@@ -17,7 +17,8 @@
 //!
 //! A staged response has the file's bytes in the pipe before it is sent. A
 //! linked response has only its prefix there: the file splice and the socket
-//! splice are submitted as one `IOSQE_IO_LINK` pair when it is sent. What that
+//! splice are submitted as one `IOSQE_IO_LINK` pair when it is sent, with one
+//! completion for both. What that
 //! first socket splice does not take follows as a staged response does. If the
 //! file splice does not move its whole range, nothing has been sent, and the
 //! range is read into a buffer and sent from it.
@@ -338,6 +339,10 @@ impl CompioSpliceResponse {
     /// splice does not wait for room, so what it leaves in the pipe, all of the
     /// frame at most, is sent after it, without reading the file again.
     ///
+    /// The file splice posts no completion when it moves its whole range, so
+    /// the shard is woken once, when both are done. The fork reports it as
+    /// moved in full then.
+    ///
     /// The kernel cancels the second splice if the first does not move all of
     /// its range. Nothing has been sent then, and the response is sent from a
     /// buffer instead. If the file cannot be read either way, no response is
@@ -371,7 +376,8 @@ impl CompioSpliceResponse {
         // The driver keeps the descriptors open until both splices end, also if
         // this future is dropped, which cancels them.
         progress.reading_file();
-        let (pair, _) = compio::runtime::submit_linked(read, send, &CancelToken::new())
+        let cancel = CancelToken::new();
+        let (pair, _) = compio::runtime::submit_linked_skip_success(read, send, range.len, &cancel)
             .map_err(|error| IOError::with_msg(error, "submit Compio linked splice"))?;
         let (BufResult(read, _), BufResult(sent, _)) = pair.await;
 
