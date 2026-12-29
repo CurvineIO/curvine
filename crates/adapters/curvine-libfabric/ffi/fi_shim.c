@@ -75,6 +75,8 @@ static struct fi_info *cvfi_make_hints(const char *node) {
     }
     hints->ep_attr->type = FI_EP_MSG;
     hints->caps = FI_MSG | FI_RMA;
+    hints->domain_attr->mr_mode = FI_MR_LOCAL | FI_MR_VIRT_ADDR |
+                                  FI_MR_ALLOCATED | FI_MR_PROV_KEY;
     hints->addr_format = (node && strchr(node, ':')) ? FI_SOCKADDR_IN6
                                                      : FI_SOCKADDR_IN;
     return hints;
@@ -632,6 +634,18 @@ int cvfi_ep_connect(cvfi_ep *ep, const uint8_t *remote, size_t remote_len) {
     if (pr) {
         fi_freeinfo(info);
         return pr;
+    }
+    int remote_port = cvfi_addr_port(remote, remote_len);
+    if (remote_port <= 0) {
+        fi_freeinfo(info);
+        return -FI_EINVAL;
+    }
+    if (info->dest_addr && info->dest_addrlen > 0) {
+        pr = cvfi_patch_port(info->dest_addr, info->dest_addrlen, remote_port);
+        if (pr) {
+            fi_freeinfo(info);
+            return pr;
+        }
     }
 
     fi_close(&ep->pep->fid);

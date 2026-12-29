@@ -1,0 +1,216 @@
+// Copyright 2025 OPPO.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! tokio TCP file server: `PUT <path> <size>` and `GET <path>`.
+//!
+//! Wire format (line based header, big-endian trailer):
+//! * `PUT <path> <size>\n` → raw bytes + `u64 BE` crc32c trailer → `OK <crc>\n`
+//! * `GET <path>\n` → `OK <size>\n` → raw bytes + `u64 BE` crc32c trailer
+
+#[path = "common/mod.rs"]
+mod common;
+
+use common::{resolve_path, sanitize_message, CHUNK_SIZE};
+use crc32c::crc32c_append;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+
+type IoResult<T> = Result<T, String>;
+
+fn map_err(error: impl std::fmt::Display) -> String {
+    sanitize_message(&error.to_string())
+}
+
+async fn send_line<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W, line: &str) -> IoResult<()> {
+    writer.write_all(line.as_bytes()).await.map_err(map_err)?;
+    writer.flush().await.map_err(map_err)
+}
+
+async fn handle_put<R, W>(reader: &mut R, writer: &mut W, path: PathBuf, size: u64) -> IoResult<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(map_err)?;
+    }
+    let mut file = File::create(&path).map_err(map_err)?;
+    let mut buffer = vec![0u8; CHUNK_SIZE];
+    let mut remaining = size;
+    let mut crc = 0u32;
+    while remaining > 0 {
+        let want = remaining.min(buffer.len() as u64) as usize;
+        reader
+            .read_exact(&mut buffer[..want])
+            .await
+            .map_err(map_err)?;
+        crc = crc32c_append(crc, &buffer[..want]);
+        file.write_all(&buffer[..want]).map_err(map_err)?;
+        remaining -= want as u64;
+    }
+    file.flush().map_err(map_err)?;
+
+    let mut trailer = [0u8; 8];
+    reader.read_exact(&mut trailer).await.map_err(map_err)?;
+    let expected = u64::from_be_bytes(trailer) as u32;
+    if expected != crc {
+        send_line(
+            writer,
+            &format!("ERR crc mismatch: expected {expected:08x}, got {crc:08x}\n"),
+        )
+        .await?;
+        return Ok(());
+    }
+    send_line(writer, &format!("OK {crc:08x}\n")).await
+}
+
+async fn handle_get<W>(writer: &mut W, path: PathBuf) -> IoResult<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut file = File::open(&path).map_err(map_err)?;
+    let size = file.metadata().map_err(map_err)?.len();
+    send_line(writer, &format!("OK {size}\n")).await?;
+
+    let mut buffer = vec![0u8; CHUNK_SIZE];
+    let mut remaining = size;
+    let mut crc = 0u32;
+    while remaining > 0 {
+        let want = remaining.min(buffer.len() as u64) as usize;
+        file.read_exact(&mut buffer[..want]).map_err(map_err)?;
+        crc = crc32c_append(crc, &buffer[..want]);
+        writer.write_all(&buffer[..want]).await.map_err(map_err)?;
+        remaining -= want as u64;
+    }
+    writer
+        .write_all(&(crc as u64).to_be_bytes())
+        .await
+        .map_err(map_err)?;
+    writer.flush().await.map_err(map_err)
+}
+
+async fn handle_connection(stream: TcpStream, root: PathBuf) -> IoResult<()> {
+    stream.set_nodelay(true).map_err(map_err)?;
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).await.map_err(map_err)?;
+        if n == 0 {
+            return Ok(());
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        let result = match tokens.as_slice() {
+            ["PUT", rel, size] => {
+                let size = match size.parse::<u64>() {
+                    Ok(value) => value,
+                    Err(_) => {
+                        send_line(&mut write_half, "ERR invalid size\n").await?;
+                        return Ok(());
+                    }
+                };
+                match resolve_path(&root, rel) {
+                    Ok(path) => handle_put(&mut reader, &mut write_half, path, size).await,
+                    Err(err) => {
+                        send_line(
+                            &mut write_half,
+                            &format!("ERR {}\n", sanitize_message(&err)),
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                }
+            }
+            ["GET", rel] => match resolve_path(&root, rel) {
+                Ok(path) => handle_get(&mut write_half, path).await,
+                Err(err) => {
+                    send_line(
+                        &mut write_half,
+                        &format!("ERR {}\n", sanitize_message(&err)),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            },
+            _ => {
+                send_line(&mut write_half, "ERR unknown command\n").await?;
+                return Ok(());
+            }
+        };
+        if let Err(err) = result {
+            let _ = send_line(&mut write_half, &format!("ERR {err}\n")).await;
+            return Ok(());
+        }
+    }
+}
+
+fn parse_arg(args: &[String], flag: &str) -> Result<String, String> {
+    args.iter()
+        .position(|arg| arg == flag)
+        .and_then(|index| args.get(index + 1).cloned())
+        .ok_or_else(|| format!("missing required argument {flag}"))
+}
+
+#[tokio::main]
+async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let root = match parse_arg(&args, "--root") {
+        Ok(value) => PathBuf::from(value),
+        Err(err) => {
+            eprintln!("{err}\nusage: tcp_file_server --root <dir> --listen <addr>");
+            std::process::exit(2);
+        }
+    };
+    let listen = parse_arg(&args, "--listen").unwrap_or_else(|_| "127.0.0.1:9100".to_string());
+    if let Err(err) = fs::create_dir_all(&root) {
+        eprintln!("cannot create root {}: {err}", root.display());
+        std::process::exit(1);
+    }
+    let listener = match TcpListener::bind(&listen).await {
+        Ok(listener) => listener,
+        Err(err) => {
+            eprintln!("bind {listen} failed: {err}");
+            std::process::exit(1);
+        }
+    };
+    let local = listener
+        .local_addr()
+        .map(|a| a.to_string())
+        .unwrap_or(listen);
+    println!(
+        "tcp_file_server listening on {local}, root={}",
+        root.display()
+    );
+    loop {
+        match listener.accept().await {
+            Ok((stream, peer)) => {
+                let root = root.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = handle_connection(stream, root).await {
+                        eprintln!("connection {peer} failed: {err}");
+                    }
+                });
+            }
+            Err(err) => eprintln!("accept failed: {err}"),
+        }
+    }
+}

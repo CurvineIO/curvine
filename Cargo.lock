@@ -2505,6 +2505,7 @@ name = "curvine-libfabric"
 version = "0.6.1-alpha"
 dependencies = [
  "cc",
+ "crc32c",
  "curvine-rdma",
  "pkg-config",
  "tokio",
