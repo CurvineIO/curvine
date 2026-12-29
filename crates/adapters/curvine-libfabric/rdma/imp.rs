@@ -34,6 +34,8 @@ const OWNER_SHIFT: u32 = 24;
 const OWNER_MASK: u64 = (1u64 << (64 - OWNER_SHIFT)) - 1;
 const CONNECT_POLL_INTERVAL: Duration = Duration::from_micros(500);
 const CLOSE_RETRY_LIMIT: usize = 64;
+// libfabric FI_KEY_NOTAVAIL from fabric.h.
+const FI_KEY_NOTAVAIL: u64 = u64::MAX;
 
 static NEXT_DOMAIN_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -92,6 +94,7 @@ impl RegionRecord {
 struct RegionTable {
     by_id: HashMap<u64, RegionRecord>,
     by_key: HashMap<u64, u64>,
+    unavailable_key_regions: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,6 +134,7 @@ impl Drop for DomainInner {
             let mut regions = lock(&self.regions);
             let mrs: Vec<usize> = regions.by_id.drain().map(|(_, record)| record.mr).collect();
             regions.by_key.clear();
+            regions.unavailable_key_regions = 0;
             mrs
         };
         for mr in table {
@@ -141,9 +145,9 @@ impl Drop for DomainInner {
 }
 
 struct LocalInfo {
+    region_id: u64,
     ptr: u64,
     desc: usize,
-    key: u64,
 }
 
 struct RemoteInfo {
@@ -326,7 +330,8 @@ impl DomainInner {
             inflight: 0,
         };
         let mut regions = lock(&self.regions);
-        if regions.by_key.contains_key(&key) {
+        let key_available = key != FI_KEY_NOTAVAIL;
+        if key_available && regions.by_key.contains_key(&key) {
             drop(regions);
             unsafe { ffi::cvfi_mr_close(mr) };
             return Err(RdmaError::InvalidConfig(
@@ -334,7 +339,11 @@ impl DomainInner {
             ));
         }
         let addr = record.base_addr(self.virt_addr);
-        regions.by_key.insert(key, id);
+        if key_available {
+            regions.by_key.insert(key, id);
+        } else {
+            regions.unavailable_key_regions += 1;
+        }
         regions.by_id.insert(id, record);
         drop(regions);
         Ok(MemoryRegion {
@@ -366,7 +375,9 @@ impl DomainInner {
                 )));
             }
             let record = regions.by_id.remove(&region.id).unwrap();
-            if regions.by_key.get(&record.key).copied() == Some(region.id) {
+            if record.key == FI_KEY_NOTAVAIL {
+                regions.unavailable_key_regions = regions.unavailable_key_regions.saturating_sub(1);
+            } else if regions.by_key.get(&record.key).copied() == Some(region.id) {
                 regions.by_key.remove(&record.key);
             }
             record
@@ -381,6 +392,13 @@ impl DomainInner {
             if let Some(record) = regions.by_id.get_mut(&id) {
                 record.inflight = record.inflight.saturating_sub(1);
             }
+        }
+    }
+
+    fn release_region(&self, id: u64) {
+        let mut regions = lock(&self.regions);
+        if let Some(record) = regions.by_id.get_mut(&id) {
+            record.inflight = record.inflight.saturating_sub(1);
         }
     }
 
@@ -419,9 +437,13 @@ impl DomainInner {
             .checked_add(slice.offset as u64)
             .ok_or_else(|| RdmaError::InvalidConfig("rma range overflow".into()))?;
         let desc = unsafe { ffi::cvfi_mr_desc(record.mr as *mut c_void) } as usize;
-        let key = record.key;
+        let region_id = record.id;
         record.inflight += 1;
-        Ok(LocalInfo { ptr, desc, key })
+        Ok(LocalInfo {
+            region_id,
+            ptr,
+            desc,
+        })
     }
 
     fn acquire_remote(
@@ -452,9 +474,20 @@ impl DomainInner {
         }
 
         let mut regions = lock(&self.regions);
-        let id = regions.by_key.get(&remote.key).copied().ok_or_else(|| {
-            RdmaError::InvalidConfig(format!("region {} is not registered", remote.key))
-        })?;
+        let id = match regions.by_key.get(&remote.key).copied() {
+            Some(id) => id,
+            None if remote.key == FI_KEY_NOTAVAIL && regions.unavailable_key_regions > 0 => {
+                return Err(RdmaError::PermissionDenied(
+                    "region has no remote access key".to_string(),
+                ));
+            }
+            None => {
+                return Err(RdmaError::InvalidConfig(format!(
+                    "region {} is not registered",
+                    remote.key
+                )));
+            }
+        };
         let (record_id, base, len, access, key) = {
             let record = regions.by_id.get(&id).ok_or_else(|| {
                 RdmaError::InvalidConfig(format!("region {} is not registered", remote.key))
@@ -522,7 +555,7 @@ struct OpSlot {
     posted: bool,
     user_ctx: u64,
     expected_len: usize,
-    local_key: u64,
+    local_id: u64,
     local_ptr: u64,
     local_len: usize,
     desc: usize,
@@ -766,7 +799,7 @@ impl LibfabricEndpoint {
     }
 
     fn release_slot_keys(&self, slot: &OpSlot) {
-        self.domain.release_key(slot.local_key);
+        self.domain.release_region(slot.local_id);
         if slot.has_remote_key {
             self.domain.release_key(slot.remote_key);
         }
@@ -1285,7 +1318,7 @@ impl RdmaEndpoint for LibfabricEndpoint {
         let tx_idx = match self.reserve_tx_index() {
             Ok(idx) => idx,
             Err(err) => {
-                self.domain.release_key(local_info.key);
+                self.domain.release_region(local_info.region_id);
                 return Err(err);
             }
         };
@@ -1296,7 +1329,7 @@ impl RdmaEndpoint for LibfabricEndpoint {
             posted: false,
             user_ctx: ctx,
             expected_len: local.len,
-            local_key: local_info.key,
+            local_id: local_info.region_id,
             local_ptr: local_info.ptr,
             local_len: local.len,
             desc: local_info.desc,
@@ -1324,13 +1357,13 @@ impl RdmaEndpoint for LibfabricEndpoint {
     fn post_recv(&mut self, local: RegisteredSlice<'_>, ctx: u64) -> RdmaResult<()> {
         let local_info = self.domain.acquire_local(&local, true, "recv")?;
         if matches!(self.state, EpState::Closed | EpState::Disconnected) {
-            self.domain.release_key(local_info.key);
+            self.domain.release_region(local_info.region_id);
             return Err(RdmaError::NotConnected);
         }
         let rx_idx = match self.reserve_rx_index() {
             Ok(idx) => idx,
             Err(err) => {
-                self.domain.release_key(local_info.key);
+                self.domain.release_region(local_info.region_id);
                 return Err(err);
             }
         };
@@ -1341,7 +1374,7 @@ impl RdmaEndpoint for LibfabricEndpoint {
             posted: false,
             user_ctx: ctx,
             expected_len: local.len,
-            local_key: local_info.key,
+            local_id: local_info.region_id,
             local_ptr: local_info.ptr,
             local_len: local.len,
             desc: local_info.desc,
@@ -1390,14 +1423,14 @@ impl RdmaEndpoint for LibfabricEndpoint {
         ) {
             Ok(info) => info,
             Err(err) => {
-                self.domain.release_key(local_info.key);
+                self.domain.release_region(local_info.region_id);
                 return Err(err);
             }
         };
         let tx_idx = match self.reserve_tx_index() {
             Ok(idx) => idx,
             Err(err) => {
-                self.domain.release_key(local_info.key);
+                self.domain.release_region(local_info.region_id);
                 if let Some(key) = remote_info.tracked_key {
                     self.domain.release_key(key);
                 }
@@ -1412,7 +1445,7 @@ impl RdmaEndpoint for LibfabricEndpoint {
             posted: false,
             user_ctx: ctx,
             expected_len: local.len,
-            local_key: local_info.key,
+            local_id: local_info.region_id,
             local_ptr: local_info.ptr,
             local_len: local.len,
             desc: local_info.desc,
@@ -1469,7 +1502,7 @@ impl RdmaEndpoint for LibfabricEndpoint {
         let tx_idx = match self.reserve_tx_index() {
             Ok(idx) => idx,
             Err(err) => {
-                self.domain.release_key(local_info.key);
+                self.domain.release_region(local_info.region_id);
                 if let Some(key) = remote_info.tracked_key {
                     self.domain.release_key(key);
                 }
@@ -1484,7 +1517,7 @@ impl RdmaEndpoint for LibfabricEndpoint {
             posted: false,
             user_ctx: ctx,
             expected_len: local.len,
-            local_key: local_info.key,
+            local_id: local_info.region_id,
             local_ptr: local_info.ptr,
             local_len: local.len,
             desc: local_info.desc,
