@@ -122,8 +122,8 @@ get_git_head_branch() {
 }
 
 # True when tracked files differ from HEAD. Uses `describe --dirty` for the
-# same signal the binaries embed in `GIT_DESCRIBE`, so package name and
-# `--version` agree on what "dirty" means (untracked files do not count).
+# same signal captured by `curvine_sys::version::git_describe()` at build time.
+# Untracked files do not count.
 git_is_dirty() {
   local repo_dir="${1:?repo dir required}"
   local described

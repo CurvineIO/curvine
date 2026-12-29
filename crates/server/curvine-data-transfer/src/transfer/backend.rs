@@ -29,8 +29,9 @@ use crate::transfer::MysqlTransferStore;
 #[cfg(feature = "transfer-store-sqlite")]
 use crate::transfer::SqliteTransferStore;
 use crate::transfer::{
-    FailedRequeuePage, FailedTaskScan, MemoryTransferStore, TransferMetrics, TransferPlanBatch,
-    TransferPlannedTasks, TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate,
+    FailedRequeuePage, FailedTaskScan, MemoryTransferStore, StaleTaskDeferral, TransferMetrics,
+    TransferPlanBatch, TransferPlannedTasks, TransferRequeueUpdate, TransferStore,
+    TransferTaskStateUpdate,
 };
 
 pub enum TransferStoreBackend {
@@ -44,6 +45,14 @@ pub enum TransferStoreBackend {
 }
 
 impl TransferStore for TransferStoreBackend {
+    fn load_batches(&self) -> Option<&dyn super::LoadBatchStore> {
+        match self {
+            #[cfg(feature = "transfer-store-postgres")]
+            Self::Postgres(store) => Some(store),
+            _ => None,
+        }
+    }
+
     fn check_available(&self) -> FsResult<()> {
         self.record_store_operation("check_available", || match self {
             Self::Memory(store) => store.check_available(),
@@ -575,23 +584,23 @@ impl TransferStore for TransferStoreBackend {
         owner: &str,
         lease_epoch: u64,
         now_ms: i64,
-        limit: usize,
+        task_ids: &[String],
     ) -> FsResult<Vec<StaleTaskAttempt>> {
         self.record_store_operation("mark_stale_attempts", || match self {
             Self::Memory(store) => {
-                store.mark_stale_attempts(job_id, run_id, owner, lease_epoch, now_ms, limit)
+                store.mark_stale_attempts(job_id, run_id, owner, lease_epoch, now_ms, task_ids)
             }
             #[cfg(feature = "transfer-store-sqlite")]
             Self::Sqlite(store) => {
-                store.mark_stale_attempts(job_id, run_id, owner, lease_epoch, now_ms, limit)
+                store.mark_stale_attempts(job_id, run_id, owner, lease_epoch, now_ms, task_ids)
             }
             #[cfg(feature = "transfer-store-mysql")]
             Self::Mysql(store) => {
-                store.mark_stale_attempts(job_id, run_id, owner, lease_epoch, now_ms, limit)
+                store.mark_stale_attempts(job_id, run_id, owner, lease_epoch, now_ms, task_ids)
             }
             #[cfg(feature = "transfer-store-postgres")]
             Self::Postgres(store) => {
-                store.mark_stale_attempts(job_id, run_id, owner, lease_epoch, now_ms, limit)
+                store.mark_stale_attempts(job_id, run_id, owner, lease_epoch, now_ms, task_ids)
             }
         })
     }
@@ -829,6 +838,18 @@ impl TransferStore for TransferStoreBackend {
             Self::Mysql(store) => store.update_task_report(report),
             #[cfg(feature = "transfer-store-postgres")]
             Self::Postgres(store) => store.update_task_report(report),
+        })
+    }
+
+    fn defer_stale_task(&self, deferral: StaleTaskDeferral) -> FsResult<bool> {
+        self.record_store_operation("defer_stale_task", || match self {
+            Self::Memory(store) => store.defer_stale_task(deferral),
+            #[cfg(feature = "transfer-store-sqlite")]
+            Self::Sqlite(store) => store.defer_stale_task(deferral),
+            #[cfg(feature = "transfer-store-mysql")]
+            Self::Mysql(store) => store.defer_stale_task(deferral),
+            #[cfg(feature = "transfer-store-postgres")]
+            Self::Postgres(store) => store.defer_stale_task(deferral),
         })
     }
 

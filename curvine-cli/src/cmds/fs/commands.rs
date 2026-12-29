@@ -20,6 +20,17 @@ pub struct FsCommand {
     action: FsSubCommand,
 }
 
+impl FsCommand {
+    /// Whether this subcommand can leave writer markers behind on an unclean
+    /// exit and therefore relies on the session lease for cleanup.
+    pub fn keeps_client_session(&self) -> bool {
+        matches!(
+            self.action,
+            FsSubCommand::Put { .. } | FsSubCommand::Touch { .. }
+        )
+    }
+}
+
 #[derive(Subcommand, Debug)]
 pub enum FsSubCommand {
     /// List files and directories
@@ -252,7 +263,7 @@ pub enum FsSubCommand {
     Chmod {
         #[clap(
             allow_hyphen_values = true,
-            help = "Permissions to set: octal (755, 0755, 0o755) or symbolic \
+            help = "Permissions to set: octal, at most 7777 (755, 0755, 0o755) or symbolic \
                     [ugoa]*[+-=][rwx]*, comma-separated (u+x, go-w, a=r,u+w)"
         )]
         mode: String,

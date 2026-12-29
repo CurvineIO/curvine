@@ -23,6 +23,9 @@ libc = "0.2"
 # read paths must tolerate short reads from `hdfsPread`.
 hdfs-sys = { version = "0.3", features = ["hdfs_3_1"], optional = true }
 
+[dev-dependencies]
+curvine-metrics = { workspace = true }
+
 [features]
 default = []
 cosn = ["dep:hdfs-sys"]

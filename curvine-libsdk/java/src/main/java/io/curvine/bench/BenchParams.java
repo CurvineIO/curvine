@@ -25,20 +25,20 @@ public class BenchParams {
     public int bufferSize = 64 * 1024;
     public long fileSize = 100 * 1024 * 1024;
     public int fileNum = 10;
+    public int requests = 4096;
     public boolean checksum = true;
-    public boolean clearDir = false;
     public boolean useNIO = true;
 
     public static BenchParams buildFromArgs(String[] args) throws IOException {
-Options options = new Options();
-        options.addOption("action", true, "Operation Type")
+        Options options = new Options();
+        options.addOption("action", true, "fs.write, fs.read, fs.pread, fs.randomRead, fuse.write or fuse.read")
                 .addOption("dataDir", true, "Directory for reading and writing of data")
                 .addOption("threads", true, "Number of Concurrent Threads")
                 .addOption("bufferSize", true, "data size per read and write")
                 .addOption("fileSize", true, "file size")
                 .addOption("fileNum", true, "file number")
+                .addOption("requests", true, "Random reads per file (default 4096)")
                 .addOption("checksum", true, "Whether to check checksum")
-                .addOption("clearDir", true, "Whether to clean the directory")
                 .addOption("useNIO", true, "Whether to read and write local disk to use java nio");
 
         CommandLineParser parser = new BasicParser();
@@ -56,22 +56,15 @@ Options options = new Options();
         params.action = cmd.getOptionValue("action", params.action);
         params.dataDir = cmd.getOptionValue("dataDir", params.dataDir);
         params.threads = Integer.parseInt(cmd.getOptionValue("threads", params.threads + ""));
-        params.bufferSize = (int) Utils.byteFromString(cmd.getOptionValue("bufferSize", params.bufferSize + "B"));
+        params.bufferSize = Math.toIntExact(
+                Utils.byteFromString(cmd.getOptionValue("bufferSize", params.bufferSize + "B")));
         params.fileSize = Utils.byteFromString(cmd.getOptionValue("fileSize", params.fileSize + "B"));
         params.fileNum = Integer.parseInt(cmd.getOptionValue("fileNum", params.fileNum + ""));
+        params.requests = Integer.parseInt(cmd.getOptionValue("requests", params.requests + ""));
         params.checksum = Boolean.parseBoolean(cmd.getOptionValue("checksum", params.checksum + ""));
-        params.clearDir = Boolean.parseBoolean(cmd.getOptionValue("clearDir", params.clearDir + ""));
         params.useNIO = Boolean.parseBoolean(cmd.getOptionValue("useNIO", params.useNIO + ""));
 
         return params;
-    }
-
-    public long totalSize() {
-        return fileSize * fileNum;
-    }
-
-    public String totalSizeString() {
-        return Utils.bytesToString(fileSize * fileNum);
     }
 
     @Override
@@ -80,10 +73,12 @@ Options options = new Options();
                 "action='" + action + '\'' +
                 ", dataDir='" + dataDir + '\'' +
                 ", threads=" + threads +
-                ", bufferSize=" + Utils.bytesToString(bufferSize) +
+                ", bufferSize=" + bufferSize + "B" +
                 ", fileSize=" + Utils.bytesToString(fileSize) +
                 ", fileNum=" + fileNum +
-                ", clearDir=" + clearDir +
+                ", requests=" + requests +
+                ", checksum=" + checksum +
+                ", useNIO=" + useNIO +
                 '}';
     }
 }

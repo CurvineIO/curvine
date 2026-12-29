@@ -167,7 +167,7 @@ Curvine keeps a set of versioned AI agent skills under [`.agents/skills/`](.agen
 
 - `.agents/skills/<name>/SKILL.md` is the canonical source. `.claude/skills/`, `.cursor/skills/`, and `.github/skills/` are symlinks to it.
 - Invoke a skill by name where slash commands are supported (for example `/cv-create-issue` in Claude Code or GitHub Copilot); Cursor discovers the same skills automatically.
-- Skills never create issues, push commits, open pull requests, or post review comments without your explicit confirmation. They draft first and act after you approve.
+- Skills draft GitHub-facing text before publishing it. Issue, PR and review skills ask for your explicit confirmation before publishing, unless you have started an explicitly authorized batch run (for example a review sweep); each skill states its own gate.
 - All GitHub-facing text produced by a skill is in English and follows [`.agents/rules/workflow.md`](.agents/rules/workflow.md).
 
 ### Skill map
@@ -217,10 +217,10 @@ When your commits are ready:
 
 The skill runs `make format`, checks the diff, and drafts:
 
-- **Title**: `<type>(<module>): <description> (#<issueNumber>)`
+- **Title**: `<type>(<module>): <description> (#<issueNumber>)` — the suffix is required when the PR addresses an issue; omit it for a small, self-contained PR with no issue
 - **Body**: Summary, Issue Describe / Design, Changes table, Test verified table, Dependencies
 
-PRs are created as drafts unless you ask for a ready PR. Record the exact tests you ran in **Test verified**; a green CI job alone is not a verification story. Commit messages follow [COMMIT_CONVENTION.md](COMMIT_CONVENTION.md) and should reference the related issue as `(#number)`.
+PRs are created as drafts unless you ask for a ready PR. Record the exact tests you ran in **Test verified**; a green CI job alone is not a verification story. Commit messages follow [COMMIT_CONVENTION.md](COMMIT_CONVENTION.md) and should reference the related issue (or, when the change has no linked issue, the PR) as `(#number)`.
 
 ### 4. Review code
 

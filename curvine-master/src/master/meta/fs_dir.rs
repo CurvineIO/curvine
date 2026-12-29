@@ -59,6 +59,8 @@ pub struct FsDir {
 pub(crate) struct CacheInvalidationResult {
     pub delete_result: DeleteResult,
     pub invalidated_block_ids: HashSet<i64>,
+    /// Number of UFS-backed files whose cache copy was invalidated to UFS-only.
+    pub invalidated_files: usize,
 }
 
 impl CacheInvalidationResult {
@@ -73,6 +75,7 @@ impl CacheInvalidationResult {
         }
         self.invalidated_block_ids
             .extend(other.invalidated_block_ids);
+        self.invalidated_files += other.invalidated_files;
     }
 }
 
@@ -739,6 +742,11 @@ impl FsDir {
                 let x_attr = new_inode.x_attr_mut()?;
                 x_attr.remove(trash::TRASH_XATTR_ORIGIN);
                 x_attr.remove(trash::TRASH_XATTR_DELETE_MS);
+                // Leaving the trash re-enters the TTL index, and the deadline
+                // derives from `mtime + ttl_ms`: keeping the pre-trash mtime
+                // can leave it already past due, so the next cleanup would
+                // delete the just-restored file with SkipTrash.
+                new_inode.update_mtime(mtime);
             }
         }
 
@@ -1434,6 +1442,7 @@ impl FsDir {
                 .invalidated_block_ids
                 .extend(file.blocks.iter().map(|block| block.id));
             if file.invalidate_cache() {
+                result.invalidated_files += 1;
                 result.delete_result.blocks.extend(locations);
                 changed_inodes.push(inode);
             }
@@ -1883,6 +1892,34 @@ impl FsDir {
         }
 
         Ok((block, assigned))
+    }
+
+    /// Replaces failed replicas of an unwritten last block and journals the
+    /// new `locs` through the AddBlock entry, which replays a file's block
+    /// list as a whole (#2966). Returns the block and its new locations.
+    pub fn replace_block_workers_inode(
+        &mut self,
+        audit_path: &str,
+        inode: &mut InodePtr,
+        block_id: i64,
+        failed: &[u32],
+        added: &[WorkerAddress],
+    ) -> FsResult<(ExtendedBlock, Vec<BlockLocation>)> {
+        let file = inode.as_file_mut()?;
+        let added: Vec<u32> = added.iter().map(|w| w.worker_id).collect();
+        let locs = file.replace_unwritten_block_workers(block_id, failed, &added)?;
+        let block = ExtendedBlock {
+            id: block_id,
+            len: 0,
+            alloc_opts: None,
+            storage_type: file.storage_policy.storage_type,
+            file_type: file.file_type,
+        };
+
+        self.store.apply_new_block(inode.as_ref(), &[])?;
+        self.journal_writer
+            .log_add_block(self, audit_path, inode.as_file_ref()?, vec![])?;
+        Ok((block, locs))
     }
 
     pub fn get_locations(&self, meta: &BlockMeta) -> CommonResult<Vec<BlockLocation>> {

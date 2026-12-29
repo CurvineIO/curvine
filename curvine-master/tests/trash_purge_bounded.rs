@@ -205,7 +205,7 @@ fn purges_a_trashed_single_file_entry() {
 
 // Regression: a purge batch is one journal record and one Raft proposal, so it
 // is bounded by path bytes as well as inode count. With 4096 paths near
-// `max_path_len` (8000) an inode-only bound produced ~32 MiB batches, over the
+// `max_path_len` (4095) an inode-only bound produced ~16 MiB batches, over the
 // 16 MiB RPC frame. A small byte bound must split a batch the inode bound
 // alone would allow.
 #[test]
@@ -245,4 +245,25 @@ fn bounds_batches_by_path_bytes_as_well_as_inodes() {
     let entry = fs.list_trash().unwrap().remove(0).path;
     let outcome = purger(&fs).purge_entry(&entry).unwrap().unwrap();
     assert_eq!(outcome.batches, 1);
+}
+
+#[test]
+fn a_failed_resolve_fails_the_purge_instead_of_counting_it_missing() {
+    let _serial = TEST_LOCK.lock().unwrap();
+    let fs = trash_fs("resolve-fail", 8, 0);
+    let entry = trash_tree(&fs, "/victim", 1, 3);
+
+    // Any resolver error - a store I/O failure in production, a path that
+    // cannot be resolved here - must surface as a purge failure. Treating it
+    // as Missing would report the entry purged and never retry it.
+    purger(&fs)
+        .purge_entry("victim")
+        .expect_err("a resolver error must fail the purge, not read as Missing");
+    assert!(fs.exists(&entry).unwrap());
+    assert_eq!(fs.list_trash().unwrap().len(), 1);
+
+    // The entry stays available for a later retry.
+    let outcome = purger(&fs).purge_entry(&entry).unwrap().unwrap();
+    assert_eq!(outcome.inodes, 3);
+    assert!(!fs.exists(&entry).unwrap());
 }

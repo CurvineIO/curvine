@@ -9,6 +9,7 @@ description = "Curvine command-line tool."
 
 [dependencies]
 curvine-sys = { workspace = true }
+curvine-build-info = { workspace = true }
 curvine-core-error = { workspace = true }
 curvine-net = { workspace = true }
 curvine-runtime = { workspace = true }

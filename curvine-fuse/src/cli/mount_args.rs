@@ -13,10 +13,10 @@
 // limitations under the License.
 
 use clap::Parser;
+use curvine_client::version;
 use curvine_config::{ClientConfCliOverrides, ClusterConf, FuseConfCliOverrides};
 use curvine_core_error::{err_box, CommonResult};
 use curvine_net::net::InetAddr;
-use curvine_sys::version;
 
 /// CLI arguments for the curvine-fuse mount command.
 ///
@@ -27,7 +27,7 @@ use curvine_sys::version;
 /// mapping stay hand-written: `--debug`/`--readonly` (SetTrue semantics), the
 /// `--options` list, and `--master-addrs` (client-section parse).
 #[derive(Debug, Parser, Clone)]
-#[command(version = version::VERSION)]
+#[command(version = version::full_version())]
 pub struct FuseMountArgs {
     #[command(flatten)]
     pub fuse: FuseConfCliOverrides,

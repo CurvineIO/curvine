@@ -17,9 +17,9 @@ use crate::common::UfsFactory;
 use crate::transfer::store::{failed_task_can_retry, RETRY_REQUEUE_SCAN_PAGE};
 use crate::transfer::{
     is_store_unavailable_error, transfer_failure_message, PlanningProgress, PlanningProgressSink,
-    TaskDispatchContext, TaskPayloadBuilder, TransferPlanBatch, TransferPlannedTasks,
-    TransferPlanner, TransferRequeueUpdate, TransferStore, TransferTaskOutcome,
-    TransferTaskStateUpdate,
+    StaleTaskDeferral, TaskDispatchContext, TaskPayloadBuilder, TransferPlanBatch,
+    TransferPlannedTasks, TransferPlanner, TransferRequeueUpdate, TransferStore,
+    TransferTaskOutcome, TransferTaskStateUpdate,
 };
 use crate::JobWorkerClient;
 use curvine_config::TransferConf;
@@ -44,6 +44,10 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 const PLANNING_REQUEUE_DELAY_MS: i64 = 1_000;
+
+fn probe_now(base_now: i64, started: std::time::Instant) -> i64 {
+    base_now.saturating_add(i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX))
+}
 /// Planned-task rows written per metadata-store transaction. A million-file
 /// plan is thousands of short transactions instead of one huge one.
 const PLAN_PERSIST_BATCH: usize = 5_000;
@@ -93,6 +97,7 @@ pub struct TransferScheduler<S> {
     conf: TransferConf,
     worker_cursor: Arc<AtomicUsize>,
     admission_turn: Arc<AtomicBool>,
+    drain_batch_load: bool,
     last_cleanup_ms: Arc<AtomicU64>,
     failed_scan_watermarks: Arc<Mutex<HashMap<(String, u64), i64>>>,
     /// Resume cursor of the bulk failed-retry scan, per `(job_id, run_id)`.
@@ -114,6 +119,7 @@ impl<S> Clone for TransferScheduler<S> {
             conf: self.conf.clone(),
             worker_cursor: self.worker_cursor.clone(),
             admission_turn: self.admission_turn.clone(),
+            drain_batch_load: self.drain_batch_load,
             last_cleanup_ms: self.last_cleanup_ms.clone(),
             failed_scan_watermarks: self.failed_scan_watermarks.clone(),
             failed_requeue_cursors: self.failed_requeue_cursors.clone(),
@@ -197,6 +203,55 @@ impl SchedulerRun {
     }
 }
 
+async fn run_batch_loop<F: std::future::Future<Output = FsResult<bool>>>(
+    stop: &AtomicBool,
+    mut tick: impl FnMut() -> F,
+) {
+    while !stop.load(Ordering::Relaxed) {
+        match tick().await {
+            Ok(true) => tokio::task::yield_now().await,
+            result => {
+                if let Err(err) = result {
+                    warn!("batch Load tick failed: {}", err);
+                }
+                tokio::time::sleep(SCHEDULER_TICK_INTERVAL).await;
+            }
+        }
+    }
+}
+
+// A synchronous store call blocks its entire task. Give each loop its own task
+// and drain both current ticks before reporting this generation's exit.
+async fn run_batch_loops(
+    maintain: impl std::future::Future<Output = ()> + Send + 'static,
+    dispatch: impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    let (maintenance, dispatch) = tokio::join!(tokio::spawn(maintain), tokio::spawn(dispatch));
+    for result in [maintenance, dispatch] {
+        if let Err(err) = result {
+            error!("batch Load scheduler task failed: {}", err);
+        }
+    }
+}
+
+// The claim already limits the number of files. Poll each on its own task so a
+// blocking store call cannot pause another file's preparation lease timer.
+async fn run_claimed_files(
+    files: impl Iterator<Item = impl std::future::Future<Output = FsResult<()>> + Send + 'static>,
+) {
+    let mut tasks = tokio::task::JoinSet::new();
+    for file in files {
+        tasks.spawn(file);
+    }
+    while let Some(result) = tasks.join_next().await {
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => warn!("batch Load file dispatch failed: {}", err),
+            Err(err) => error!("batch Load file task failed: {}", err),
+        }
+    }
+}
+
 impl<S> TransferScheduler<S>
 where
     S: TransferStore,
@@ -220,10 +275,17 @@ where
             conf,
             worker_cursor: Arc::new(AtomicUsize::new(0)),
             admission_turn: Arc::new(AtomicBool::new(true)),
+            drain_batch_load: false,
             last_cleanup_ms: Arc::new(AtomicU64::new(0)),
             failed_scan_watermarks: Arc::new(Mutex::new(HashMap::new())),
             failed_requeue_cursors: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    #[cfg(feature = "transfer-server")]
+    pub(super) fn with_batch_drain(mut self, enabled: bool) -> Self {
+        self.drain_batch_load = enabled;
+        self
     }
 
     /// Spawns the scheduler worker loops and returns a handle to this
@@ -240,7 +302,24 @@ where
         stop: Arc<AtomicBool>,
     ) -> SchedulerRun {
         let workers = self.conf.scheduler_workers();
-        let completion = WorkerCompletion::new(workers);
+        let completion = WorkerCompletion::new(workers + usize::from(self.drain_batch_load));
+        if self.drain_batch_load {
+            let scheduler = self.clone();
+            let stop = stop.clone();
+            let done = completion.clone();
+            rt.spawn(async move {
+                let maintenance = scheduler.clone();
+                let maintenance_stop = stop.clone();
+                run_batch_loops(
+                    async move {
+                        run_batch_loop(&maintenance_stop, || maintenance.maintain_batches()).await
+                    },
+                    async move { run_batch_loop(&stop, || scheduler.dispatch_batches()).await },
+                )
+                .await;
+                done.worker_exited();
+            });
+        }
         for index in 0..workers {
             let scheduler = self.clone();
             let stop = stop.clone();
@@ -259,6 +338,218 @@ where
             stop,
             stopped: tokio::sync::Mutex::new(completion.stopped()),
         }
+    }
+
+    fn batch_store(&self) -> FsResult<&dyn super::LoadBatchStore> {
+        self.store
+            .load_batches()
+            .ok_or_else(|| FsError::common("missing batch Load store"))
+    }
+
+    async fn maintain_batches(&self) -> FsResult<bool> {
+        let batches = self.batch_store()?;
+        let advanced = self.store_call(|| batches.advance(self.conf.max_executing_transfers()))?;
+        let cancels = self
+            .store_call(|| batches.claim_cancellations(self.conf.worker_dispatch_concurrency()))?;
+        if !cancels.is_empty() {
+            let live = self.cache.live_workers()?;
+            stream::iter(cancels)
+                .for_each_concurrent(
+                    self.conf.worker_dispatch_concurrency(),
+                    |(file, id, session)| {
+                        let worker = live
+                            .iter()
+                            .find(|w| w.worker_id() == id && w.worker_session_id == session);
+                        async move {
+                            if let Some(w) = worker {
+                                let result = async {
+                                    self.factory
+                                        .get_worker_client(&w.address)
+                                        .await?
+                                        .cancel_job(&file)
+                                        .await
+                                }
+                                .await;
+                                if let Err(err) = result {
+                                    warn!(
+                                        "cancel batch file {} on Worker {} failed: {}",
+                                        file, id, err
+                                    );
+                                }
+                            }
+                        }
+                    },
+                )
+                .await;
+        }
+        Ok(advanced)
+    }
+
+    async fn dispatch_batches(&self) -> FsResult<bool> {
+        let batches = self.batch_store()?;
+        let Ok(workers) = self.cache.live_workers_for_task(TransferKind::Load) else {
+            return Ok(false);
+        };
+        if workers.is_empty() {
+            return Ok(false);
+        }
+        let files = self.store_call(|| {
+            batches.claim(
+                duration_ms(self.conf.lease_timeout),
+                self.conf.task_max_retries.saturating_add(1),
+                self.conf.worker_dispatch_concurrency(),
+            )
+        })?;
+        if files.is_empty() {
+            return Ok(false);
+        }
+        let scheduler = Arc::new(self.clone());
+        let workers = Arc::new(workers);
+        run_claimed_files(files.into_iter().map(|mut file| {
+            let scheduler = scheduler.clone();
+            let workers = workers.clone();
+            async move {
+                let batches = scheduler.batch_store()?;
+                if let Some(probe) = file.probe.take() {
+                    if let Err(err) = scheduler.probe_batch_file(batches, &file, probe).await {
+                        warn!("batch Load probe for file {} failed: {}", file.id, err);
+                    }
+                } else {
+                    let worker = scheduler.choose_worker(&workers);
+                    let id = file.id;
+                    let attempt = file.attempt;
+                    if let Err(err) = scheduler.dispatch_batch_file(batches, file, worker).await {
+                        if let Err(store_err) = scheduler
+                            .store_call(|| batches.defer(id, attempt, err.to_string(), false))
+                        {
+                            warn!(
+                                "could not record failure for batch file {}: {}",
+                                id, store_err
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }))
+        .await;
+        Ok(true)
+    }
+
+    async fn probe_batch_file(
+        &self,
+        batches: &dyn super::LoadBatchStore,
+        file: &super::BatchFile,
+        probe: super::BatchProbe,
+    ) -> FsResult<()> {
+        let job = &file.job.job_id;
+        let query = async {
+            let workers = self.cache.live_workers()?;
+            let Some(worker) = workers
+                .iter()
+                .find(|w| w.worker_id() == probe.worker_id && w.worker_session_id == probe.session)
+            else {
+                return Ok(None);
+            };
+            let client = self.factory.get_worker_client(&worker.address).await?;
+            let response = client
+                .query_transfer_task(
+                    job,
+                    1,
+                    format!("{job}_task_0"),
+                    file.attempt,
+                    &probe.session,
+                )
+                .await?;
+            Ok::<_, FsError>(response.found.then_some(response))
+        };
+        let result = tokio::time::timeout(self.conf.lease_timeout, query)
+            .await
+            .map_err(|err| FsError::common(err.to_string()))
+            .and_then(|result| result);
+        self.store_call(|| {
+            probe.reconcile(
+                file,
+                batches,
+                result,
+                duration_ms(self.conf.lease_timeout),
+                duration_ms(self.conf.task_stale_timeout),
+            )
+        })
+    }
+
+    async fn dispatch_batch_file(
+        &self,
+        batches: &dyn super::LoadBatchStore,
+        file: super::BatchFile,
+        worker: WorkerInfo,
+    ) -> FsResult<()> {
+        let prepare = async {
+            let plan = self.planner.plan_batch_file(&file.job).await?;
+            if plan.skipped_files == 1 {
+                self.store_call(|| batches.skipped(file.id, file.attempt, plan.skipped_size))?;
+                return Ok(None);
+            }
+            let task = plan
+                .tasks
+                .first()
+                .ok_or_else(|| FsError::common("batch Load file has no planned task"))?;
+            let build = self.planner.prepare_task_payload(&file.job)?;
+            let request = build(&TaskDispatchContext {
+                task,
+                worker: &worker,
+                attempt_id: file.attempt,
+                now_ms: now_ms(),
+                report_endpoints: &self.report_endpoints,
+            })?;
+            let client = self.factory.get_worker_client(&worker.address).await?;
+            Ok::<_, FsError>(Some((client, request, plan.total_size)))
+        };
+        let prepared = prepare_with_lease(prepare, self.conf.lease_timeout, || {
+            self.store_call(|| {
+                batches.renew_preparation(
+                    file.id,
+                    file.attempt,
+                    duration_ms(self.conf.lease_timeout),
+                )
+            })
+        })
+        .await?;
+        let Some((client, request, total_size)) = prepared else {
+            return Ok(());
+        };
+        if !self.store_call(|| {
+            batches.start_file(
+                file.id,
+                file.attempt,
+                total_size,
+                worker.worker_id(),
+                worker.worker_session_id.clone(),
+                duration_ms(self.conf.lease_timeout),
+            )
+        })? {
+            return Ok(());
+        }
+        let reply = client.submit_task_response(request).await;
+        if reply
+            .as_ref()
+            .is_ok_and(|r| r.accepted == Some(false) && r.unsupported_kind == Some(true))
+        {
+            self.cache.reject_worker_kind(
+                worker.worker_id(),
+                &worker.worker_session_id,
+                TransferKind::Load,
+            );
+        }
+        // A failed rejection update may itself have committed. Leave recovery to
+        // the lease instead of retrying it as a different (non-backpressure) error.
+        if let Err(err) = self.store_call(|| file.finish_submission(batches, reply)) {
+            warn!(
+                "could not record batch Load submit result for file {}: {}",
+                file.id, err
+            );
+        }
+        Ok(())
     }
 
     pub(crate) async fn run_once(&self) -> FsResult<()> {
@@ -366,15 +657,14 @@ where
     }
 
     /// Keep store calls off the runtime worker that also serves `/healthz`; on a
-    /// current-thread runtime (tests) there is no replacement worker, so call
-    /// directly. Each call is one short transaction.
+    /// current-thread runtime (tests) or outside a runtime there is no
+    /// replacement worker, so call directly. Each call is one short transaction.
     fn store_call<T>(&self, call: impl FnOnce() -> FsResult<T>) -> FsResult<T> {
-        if tokio::runtime::Handle::current().runtime_flavor()
-            == tokio::runtime::RuntimeFlavor::MultiThread
-        {
-            tokio::task::block_in_place(call)
-        } else {
-            call()
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(call)
+            }
+            _ => call(),
         }
     }
 
@@ -663,11 +953,17 @@ where
         }
 
         if planned.tasks.is_empty() {
+            // A load whose targets are all complete and up to date plans no
+            // tasks. Say why: an empty plan is a success, not a zero-byte run.
             let message = planned.message.clone().unwrap_or_else(|| {
-                format!(
-                    "incremental transfer complete: skipped_files={} skipped_size={}",
-                    planned.skipped_files, planned.skipped_size
-                )
+                if planned.skipped_files > 0 {
+                    format!(
+                        "incremental transfer complete: {} files ({} bytes) already cached, nothing to transfer",
+                        planned.skipped_files, planned.skipped_size
+                    )
+                } else {
+                    "transfer complete: no files to transfer".to_string()
+                }
             });
             let persisted = self.persist_planned(TransferPlannedTasks {
                 job_id: job.job_id.clone(),
@@ -940,15 +1236,18 @@ where
         lease: TransferLease,
     ) -> FsResult<()> {
         let now = now_ms();
-        self.probe_stale_running_tasks(&job, now).await?;
-        let _ = self.store.mark_stale_attempts(
-            &job.job_id,
-            job.run_id,
-            &lease.owner,
-            lease.lease_epoch,
-            now,
-            self.conf.task_probe_concurrency(),
-        )?;
+        let confirmed_stale = self.probe_stale_running_tasks(&job, now).await?;
+        let now = now_ms();
+        if !confirmed_stale.is_empty() {
+            let _ = self.store.mark_stale_attempts(
+                &job.job_id,
+                job.run_id,
+                &lease.owner,
+                lease.lease_epoch,
+                now,
+                &confirmed_stale,
+            )?;
+        }
         // Recover all Stale tasks (newly marked + orphan leftovers from CAS races).
         let stale_tasks = self.store.list_tasks_by_state(
             &job.job_id,
@@ -1026,129 +1325,238 @@ where
         Ok(())
     }
 
-    async fn probe_stale_running_tasks(&self, job: &TransferJobRecord, now: i64) -> FsResult<()> {
-        let tasks = self.store.list_stale_running_tasks(
-            &job.job_id,
-            job.run_id,
-            now,
-            self.conf.task_probe_concurrency(),
-        )?;
-        let workers = self.cache.live_workers();
-        for task in tasks {
-            let worker = match &workers {
-                Ok(workers) => workers
-                    .iter()
-                    .find(|worker| {
-                        worker.worker_id() == task.worker_id
-                            && worker.worker_session_id == task.worker_session_id
-                    })
-                    .cloned(),
-                Err(err) => {
-                    self.defer_stale_task_retry(
-                        &task,
-                        now,
-                        "cluster worker snapshot unavailable",
-                        err,
-                    )?;
-                    continue;
-                }
-            };
-            let Some(worker) = worker else {
-                continue;
-            };
-            let client = match self.factory.get_worker_client(&worker.address).await {
-                Ok(client) => client,
-                Err(err) => {
-                    self.defer_stale_task_retry(&task, now, "cannot connect to worker", &err)?;
-                    continue;
-                }
-            };
-            let response = match client
-                .query_transfer_task(
-                    &task.job_id,
-                    task.run_id,
-                    &task.task_id,
-                    task.attempt_id,
-                    &task.worker_session_id,
-                )
-                .await
-            {
-                Ok(response) => response,
-                Err(err) => {
-                    self.defer_stale_task_retry(
-                        &task,
-                        now,
-                        "worker did not answer task probe",
-                        &err,
-                    )?;
-                    continue;
-                }
-            };
-            if !response.found {
-                continue;
-            }
-            if let Err(err) = super::service::validate_result_fields(
-                response.result_inline.as_deref(),
-                response.result_ref.as_deref(),
-                response.result_size,
-            ) {
-                warn!("Ignoring invalid task result in worker probe: {}", err);
-                continue;
-            }
-            let report = TransferTaskReport {
-                job_id: task.job_id,
-                run_id: task.run_id,
-                task_id: task.task_id,
-                attempt_id: task.attempt_id,
-                worker_id: task.worker_id,
-                worker_session_id: task.worker_session_id,
-                state: transfer_task_state(response.state),
-                progress: TransferProgress {
-                    loaded_size: response.progress.loaded_size,
-                    total_size: response.progress.total_size,
-                    update_time: response.progress.update_time,
-                    message: response.progress.message,
-                    ..Default::default()
-                },
-                result_inline: response.result_inline,
-                result_ref: response.result_ref,
-                result_size: response.result_size,
-                now_ms: now,
-                stale_deadline_at: now.saturating_add(duration_ms(self.conf.task_stale_timeout)),
-            };
-            let _ = self.store.update_task_report(report)?;
+    /// Probe the attempts whose stale deadline has passed and return the task
+    /// ids the worker confirmed it no longer owns. Only those may be marked
+    /// stale: a task that merely fell outside this tick's probe window stays
+    /// Running so the next tick probes it, instead of being declared dead
+    /// without ever asking its worker.
+    async fn probe_stale_running_tasks(
+        &self,
+        job: &TransferJobRecord,
+        now: i64,
+    ) -> FsResult<Vec<String>> {
+        let limit = self.conf.task_probe_concurrency();
+        let tasks = self
+            .store
+            .list_stale_running_tasks(&job.job_id, job.run_id, now, limit)?;
+        if tasks.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(())
+        let workers = self.cache.live_workers();
+        let started = std::time::Instant::now();
+        let probes = stream::iter(tasks.into_iter().map(|task| {
+            let workers = &workers;
+            async move { self.probe_stale_task(task, workers, now, started).await }
+        }))
+        .buffer_unordered(limit)
+        .collect::<Vec<_>>()
+        .await;
+        let mut confirmed_stale = Vec::new();
+        let mut failed_probes = 0usize;
+        let mut first_error = None;
+        for probe in probes {
+            match probe {
+                Ok(Some(task_id)) => confirmed_stale.push(task_id),
+                Ok(None) => {}
+                Err(err) => {
+                    failed_probes += 1;
+                    if first_error.is_none() {
+                        first_error = Some(err.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_error {
+            warn!(
+                "Ignoring {} stale task probe failure(s) for job {}: {}",
+                failed_probes, job.job_id, err
+            );
+        }
+        Ok(confirmed_stale)
     }
 
-    fn defer_stale_task_retry(
+    /// Probe one stale attempt. Returns the task id once the deferral bound is
+    /// exhausted and the attempt is confirmed stale; `None` while it is alive or
+    /// still within its deferral window.
+    async fn probe_stale_task(
         &self,
-        task: &TransferTaskRecord,
-        now: i64,
-        reason: &str,
-        err: &impl std::fmt::Display,
-    ) -> FsResult<()> {
-        let mut progress = task.progress.clone();
-        progress.message =
-            "worker status is temporarily unavailable; preserving the current attempt before retry"
-                .to_string();
-        progress.update_time = now;
-        let deferred = self.store.update_task_report(TransferTaskReport {
+        task: TransferTaskRecord,
+        workers: &FsResult<Vec<WorkerInfo>>,
+        base_now: i64,
+        started: std::time::Instant,
+    ) -> FsResult<Option<String>> {
+        let worker = match workers {
+            Ok(workers) => workers
+                .iter()
+                .find(|worker| {
+                    worker.worker_id() == task.worker_id
+                        && worker.worker_session_id == task.worker_session_id
+                })
+                .cloned(),
+            Err(err) => {
+                return self.defer_stale_task_retry(
+                    &task,
+                    probe_now(base_now, started),
+                    "cluster worker snapshot unavailable",
+                    err,
+                );
+            }
+        };
+        let Some(worker) = worker else {
+            return self.unconfirmed_stale_probe(
+                &task,
+                probe_now(base_now, started),
+                "worker is no longer in the live cluster snapshot",
+            );
+        };
+        let client = match self.factory.get_worker_client(&worker.address).await {
+            Ok(client) => client,
+            Err(err) => {
+                return self.defer_stale_task_retry(
+                    &task,
+                    probe_now(base_now, started),
+                    "cannot connect to worker",
+                    &err,
+                );
+            }
+        };
+        let response = match client
+            .query_transfer_task(
+                &task.job_id,
+                task.run_id,
+                &task.task_id,
+                task.attempt_id,
+                &task.worker_session_id,
+            )
+            .await
+        {
+            Ok(response) => response,
+            Err(err) => {
+                return self.defer_stale_task_retry(
+                    &task,
+                    probe_now(base_now, started),
+                    "worker did not answer task probe",
+                    &err,
+                );
+            }
+        };
+        let now = probe_now(base_now, started);
+        if !response.found {
+            return self.unconfirmed_stale_probe(
+                &task,
+                now,
+                "worker no longer knows the task attempt",
+            );
+        }
+        if let Err(err) = super::service::validate_result_fields(
+            response.result_inline.as_deref(),
+            response.result_ref.as_deref(),
+            response.result_size,
+        ) {
+            warn!("Ignoring invalid task result in worker probe: {}", err);
+            return self.unconfirmed_stale_probe(
+                &task,
+                now,
+                "worker probe returned an invalid task result",
+            );
+        }
+        let report = TransferTaskReport {
             job_id: task.job_id.clone(),
             run_id: task.run_id,
             task_id: task.task_id.clone(),
             attempt_id: task.attempt_id,
             worker_id: task.worker_id,
             worker_session_id: task.worker_session_id.clone(),
-            state: TransferTaskState::Running,
-            progress,
-            result_inline: None,
-            result_ref: None,
-            result_size: None,
+            state: transfer_task_state(response.state),
+            progress: TransferProgress {
+                loaded_size: response.progress.loaded_size,
+                total_size: response.progress.total_size,
+                update_time: response.progress.update_time,
+                message: response.progress.message,
+                ..Default::default()
+            },
+            result_inline: response.result_inline,
+            result_ref: response.result_ref,
+            result_size: response.result_size,
             now_ms: now,
             stale_deadline_at: now.saturating_add(duration_ms(self.conf.task_stale_timeout)),
+        };
+        let _ = self.store_call(|| self.store.update_task_report(report))?;
+        Ok(None)
+    }
+
+    fn unconfirmed_stale_probe(
+        &self,
+        task: &TransferTaskRecord,
+        now: i64,
+        reason: &str,
+    ) -> FsResult<Option<String>> {
+        self.defer_stale_task_retry(task, now, reason, &reason)
+    }
+
+    /// True once repeated probe failures have lasted through the configured
+    /// number of stale windows since the task's last accepted report or
+    /// successful probe.
+    fn probe_deferral_exhausted(&self, task: &TransferTaskRecord, now: i64) -> bool {
+        let stale_window_ms = duration_ms(self.conf.task_stale_timeout);
+        let max_defer_ms = stale_window_ms
+            .saturating_mul(i64::try_from(self.conf.task_probe_max_windows).unwrap_or(i64::MAX));
+        now.saturating_sub(task.last_report_at) >= max_defer_ms
+    }
+
+    /// Extend the stale deadline while preserving `last_report_at`, so the
+    /// next probe still measures elapsed time from the last accepted report or
+    /// successful probe. Once the deferral bound is exhausted, return the task
+    /// id as confirmed stale so the caller marks only confirmed attempts stale.
+    fn defer_stale_task_retry(
+        &self,
+        task: &TransferTaskRecord,
+        now: i64,
+        reason: &str,
+        err: &impl std::fmt::Display,
+    ) -> FsResult<Option<String>> {
+        let mut progress = task.progress.clone();
+        progress.message =
+            "worker status is temporarily unavailable; preserving the current attempt before retry"
+                .to_string();
+        progress.update_time = now;
+        if self.probe_deferral_exhausted(task, now) {
+            record_metric(|metrics| metrics.inc_probe_deferral("exhausted"));
+            warn!(
+                "confirming stale transfer task attempt after repeated probe failures: job={} run={} task={} attempt={} worker_id={} worker_session={} elapsed_ms={} threshold_ms={} reason={} err={}",
+                task.job_id,
+                task.run_id,
+                task.task_id,
+                task.attempt_id,
+                task.worker_id,
+                task.worker_session_id,
+                now.saturating_sub(task.last_report_at),
+                duration_ms(self.conf.task_stale_timeout).saturating_mul(
+                    i64::try_from(self.conf.task_probe_max_windows).unwrap_or(i64::MAX)
+                ),
+                reason,
+                err,
+            );
+            return Ok(Some(task.task_id.clone()));
+        }
+        let deferred = self.store_call(|| {
+            self.store.defer_stale_task(StaleTaskDeferral {
+                job_id: task.job_id.clone(),
+                run_id: task.run_id,
+                task_id: task.task_id.clone(),
+                attempt_id: task.attempt_id,
+                worker_id: task.worker_id,
+                worker_session_id: task.worker_session_id.clone(),
+                progress,
+                stale_deadline_at: now.saturating_add(duration_ms(self.conf.task_stale_timeout)),
+                now_ms: now,
+                observed_updated_at: task.updated_at,
+                observed_last_report_at: task.last_report_at,
+                observed_stale_deadline_at: task.stale_deadline_at,
+            })
         })?;
         if deferred {
+            record_metric(|metrics| metrics.inc_probe_deferral("deferred"));
             debug!(
                 "defer stale transfer task retry because {}: job={} run={} task={} attempt={} worker_id={} worker_session={} err={}",
                 reason,
@@ -1161,7 +1569,7 @@ where
                 err,
             );
         }
-        Ok(())
+        Ok(None)
     }
 
     async fn cancel_transfer(
@@ -1194,14 +1602,13 @@ where
             "transfer canceled",
         )?;
         if transitioned {
-            self.clear_failed_scan_watermark(job);
             record_metric(|metrics| metrics.inc_terminal("canceled", "cancel_requested"));
         }
         Ok(())
     }
 
-    fn clear_failed_scan_watermark(&self, job: &TransferJobRecord) {
-        let key = (job.job_id.clone(), job.run_id);
+    fn clear_job_scan_state(&self, job_id: &str, run_id: u64) {
+        let key = (job_id.to_string(), run_id);
         self.failed_scan_watermarks.lock().remove(&key);
         self.failed_requeue_cursors.lock().remove(&key);
     }
@@ -1303,7 +1710,6 @@ where
                 TransferState::Completed,
                 &message,
             )? {
-                self.clear_failed_scan_watermark(job);
                 record_metric(|metrics| metrics.inc_terminal("completed", "all_tasks_completed"));
             }
             return Ok(());
@@ -1381,9 +1787,6 @@ where
             _ => outcome.failure_message,
         };
         if self.transition(job, lease, &[TransferState::Running], state, message)? {
-            self.failed_scan_watermarks
-                .lock()
-                .remove(&(job.job_id.clone(), job.run_id));
             record_metric(|metrics| match state {
                 TransferState::Completed => {
                     metrics.inc_terminal("completed", "all_tasks_completed")
@@ -1485,6 +1888,9 @@ where
                 to_state,
                 message
             );
+            if to_state.is_terminal() {
+                self.clear_job_scan_state(&lease.job_id, lease.run_id);
+            }
         }
         Ok(updated)
     }
@@ -1498,9 +1904,7 @@ where
     ) -> FsResult<()> {
         let message = message.into();
         error!("transfer {} failed: {}", job.job_id, message);
-        if self.transition(job, lease, from_states, TransferState::Failed, message)? {
-            self.clear_failed_scan_watermark(job);
-        }
+        let _ = self.transition(job, lease, from_states, TransferState::Failed, message)?;
         record_metric(|metrics| metrics.inc_terminal("failed", "error"));
         Ok(())
     }
@@ -1844,6 +2248,25 @@ fn planning_should_continue(state: TransferState, cancel_requested: bool) -> boo
     state == TransferState::Planning && !cancel_requested
 }
 
+async fn prepare_with_lease<T>(
+    prepare: impl std::future::Future<Output = FsResult<Option<T>>>,
+    lease: Duration,
+    renew: impl Fn() -> FsResult<bool>,
+) -> FsResult<Option<T>> {
+    tokio::pin!(prepare);
+    let interval = planning_renew_interval(lease);
+    loop {
+        tokio::select! {
+            result = &mut prepare => return result,
+            _ = tokio::time::sleep(interval) => {
+                if !renew()? {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+}
+
 fn planning_renew_interval(lease_timeout: Duration) -> Duration {
     // Renew at a third of the lease. Do not round up to seconds: a configured
     // subsecond lease must be renewed before it expires.
@@ -2020,6 +2443,19 @@ mod tests {
     }
 
     #[test]
+    fn failed_task_retries_only_transient_failures() {
+        let mut permanent = task(TransferTaskState::Failed, 1, 0);
+        permanent.progress.message = "target already exists: /data/target".to_string();
+        assert!(!failed_task_can_retry(&permanent, 3));
+
+        let mut transient = task(TransferTaskState::Failed, 1, 0);
+        transient.progress.message =
+            "Timed out while accessing s3://source; verify storage connectivity and retry"
+                .to_string();
+        assert!(failed_task_can_retry(&transient, 3));
+    }
+
+    #[test]
     fn terminal_state_keeps_completed_tasks_as_partial_success() {
         let completed = task(TransferTaskState::Completed, 10, 0);
         let failed = task(TransferTaskState::Failed, 0, 0);
@@ -2075,6 +2511,758 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].task_id, "failed-with-data");
         assert_eq!(pending[0].retry_count, 1);
+    }
+
+    /// A Running job whose stale probes reach a fake worker that answers
+    /// `found` for QueryTransferTask. With `worker_live = false` the task's
+    /// worker is absent from the cluster snapshot while another live worker
+    /// keeps the snapshot usable.
+    struct ProbeFixture {
+        rt: Arc<AsyncRuntime>,
+        scheduler: TransferScheduler<MemoryTransferStore>,
+        store: Arc<MemoryTransferStore>,
+        job: TransferJobRecord,
+        fail_probe: Arc<AtomicBool>,
+        _listener: Option<curvine_rpc::server::ServerStateListener>,
+    }
+
+    fn probe_fixture(found: bool, worker_live: bool) -> ProbeFixture {
+        probe_fixture_with_port(found, worker_live, None)
+    }
+
+    fn probe_fixture_with_port(
+        found: bool,
+        worker_live: bool,
+        worker_port: Option<u16>,
+    ) -> ProbeFixture {
+        use crate::transfer::cluster_cache::ClusterSnapshot;
+        use curvine_model::{
+            MountInfo, TransferWorkerCapabilities, WorkerAddress, WorkerInfo, WorkerStatus,
+        };
+        use curvine_net::net::{ConnState, NetUtils};
+        use curvine_rpc::handler::{HandlerService, MessageHandler};
+        use curvine_rpc::message::{Message, MessageBuilder};
+        use curvine_rpc::server::{RpcServer, ServerConf};
+
+        #[derive(Clone)]
+        struct ProbeWorker {
+            found: bool,
+            fail: Arc<AtomicBool>,
+        }
+
+        impl HandlerService for ProbeWorker {
+            type Item = Self;
+
+            fn get_message_handler(&self, _: Option<ConnState>) -> Self::Item {
+                self.clone()
+            }
+        }
+
+        impl MessageHandler for ProbeWorker {
+            type Error = FsError;
+
+            fn handle(&self, msg: &Message) -> FsResult<Message> {
+                let _: curvine_proto::QueryTransferTaskRequest = msg.parse_header()?;
+                if self.fail.load(Ordering::Relaxed) {
+                    return Err(FsError::common("injected worker probe failure"));
+                }
+                Ok(MessageBuilder::success_with_header(
+                    msg,
+                    curvine_proto::QueryTransferTaskResponse {
+                        found: self.found,
+                        state: curvine_proto::TransferTaskStateProto::TransferTaskRunning.into(),
+                        progress: curvine_proto::TransferProgressProto::default(),
+                        result_inline: None,
+                        result_ref: None,
+                        result_size: None,
+                    },
+                )
+                .build())
+            }
+        }
+
+        let rt = Arc::new(AsyncRuntime::single());
+        let fail_probe = Arc::new(AtomicBool::new(false));
+        let (port, listener) = match worker_port {
+            Some(port) => (port, None),
+            None => {
+                let port = NetUtils::hold_available_port();
+                let mut server_conf = ServerConf::with_hostname("127.0.0.1", port);
+                server_conf.io_threads = 1;
+                server_conf.worker_threads = 1;
+                let mut listener = RpcServer::with_rt(
+                    rt.clone(),
+                    server_conf,
+                    ProbeWorker {
+                        found,
+                        fail: fail_probe.clone(),
+                    },
+                )
+                .start();
+                rt.block_on(listener.wait_running()).unwrap();
+                (port, Some(listener))
+            }
+        };
+
+        let mut conf = ClusterConf::default();
+        conf.transfer.lease_timeout = Duration::from_secs(120);
+        conf.transfer.task_stale_timeout = Duration::from_secs(60);
+        // Bound connection/RPC failures so an unreachable-worker test does not
+        // wait for production timeouts.
+        conf.client.conn_timeout_ms = 1_000;
+        conf.client.rpc_timeout_ms = 1_000;
+        let fs = CurvineFileSystem::with_rt(conf.clone(), rt.clone()).unwrap();
+        let factory = Arc::new(UfsFactory::with_rt(&conf.client, rt.clone()));
+        let cache = ClusterMetadataCache::new(fs.clone());
+        let mut workers = Vec::new();
+        let live_id = if worker_live { 7 } else { 9 };
+        let mut worker = WorkerInfo::new(
+            WorkerAddress {
+                worker_id: live_id,
+                hostname: "127.0.0.1".to_string(),
+                ip_addr: "127.0.0.1".to_string(),
+                rpc_port: port as u32,
+                web_port: 0,
+            },
+            1,
+        );
+        worker.worker_session_id = "session".to_string();
+        worker.status = WorkerStatus::Live;
+        worker.transfer_capabilities =
+            TransferWorkerCapabilities::with_task_types(vec![TransferKind::Load]);
+        workers.push(worker);
+        cache.set_snapshot_for_test(ClusterSnapshot {
+            version: 1,
+            mounts: vec![MountInfo::default()],
+            workers,
+            updated_at: now_ms(),
+        });
+
+        let store = Arc::new(MemoryTransferStore::new());
+        let mut job = running_job();
+        job.lease_expire_at = now_ms() + 3_600_000;
+        store.create_or_get_by_request_id(job.clone()).unwrap();
+        let planner = TransferPlanner::new(
+            fs,
+            factory.clone(),
+            cache.clone(),
+            conf.client.clone(),
+            100,
+            1,
+            LoadTransferDefaults::from_job(&conf.job),
+        );
+        let scheduler = TransferScheduler::new(
+            store.clone(),
+            planner,
+            cache,
+            factory,
+            job.owner.clone(),
+            Vec::new(),
+            conf.transfer,
+        );
+        ProbeFixture {
+            rt,
+            scheduler,
+            store,
+            job,
+            fail_probe,
+            _listener: listener,
+        }
+    }
+
+    fn stale_task(id: &str, deadline: i64) -> TransferTaskRecord {
+        let mut task = named_task(id, TransferTaskState::Running, 0, 0);
+        task.worker_id = 7;
+        task.worker_session_id = "session".to_string();
+        task.attempt_id = 2;
+        task.stale_deadline_at = deadline;
+        task
+    }
+
+    fn running_task(fixture: &ProbeFixture) -> TransferTaskRecord {
+        let mut tasks = fixture
+            .store
+            .list_tasks_by_state(
+                &fixture.job.job_id,
+                fixture.job.run_id,
+                TransferTaskState::Running,
+                10,
+            )
+            .unwrap();
+        assert_eq!(tasks.len(), 1);
+        tasks.remove(0)
+    }
+
+    fn next_stale_probe_at(fixture: &ProbeFixture) -> i64 {
+        running_task(fixture).stale_deadline_at + 1
+    }
+
+    fn mark_stale(
+        fixture: &ProbeFixture,
+        now: i64,
+        task_ids: &[String],
+    ) -> Vec<curvine_model::StaleTaskAttempt> {
+        fixture
+            .store
+            .mark_stale_attempts(
+                &fixture.job.job_id,
+                fixture.job.run_id,
+                &fixture.job.owner,
+                fixture.job.lease_epoch,
+                now,
+                task_ids,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn stale_probe_bounds_transient_worker_probe_failures() {
+        let fixture = probe_fixture(true, true);
+        fixture.fail_probe.store(true, Ordering::Relaxed);
+        let now = LocalTime::mills() as i64;
+        let mut task = stale_task("stale-task", now - 1);
+        task.last_report_at = now - 60_000;
+        fixture.store.insert_tasks(vec![task]).unwrap();
+        fixture.rt.block_on(async {
+            let mut probe_now = now;
+            for _ in 0..2 {
+                let confirmed = fixture
+                    .scheduler
+                    .probe_stale_running_tasks(&fixture.job, probe_now)
+                    .await
+                    .unwrap();
+                assert!(
+                    confirmed.is_empty(),
+                    "transient probe failures must defer within the bound"
+                );
+                let running = running_task(&fixture);
+                assert_eq!(running.retry_count, 0);
+                assert!(
+                    running.stale_deadline_at > probe_now,
+                    "transient probe failures must keep deferring"
+                );
+                assert_eq!(
+                    running.last_report_at,
+                    now - 60_000,
+                    "a deferral must preserve the last accepted report time"
+                );
+                probe_now = next_stale_probe_at(&fixture);
+            }
+
+            let confirmed = fixture
+                .scheduler
+                .probe_stale_running_tasks(&fixture.job, probe_now)
+                .await
+                .unwrap();
+            assert_eq!(confirmed, vec!["stale-task".to_string()]);
+            let running = running_task(&fixture);
+            assert!(
+                running.stale_deadline_at < probe_now,
+                "the exhausted deferral bound must leave the task expired for mark_stale_attempts"
+            );
+            assert_eq!(running.retry_count, 0);
+            let mut marked = mark_stale(&fixture, probe_now, &confirmed);
+            assert_eq!(marked.len(), 1);
+            let marked = marked.remove(0);
+            assert_eq!(marked.task.task_id, "stale-task");
+            assert_eq!(marked.task.retry_count, 1);
+        });
+    }
+
+    #[test]
+    fn stale_probe_bounds_worker_connection_failures() {
+        // Reserve an ephemeral port and release it so connecting is refused.
+        let dead_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let fixture = probe_fixture_with_port(true, true, Some(dead_port));
+        let now = LocalTime::mills() as i64;
+        let mut task = stale_task("stale-task", now - 1);
+        task.last_report_at = now - 60_000;
+        fixture.store.insert_tasks(vec![task]).unwrap();
+        fixture.rt.block_on(async {
+            let mut probe_now = now;
+            for _ in 0..2 {
+                let confirmed = fixture
+                    .scheduler
+                    .probe_stale_running_tasks(&fixture.job, probe_now)
+                    .await
+                    .unwrap();
+                assert!(
+                    confirmed.is_empty(),
+                    "connect failures must defer within the bound"
+                );
+                assert!(
+                    running_task(&fixture).stale_deadline_at > probe_now,
+                    "connect failures must defer within the bound"
+                );
+                probe_now = next_stale_probe_at(&fixture);
+            }
+            let confirmed = fixture
+                .scheduler
+                .probe_stale_running_tasks(&fixture.job, probe_now)
+                .await
+                .unwrap();
+            assert_eq!(confirmed, vec!["stale-task".to_string()]);
+            let running = running_task(&fixture);
+            assert!(running.stale_deadline_at < probe_now);
+            assert_eq!(running.retry_count, 0);
+            let marked = mark_stale(&fixture, probe_now, &confirmed);
+            assert_eq!(marked[0].task.retry_count, 1);
+        });
+    }
+
+    #[test]
+    fn stale_probe_bounds_snapshot_unavailable_failures() {
+        use crate::transfer::cluster_cache::ClusterSnapshot;
+        use curvine_model::MountInfo;
+
+        // The snapshot is cleared below, so no worker RPC server is needed.
+        let fixture = probe_fixture_with_port(true, true, Some(0));
+        let now = LocalTime::mills() as i64;
+        fixture
+            .scheduler
+            .cache
+            .set_snapshot_for_test(ClusterSnapshot {
+                version: 1,
+                mounts: vec![MountInfo::default()],
+                workers: Vec::new(),
+                updated_at: now_ms(),
+            });
+        let mut task = stale_task("stale-task", now - 1);
+        task.last_report_at = now - 60_000;
+        fixture.store.insert_tasks(vec![task]).unwrap();
+        fixture.rt.block_on(async {
+            let mut probe_now = now;
+            for _ in 0..2 {
+                let confirmed = fixture
+                    .scheduler
+                    .probe_stale_running_tasks(&fixture.job, probe_now)
+                    .await
+                    .unwrap();
+                assert!(
+                    confirmed.is_empty(),
+                    "snapshot failures must defer within the bound"
+                );
+                let running = running_task(&fixture);
+                assert!(
+                    running.stale_deadline_at > probe_now,
+                    "snapshot failures must defer within the bound"
+                );
+                assert_eq!(running.last_report_at, now - 60_000);
+                probe_now = next_stale_probe_at(&fixture);
+            }
+            let confirmed = fixture
+                .scheduler
+                .probe_stale_running_tasks(&fixture.job, probe_now)
+                .await
+                .unwrap();
+            assert_eq!(confirmed, vec!["stale-task".to_string()]);
+            let running = running_task(&fixture);
+            assert!(running.stale_deadline_at < probe_now);
+            let marked = mark_stale(&fixture, probe_now, &confirmed);
+            assert_eq!(marked[0].task.retry_count, 1);
+        });
+    }
+
+    #[test]
+    fn stale_probe_success_resets_the_deferral_window() {
+        let fixture = probe_fixture(true, true);
+        fixture.fail_probe.store(true, Ordering::Relaxed);
+        let now = LocalTime::mills() as i64;
+        let mut task = stale_task("stale-task", now - 1);
+        task.last_report_at = now - 60_000;
+        fixture.store.insert_tasks(vec![task]).unwrap();
+        fixture.rt.block_on(async {
+            assert!(fixture
+                .scheduler
+                .probe_stale_running_tasks(&fixture.job, now)
+                .await
+                .unwrap()
+                .is_empty());
+
+            fixture.fail_probe.store(false, Ordering::Relaxed);
+            let probe_now = next_stale_probe_at(&fixture);
+            assert!(fixture
+                .scheduler
+                .probe_stale_running_tasks(&fixture.job, probe_now)
+                .await
+                .unwrap()
+                .is_empty());
+            let running = running_task(&fixture);
+            assert!(
+                running.last_report_at >= probe_now,
+                "a successful probe must refresh the last report time"
+            );
+            assert!(running.stale_deadline_at > running.last_report_at);
+
+            fixture.fail_probe.store(true, Ordering::Relaxed);
+            let mut probe_now = next_stale_probe_at(&fixture);
+            for _ in 0..2 {
+                let confirmed = fixture
+                    .scheduler
+                    .probe_stale_running_tasks(&fixture.job, probe_now)
+                    .await
+                    .unwrap();
+                assert!(
+                    confirmed.is_empty(),
+                    "a failure after a successful probe must start a fresh deferral window"
+                );
+                assert!(
+                    running_task(&fixture).stale_deadline_at > probe_now,
+                    "a failure after a successful probe must start a fresh deferral window"
+                );
+                probe_now = next_stale_probe_at(&fixture);
+            }
+            let confirmed = fixture
+                .scheduler
+                .probe_stale_running_tasks(&fixture.job, probe_now)
+                .await
+                .unwrap();
+            assert_eq!(confirmed, vec!["stale-task".to_string()]);
+            assert!(running_task(&fixture).stale_deadline_at < probe_now);
+            let marked = mark_stale(&fixture, probe_now, &confirmed);
+            assert_eq!(marked[0].task.retry_count, 1);
+        });
+    }
+
+    #[test]
+    fn stale_probe_bounds_missing_worker_failures() {
+        let fixture = probe_fixture(true, false);
+        let now = LocalTime::mills() as i64;
+        let mut task = stale_task("stale-task", now - 1);
+        task.last_report_at = now - 60_000;
+        fixture.store.insert_tasks(vec![task]).unwrap();
+        fixture.rt.block_on(async {
+            let mut probe_now = now;
+            for _ in 0..2 {
+                let confirmed = fixture
+                    .scheduler
+                    .probe_stale_running_tasks(&fixture.job, probe_now)
+                    .await
+                    .unwrap();
+                assert!(
+                    confirmed.is_empty(),
+                    "a missing worker must defer within the bound"
+                );
+                let running = running_task(&fixture);
+                assert!(running.stale_deadline_at > probe_now);
+                assert_eq!(running.last_report_at, now - 60_000);
+                probe_now = next_stale_probe_at(&fixture);
+            }
+            let confirmed = fixture
+                .scheduler
+                .probe_stale_running_tasks(&fixture.job, probe_now)
+                .await
+                .unwrap();
+            assert_eq!(confirmed, vec!["stale-task".to_string()]);
+            let running = running_task(&fixture);
+            assert!(running.stale_deadline_at < probe_now);
+            let marked = mark_stale(&fixture, probe_now, &confirmed);
+            assert_eq!(marked[0].task.retry_count, 1);
+        });
+    }
+
+    #[test]
+    fn stale_probe_bounds_unknown_attempt_failures() {
+        let fixture = probe_fixture(false, true);
+        let now = LocalTime::mills() as i64;
+        let mut task = stale_task("stale-task", now - 1);
+        task.last_report_at = now - 60_000;
+        fixture.store.insert_tasks(vec![task]).unwrap();
+        fixture.rt.block_on(async {
+            let mut probe_now = now;
+            for _ in 0..2 {
+                let confirmed = fixture
+                    .scheduler
+                    .probe_stale_running_tasks(&fixture.job, probe_now)
+                    .await
+                    .unwrap();
+                assert!(
+                    confirmed.is_empty(),
+                    "an unknown attempt must defer within the bound"
+                );
+                let running = running_task(&fixture);
+                assert!(running.stale_deadline_at > probe_now);
+                assert_eq!(running.last_report_at, now - 60_000);
+                probe_now = next_stale_probe_at(&fixture);
+            }
+            let confirmed = fixture
+                .scheduler
+                .probe_stale_running_tasks(&fixture.job, probe_now)
+                .await
+                .unwrap();
+            assert_eq!(confirmed, vec!["stale-task".to_string()]);
+            let running = running_task(&fixture);
+            assert!(running.stale_deadline_at < probe_now);
+            let marked = mark_stale(&fixture, probe_now, &confirmed);
+            assert_eq!(marked[0].task.retry_count, 1);
+        });
+    }
+
+    #[test]
+    fn probe_clock_accounts_for_elapsed_time() {
+        let started = std::time::Instant::now() - Duration::from_millis(50);
+        assert!(super::probe_now(1_000, started) >= 1_050);
+    }
+
+    #[test]
+    fn task_probe_max_windows_one_confirms_on_the_first_failed_probe() {
+        let mut fixture = probe_fixture(true, true);
+        fixture.fail_probe.store(true, Ordering::Relaxed);
+        fixture.scheduler.conf.task_probe_max_windows = 1;
+        let now = LocalTime::mills() as i64;
+        let mut task = stale_task("stale-task", now - 1);
+        task.last_report_at = now - 60_000;
+        fixture.store.insert_tasks(vec![task]).unwrap();
+        fixture.rt.block_on(async {
+            let confirmed = fixture
+                .scheduler
+                .probe_stale_running_tasks(&fixture.job, now)
+                .await
+                .unwrap();
+            assert_eq!(confirmed, vec!["stale-task".to_string()]);
+            let running = running_task(&fixture);
+            assert_eq!(running.stale_deadline_at, now - 1);
+            let marked = mark_stale(&fixture, now, &confirmed);
+            assert_eq!(marked[0].task.retry_count, 1);
+        });
+    }
+
+    #[test]
+    fn worker_report_resets_the_deferral_window() {
+        let fixture = probe_fixture(true, true);
+        fixture.fail_probe.store(true, Ordering::Relaxed);
+        let now = LocalTime::mills() as i64;
+        let mut task = stale_task("stale-task", now - 1);
+        task.last_report_at = now - 60_000;
+        fixture.store.insert_tasks(vec![task]).unwrap();
+        fixture.rt.block_on(async {
+            assert!(fixture
+                .scheduler
+                .probe_stale_running_tasks(&fixture.job, now)
+                .await
+                .unwrap()
+                .is_empty());
+
+            let reported_at = now + 10_000;
+            assert!(fixture
+                .store
+                .update_task_report(TransferTaskReport {
+                    job_id: fixture.job.job_id.clone(),
+                    run_id: fixture.job.run_id,
+                    task_id: "stale-task".to_string(),
+                    attempt_id: 2,
+                    worker_id: 7,
+                    worker_session_id: "session".to_string(),
+                    state: TransferTaskState::Running,
+                    progress: TransferProgress {
+                        loaded_size: 1_024,
+                        total_size: 4_096,
+                        update_time: reported_at,
+                        message: "running".to_string(),
+                        ..Default::default()
+                    },
+                    result_inline: None,
+                    result_ref: None,
+                    result_size: None,
+                    now_ms: reported_at,
+                    stale_deadline_at: reported_at + 60_000,
+                })
+                .unwrap());
+            assert_eq!(running_task(&fixture).last_report_at, reported_at);
+
+            let mut probe_now = next_stale_probe_at(&fixture);
+            for _ in 0..2 {
+                let confirmed = fixture
+                    .scheduler
+                    .probe_stale_running_tasks(&fixture.job, probe_now)
+                    .await
+                    .unwrap();
+                assert!(
+                    confirmed.is_empty(),
+                    "a plain worker report must reset the deferral window"
+                );
+                assert_eq!(running_task(&fixture).last_report_at, reported_at);
+                probe_now = next_stale_probe_at(&fixture);
+            }
+            let confirmed = fixture
+                .scheduler
+                .probe_stale_running_tasks(&fixture.job, probe_now)
+                .await
+                .unwrap();
+            assert_eq!(confirmed, vec!["stale-task".to_string()]);
+        });
+    }
+
+    #[test]
+    fn check_running_transfer_finalizes_job_after_probe_deferrals_exhaust() {
+        let mut fixture = probe_fixture(true, true);
+        fixture.fail_probe.store(true, Ordering::Relaxed);
+        fixture.scheduler.conf.task_max_retries = 0;
+        let now = now_ms();
+        let mut task = stale_task("stale-task", now - 1);
+        task.last_report_at = now - 180_000;
+        fixture.store.insert_tasks(vec![task]).unwrap();
+        let lease_expire_at = fixture.job.lease_expire_at;
+        fixture.rt.block_on(async {
+            fixture
+                .scheduler
+                .check_running_transfer(fixture.job.clone(), test_lease(&fixture.job))
+                .await
+                .unwrap();
+        });
+
+        let task = fixture
+            .store
+            .list_transfer_tasks(&fixture.job.job_id, fixture.job.run_id)
+            .unwrap()
+            .remove(0);
+        assert_eq!(task.state, TransferTaskState::Failed);
+        assert_eq!(task.retry_count, 1);
+        let job = fixture
+            .store
+            .get_transfer(&fixture.job.job_id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            job.state.is_terminal(),
+            "an exhausted stale attempt must finalize the job, got {:?}",
+            job.state
+        );
+        assert_eq!(
+            job.lease_expire_at, lease_expire_at,
+            "the job lease must not be renewed after the attempt is confirmed stale"
+        );
+    }
+
+    #[test]
+    fn unprobed_stale_tasks_are_not_marked_stale() {
+        let fixture = probe_fixture(true, true);
+        let tasks = (0..65)
+            .map(|index| stale_task(&format!("task-{index:03}"), 10))
+            .collect::<Vec<_>>();
+        fixture.store.insert_tasks(tasks).unwrap();
+        let job = fixture.job.clone();
+        let lease = test_lease(&job);
+        fixture.rt.block_on(async {
+            // 64 tasks are probed and renewed; the 65th is outside the probe
+            // window and must stay Running instead of being marked stale
+            // without a probe.
+            fixture
+                .scheduler
+                .check_running_transfer(job.clone(), lease.clone())
+                .await
+                .unwrap();
+            let running = fixture
+                .store
+                .list_tasks_by_state(&job.job_id, job.run_id, TransferTaskState::Running, 100)
+                .unwrap();
+            assert_eq!(running.len(), 65);
+            let stale = fixture
+                .store
+                .list_tasks_by_state(&job.job_id, job.run_id, TransferTaskState::Stale, 100)
+                .unwrap();
+            assert!(stale.is_empty());
+            let now = LocalTime::mills() as i64;
+            let unprobed = running
+                .iter()
+                .filter(|task| task.stale_deadline_at < now)
+                .count();
+            assert_eq!(
+                unprobed, 1,
+                "only the task outside the probe window stays expired"
+            );
+            assert!(running.iter().all(|task| task.retry_count == 0));
+
+            // The next tick probes the leftover task and renews it as well.
+            fixture
+                .scheduler
+                .check_running_transfer(job.clone(), lease)
+                .await
+                .unwrap();
+            let running = fixture
+                .store
+                .list_tasks_by_state(&job.job_id, job.run_id, TransferTaskState::Running, 100)
+                .unwrap();
+            assert_eq!(running.len(), 65);
+            let now = LocalTime::mills() as i64;
+            assert!(running.iter().all(|task| task.stale_deadline_at >= now));
+        });
+    }
+
+    #[test]
+    fn mark_stale_attempts_only_marks_the_probed_task_ids() {
+        let store = Arc::new(MemoryTransferStore::new());
+        let job = running_job();
+        store.create_or_get_by_request_id(job.clone()).unwrap();
+        store
+            .insert_tasks(vec![stale_task("listed", 10), stale_task("unlisted", 10)])
+            .unwrap();
+        let now = LocalTime::mills() as i64;
+        let marked = store
+            .mark_stale_attempts(
+                &job.job_id,
+                job.run_id,
+                &job.owner,
+                job.lease_epoch,
+                now,
+                &["listed".to_string()],
+            )
+            .unwrap();
+        assert_eq!(marked.len(), 1);
+        assert_eq!(marked[0].task.task_id, "listed");
+        assert_eq!(marked[0].task.retry_count, 1);
+        let running = store
+            .list_tasks_by_state(&job.job_id, job.run_id, TransferTaskState::Running, 10)
+            .unwrap();
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0].task_id, "unlisted");
+    }
+
+    #[test]
+    fn terminal_transition_clears_scan_state() {
+        let store = Arc::new(MemoryTransferStore::new());
+        let job = running_job();
+        store.create_or_get_by_request_id(job.clone()).unwrap();
+        let scheduler = test_scheduler(store);
+        let lease = test_lease(&job);
+        scheduler
+            .failed_scan_watermarks
+            .lock()
+            .insert((job.job_id.clone(), job.run_id), 1);
+        scheduler
+            .failed_requeue_cursors
+            .lock()
+            .insert((job.job_id.clone(), job.run_id), "cursor".to_string());
+
+        scheduler
+            .transition(
+                &job,
+                &lease,
+                &[TransferState::Running],
+                TransferState::Dispatching,
+                "progress",
+            )
+            .unwrap();
+        assert_eq!(
+            scheduler.failed_scan_watermarks.lock().len(),
+            1,
+            "a non-terminal transition must keep the scan state"
+        );
+
+        scheduler
+            .transition(
+                &job,
+                &lease,
+                &[TransferState::Dispatching],
+                TransferState::PartialSuccess,
+                "done",
+            )
+            .unwrap();
+        assert!(scheduler.failed_scan_watermarks.lock().is_empty());
+        assert!(scheduler.failed_requeue_cursors.lock().is_empty());
     }
 
     #[test]
@@ -3135,6 +4323,209 @@ mod tests {
         assert!(!planning_should_continue(TransferState::Planning, true));
         assert!(!planning_should_continue(TransferState::Canceling, false));
         assert!(!planning_should_continue(TransferState::Running, false));
+    }
+
+    #[test]
+    fn blocked_batch_store_allows_lease_renewal_and_shutdown_drains_both_loops() {
+        use tokio::sync::{oneshot, Notify};
+
+        let scheduler = test_scheduler(Arc::new(MemoryTransferStore::new()));
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            for release_maintenance_first in [true, false] {
+                let stop = Arc::new(AtomicBool::new(false));
+                let preparing = Arc::new(Notify::new());
+                let blocked = Arc::new(Notify::new());
+                let renewed = Arc::new(Notify::new());
+                let (release_store, store_gate) = crossbeam::channel::bounded(1);
+                let release_dispatch = Arc::new(Notify::new());
+                let (maintenance_done, mut maintenance_exit) = oneshot::channel();
+                let (dispatch_done, mut dispatch_exit) = oneshot::channel();
+                let deadline = Duration::from_secs(5);
+
+                let maintenance = {
+                    let (stop, preparing, blocked) =
+                        (stop.clone(), preparing.clone(), blocked.clone());
+                    let scheduler = scheduler.clone();
+                    async move {
+                        run_batch_loop(&stop, || async {
+                            preparing.notified().await;
+                            scheduler.store_call(|| {
+                                blocked.notify_one();
+                                store_gate
+                                    .recv_timeout(deadline)
+                                    .expect("store call never released");
+                                Ok(true)
+                            })
+                        })
+                        .await;
+                        maintenance_done.send(()).unwrap();
+                    }
+                };
+                let dispatch = {
+                    let (stop, renewed) = (stop.clone(), renewed.clone());
+                    let dispatch_gate = release_dispatch.clone();
+                    async move {
+                        run_batch_loop(&stop, || async {
+                            preparing.notify_one();
+                            blocked.notified().await;
+                            let prepare = async {
+                                dispatch_gate.notified().await;
+                                Ok(Some(()))
+                            };
+                            prepare_with_lease(prepare, Duration::from_millis(30), || {
+                                renewed.notify_one();
+                                Ok(true)
+                            })
+                            .await?;
+                            Ok(true)
+                        })
+                        .await;
+                        dispatch_done.send(()).unwrap();
+                    }
+                };
+                let mut run = tokio::spawn(run_batch_loops(maintenance, dispatch));
+                tokio::time::timeout(deadline, renewed.notified())
+                    .await
+                    .expect("blocked store stalled lease renewal");
+                stop.store(true, Ordering::Relaxed);
+                if release_maintenance_first {
+                    release_store.send(()).unwrap();
+                    tokio::time::timeout(deadline, &mut maintenance_exit)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(tokio::time::timeout(Duration::from_millis(30), &mut run)
+                        .await
+                        .is_err());
+                    release_dispatch.notify_one();
+                } else {
+                    release_dispatch.notify_one();
+                    tokio::time::timeout(deadline, &mut dispatch_exit)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(tokio::time::timeout(Duration::from_millis(30), &mut run)
+                        .await
+                        .is_err());
+                    release_store.send(()).unwrap();
+                }
+                tokio::time::timeout(deadline, run).await.unwrap().unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn blocked_file_allows_sibling_to_renew_preparation_lease() {
+        use futures::FutureExt;
+        use tokio::sync::oneshot;
+
+        let scheduler = test_scheduler(Arc::new(MemoryTransferStore::new()));
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let lease = Duration::from_millis(300);
+            let deadline = Duration::from_secs(5);
+            let (preparing, started) = oneshot::channel();
+            let (blocked, entered) = oneshot::channel();
+            let (release, gate) = crossbeam::channel::bounded(1);
+            let (renewed, mut renewals) = tokio::sync::mpsc::unbounded_channel();
+            let (finish, finished) = oneshot::channel();
+
+            let sibling = scheduler.clone();
+            let file_b = async move {
+                let prepare = async {
+                    preparing.send(()).unwrap();
+                    finished.await.unwrap();
+                    Ok(Some(()))
+                };
+                prepare_with_lease(prepare, lease, || {
+                    sibling.store_call(|| {
+                        renewed.send(tokio::time::Instant::now()).unwrap();
+                        Ok(true)
+                    })
+                })
+                .await?;
+                Ok(())
+            };
+            let blocking = scheduler.clone();
+            let file_a = async move {
+                started.await.unwrap();
+                blocking.store_call(|| {
+                    blocked.send(tokio::time::Instant::now()).unwrap();
+                    gate.recv_timeout(deadline)
+                        .expect("file A was never released");
+                    Ok(())
+                })
+            };
+            let files = [file_b.left_future(), file_a.right_future()];
+            let dispatch = tokio::spawn(run_claimed_files(files.into_iter()));
+            let blocked_at = tokio::time::timeout(deadline, entered)
+                .await
+                .unwrap()
+                .unwrap();
+            // Keep A blocked beyond the initial lease. Observe renewals on both
+            // sides of that deadline before allowing A's store call to return.
+            tokio::time::timeout(deadline, async {
+                let mut renewed_before_expiry = false;
+                while let Some(at) = renewals.recv().await {
+                    if at < blocked_at {
+                        continue;
+                    }
+                    if at >= blocked_at + lease {
+                        assert!(renewed_before_expiry, "file B missed its first renewal");
+                        return;
+                    }
+                    renewed_before_expiry = true;
+                }
+                panic!("file B stopped renewing while file A was blocked");
+            })
+            .await
+            .expect("file A stalled file B's lease renewal");
+            release.send(()).unwrap();
+            finish.send(()).unwrap();
+            tokio::time::timeout(deadline, dispatch)
+                .await
+                .unwrap()
+                .unwrap();
+        });
+    }
+
+    #[tokio::test]
+    async fn slow_batch_preparation_renews_and_stops_on_lost_ownership() {
+        // The planner can finish only after its lease has been renewed twice.
+        let (tx, mut rx) = tokio::sync::watch::channel(0);
+        let prepare = async {
+            rx.wait_for(|count| *count >= 2).await.unwrap();
+            Ok(Some(42))
+        };
+        let lease = Duration::from_millis(30);
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            prepare_with_lease(prepare, lease, || {
+                tx.send_modify(|count| *count += 1);
+                Ok(true)
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result, Some(42));
+        let lost = tokio::time::timeout(
+            Duration::from_secs(2),
+            prepare_with_lease::<i32>(std::future::pending(), lease, || Ok(false)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(lost.is_none());
     }
 
     #[test]
