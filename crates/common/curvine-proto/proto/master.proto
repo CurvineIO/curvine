@@ -262,13 +262,23 @@ message AddBlocksBatchResponse {
     repeated LocatedBlockProto blocks = 1;
 }
 
+// Replace the failed replicas of a freshly allocated block that no byte has
+// reached yet, so the writer keeps the file's replication factor (#2966).
+// The master only accepts the file's last block while it is empty and
+// uncommitted. These messages were reserved and unused before #2966.
 message RequestReplacementWorkerRequest {
     required int64 block_id = 1;
     repeated uint32 exclude_workers = 2;
+    required string path = 3;
+    required ClientAddressProto client_address = 4;
+    optional int64 inode_id = 5;
+    // Replicas that failed to open on the client.
+    repeated uint32 failed_workers = 6;
 }
 
 message RequestReplacementWorkerResponse {
-    required WorkerAddressProto worker = 1;
+    // The block with its full new replica list.
+    required LocatedBlockProto block = 1;
 }
 
 message ReportUnderReplicatedBlocksRequest {

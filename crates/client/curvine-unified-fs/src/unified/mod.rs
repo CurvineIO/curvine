@@ -19,7 +19,7 @@ use curvine_core_error::err_box;
 use curvine_error::FsResult;
 use curvine_fs_api::local::{LocalFilesystem, LocalReader, LocalWriter};
 use curvine_fs_api::{FileSystem, FsKind, Path};
-use curvine_model::{MountInfo, Provider};
+use curvine_model::{FileStatus, MountInfo, Provider};
 use std::collections::HashMap;
 
 #[cfg(feature = "opendal")]
@@ -483,6 +483,16 @@ impl UfsFileSystem {
     pub fn with_mount(mnt: &MountInfo) -> FsResult<Self> {
         let path = Path::from_str(&mnt.ufs_path)?;
         Self::new(&path, mnt.properties.clone(), mnt.provider)
+    }
+
+    /// Stat `path`, probing the path shape implied by `is_dir` first.
+    #[cfg_attr(not(feature = "opendal"), allow(unused_variables))]
+    pub async fn get_status_hinted(&self, path: &Path, is_dir: bool) -> FsResult<FileStatus> {
+        #[cfg(feature = "opendal")]
+        if let UfsFileSystem::Opendal(fs) = self {
+            return fs.get_status_hinted(path, is_dir).await;
+        }
+        self.get_status(path).await
     }
 
     /// Opens a UFS reader without wrapping it in UnifiedReader.

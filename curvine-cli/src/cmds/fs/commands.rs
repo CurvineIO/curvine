@@ -20,6 +20,17 @@ pub struct FsCommand {
     action: FsSubCommand,
 }
 
+impl FsCommand {
+    /// Whether this subcommand can leave writer markers behind on an unclean
+    /// exit and therefore relies on the session lease for cleanup.
+    pub fn keeps_client_session(&self) -> bool {
+        matches!(
+            self.action,
+            FsSubCommand::Put { .. } | FsSubCommand::Touch { .. }
+        )
+    }
+}
+
 #[derive(Subcommand, Debug)]
 pub enum FsSubCommand {
     /// List files and directories

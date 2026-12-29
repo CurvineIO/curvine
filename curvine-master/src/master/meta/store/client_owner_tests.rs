@@ -16,8 +16,9 @@
 //!
 //! The index answers "which inodes does this client own lock/writer state on?"
 //! so the session reaper (#1884) never has to scan the whole namespace. It is
-//! derived state, maintained inside the apply paths so the leader, followers and
-//! journal replay stay identical.
+//! in-memory derived state: the inode writer markers and persisted lock records
+//! stay the source of truth, and the apply paths and tree restore rebuild the
+//! same index on leaders, followers and replay without extra keys.
 
 use crate::master::fs::MasterFilesystem;
 use crate::master::journal::{JournalEntry, JournalSystem, SetLocksEntry};
@@ -116,6 +117,14 @@ fn create_file_named(fs: &MasterFilesystem, path: &str, client_name: &str) {
     fs_dir.create_file(inp, opts).unwrap();
 }
 
+fn overwrite_file_named(fs: &MasterFilesystem, path: &str, client_name: &str) {
+    let mut fs_dir = fs.fs_dir.write();
+    let inp = InodePath::resolve(fs_dir.root_ptr(), path, &fs_dir.store).unwrap();
+    let mut opts = CreateFileOpts::with_create(false);
+    opts.client_name = client_name.to_string();
+    fs_dir.overwrite_file(&inp, opts).unwrap();
+}
+
 #[test]
 fn session_owned_locks_are_indexed_and_legacy_locks_are_not() {
     let fs = test_fs("locks");
@@ -166,6 +175,39 @@ fn releasing_a_lock_removes_its_index_entry() {
 }
 
 #[test]
+fn unlocking_one_range_keeps_hint_for_another_range() {
+    let fs = test_fs("multi-range-lock");
+    create_file(&fs, "/multi-range.log");
+    let ino = file_id(&fs, "/multi-range.log");
+
+    assert!(fs
+        .set_lock(
+            "/multi-range.log",
+            lock_ranged("session-client", true, 0, 100)
+        )
+        .unwrap()
+        .is_none());
+    assert!(fs
+        .set_lock(
+            "/multi-range.log",
+            lock_ranged("session-client", true, 200, 300)
+        )
+        .unwrap()
+        .is_none());
+    assert_eq!(owners(&fs, "session-client"), vec![(OwnerKind::Lock, ino)]);
+
+    let mut unlock = lock_ranged("session-client", true, 0, 100);
+    unlock.lock_type = LockType::UnLock;
+    fs.set_lock("/multi-range.log", unlock).unwrap();
+
+    assert_eq!(
+        owners(&fs, "session-client"),
+        vec![(OwnerKind::Lock, ino)],
+        "the client still owns the other range on this inode"
+    );
+}
+
+#[test]
 fn writer_markers_are_indexed_on_create_and_dropped_on_complete() {
     let fs = test_fs("writer");
     let mut fs_dir = fs.fs_dir.write();
@@ -199,6 +241,35 @@ fn writer_markers_are_indexed_on_create_and_dropped_on_complete() {
         owners(&fs, "writing-client").is_empty(),
         "a completed write must drop the hint"
     );
+}
+
+#[test]
+fn overwrite_indexes_the_new_writer_owner() {
+    let fs = test_fs("overwrite");
+    create_file_named(&fs, "/overwritten.log", "old-client");
+    let ino = file_id(&fs, "/overwritten.log");
+    {
+        let fs_dir = fs.fs_dir.write();
+        let mut inode = fs_dir.store.get_inode(ino, None).unwrap().unwrap();
+        let file = inode.as_file_mut().unwrap();
+        let writers_before = file.writer_clients();
+        file.complete(0, &[], "old-client", false).unwrap();
+        fs_dir
+            .store
+            .apply_complete_file(&inode, &writers_before, &[])
+            .unwrap();
+    }
+    assert!(owners(&fs, "old-client").is_empty());
+
+    overwrite_file_named(&fs, "/overwritten.log", "new-client");
+
+    assert_eq!(owners(&fs, "new-client"), vec![(OwnerKind::Writer, ino)]);
+    let writer_markers = {
+        let fs_dir = fs.fs_dir.read();
+        let inode = fs_dir.store.get_inode(ino, None).unwrap().unwrap();
+        inode.writer_clients()
+    };
+    assert_eq!(writer_markers, vec!["new-client".to_string()]);
 }
 
 #[test]
@@ -349,8 +420,8 @@ fn replaying_release_writer_reproduces_the_reaped_state() {
     assert!(owners(&follower, "replayed-client").is_empty());
 }
 
-/// The index must be derivable from persisted lock records alone, so a lost index
-/// (upgrade, corruption) can be rebuilt without a full inode scan.
+/// The index must be derivable from the persisted lock records and inode writer
+/// markers, so a lost index (upgrade, corruption) is rebuilt by tree restore.
 #[test]
 fn lock_index_is_rebuildable_from_the_lock_table() {
     let fs = test_fs("rebuild");
@@ -369,18 +440,62 @@ fn lock_index_is_rebuildable_from_the_lock_table() {
     assert!(owners(&fs, "session-client").is_empty());
 
     // Rebuild: the lock table is the source of truth.
-    let fs_dir = fs.fs_dir.read();
-    let locks = fs_dir.store.get_locks(ino).unwrap();
-    for client in locks.session_owned_clients() {
-        fs_dir
-            .store
-            .add_client_owner(&client, OwnerKind::Lock, ino)
-            .unwrap();
-    }
-    drop(fs_dir);
+    fs.fs_dir.read().store.create_tree().unwrap();
 
     assert_eq!(owners(&fs, "session-client"), vec![(OwnerKind::Lock, ino)]);
     assert!(owners(&fs, "legacy-client").is_empty());
+}
+
+/// Writer hints are rebuilt from the inode writer markers during tree restore.
+#[test]
+fn writer_index_is_rebuildable_from_the_inode_markers() {
+    let fs = test_fs("rebuild-writer");
+    create_file_named(&fs, "/rebuild-writer.log", "writing-client");
+    let ino = file_id(&fs, "/rebuild-writer.log");
+    assert_eq!(
+        owners(&fs, "writing-client"),
+        vec![(OwnerKind::Writer, ino)]
+    );
+
+    fs.fs_dir
+        .read()
+        .store
+        .remove_client_owner("writing-client", OwnerKind::Writer, ino)
+        .unwrap();
+    assert!(owners(&fs, "writing-client").is_empty());
+
+    fs.fs_dir.read().store.create_tree().unwrap();
+
+    assert_eq!(
+        owners(&fs, "writing-client"),
+        vec![(OwnerKind::Writer, ino)]
+    );
+}
+
+/// Restoring a checkpoint clears the old in-memory index and rebuilds both
+/// writer and lock hints from the restored tables.
+#[test]
+fn snapshot_restore_rebuilds_the_owner_index() {
+    let fs = test_fs("snapshot-restore");
+    create_file_named(&fs, "/restored.log", "writing-client");
+    let ino = file_id(&fs, "/restored.log");
+    fs.set_lock("/restored.log", lock("session-client", true))
+        .unwrap();
+    fs.fs_dir
+        .read()
+        .store
+        .add_client_owner("ghost-client", OwnerKind::Writer, ino)
+        .unwrap();
+
+    let checkpoint = fs.fs_dir.write().create_checkpoint(1).unwrap();
+    fs.fs_dir.write().restore(&checkpoint, 0).unwrap();
+
+    assert_eq!(
+        owners(&fs, "writing-client"),
+        vec![(OwnerKind::Writer, ino)]
+    );
+    assert_eq!(owners(&fs, "session-client"), vec![(OwnerKind::Lock, ino)]);
+    assert!(owners(&fs, "ghost-client").is_empty());
 }
 
 /// Replaying `SetLocks` must reproduce the leader's index in both directions.
