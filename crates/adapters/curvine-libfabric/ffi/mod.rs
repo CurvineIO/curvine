@@ -74,6 +74,7 @@ extern "C" {
     pub(crate) fn cvfi_domain_uses_virt_addr(dom: *const CvfiDomain) -> c_int;
     pub(crate) fn cvfi_domain_max_inject(dom: *const CvfiDomain) -> usize;
     pub(crate) fn cvfi_domain_uses_prov_key(dom: *const CvfiDomain) -> c_int;
+    pub(crate) fn cvfi_domain_mr_key_size(dom: *const CvfiDomain) -> usize;
 
     pub(crate) fn cvfi_mr_register(
         dom: *mut CvfiDomain,
@@ -100,7 +101,6 @@ extern "C" {
     ) -> c_int;
     pub(crate) fn cvfi_ep_local_addr(ep: *mut CvfiEp, addr: *mut u8, len: *mut usize) -> c_int;
     pub(crate) fn cvfi_ep_getpeer(ep: *mut CvfiEp, addr: *mut u8, len: *mut usize) -> c_int;
-    pub(crate) fn cvfi_ep_tcp_connected(ep: *mut CvfiEp) -> c_int;
     pub(crate) fn cvfi_ep_connect(ep: *mut CvfiEp, remote: *const u8, remote_len: usize) -> c_int;
     pub(crate) fn cvfi_ep_poll_eq(ep: *mut CvfiEp, out: *mut CvfiEqEvent) -> c_int;
     pub(crate) fn cvfi_ep_poll_cq(
@@ -148,7 +148,7 @@ extern "C" {
         remote_addr: u64,
         remote_key: u64,
     ) -> c_int;
-    pub(crate) fn cvfi_ep_close(ep: *mut CvfiEp);
+    pub(crate) fn cvfi_ep_close(ep: *mut CvfiEp) -> c_int;
 
     pub(crate) fn cvfi_error_kind(fi_err: c_int) -> c_int;
     pub(crate) fn cvfi_error_message(fi_err: c_int, buf: *mut c_char, len: usize);

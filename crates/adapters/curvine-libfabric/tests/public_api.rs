@@ -171,8 +171,12 @@ mod libfabric_tests {
         let server_addr = server.local_addr().unwrap();
         let client_addr = client.local_addr().unwrap();
 
-        client.connect(&server_addr, 5000).await.unwrap();
-        assert_eq!(client.remote_addr(), Some(server_addr.clone()));
+        let mut connecting = client.connect(&server_addr, 5000);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut connecting)
+                .await
+                .is_err()
+        );
         assert_eq!(server.remote_addr(), None);
         assert!(matches!(
             other.connect(&client_addr, 100).await,
@@ -184,6 +188,8 @@ mod libfabric_tests {
         ));
 
         let accepted = server.accept(5000).await.unwrap();
+        connecting.await.unwrap();
+        assert_eq!(client.remote_addr(), Some(server_addr.clone()));
         assert_eq!(accepted, client_addr);
         assert_eq!(server.remote_addr(), Some(client_addr));
 
@@ -222,6 +228,34 @@ mod libfabric_tests {
         other.shutdown().unwrap();
         domain.deregister(&server_region).unwrap();
         domain.deregister(&client_region).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_connect_releases_target_reservation() {
+        let domain = LibfabricDomain::open_with_node("127.0.0.1").unwrap();
+        let mut server = domain.create_endpoint(8, 8).unwrap();
+        let mut client = domain.create_endpoint(8, 8).unwrap();
+        let mut other = domain.create_endpoint(8, 8).unwrap();
+        let server_addr = server.local_addr().unwrap();
+
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(50),
+            client.connect(&server_addr, 5000),
+        )
+        .await;
+        assert!(cancelled.is_err());
+        assert_eq!(client.remote_addr(), None);
+
+        let mut retry = other.connect(&server_addr, 1000);
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut retry)
+            .await
+            .is_err());
+        drop(retry);
+        assert_eq!(other.remote_addr(), None);
+
+        server.shutdown().unwrap();
+        other.shutdown().unwrap();
+        let _ = client.shutdown();
     }
 
     #[tokio::test]

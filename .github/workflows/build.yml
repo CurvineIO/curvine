@@ -453,6 +453,19 @@ jobs:
         run: |
           cargo test -p curvine-rdma --jobs ${{ env.CARGO_BUILD_JOBS }}
 
+      # Default features build the stub only; the libfabric code and its
+      # tests are compiled in the native step below.
+      - name: Run curvine-libfabric stub unit tests
+        run: |
+          cargo test -p curvine-libfabric --jobs ${{ env.CARGO_BUILD_JOBS }}
+
+      # The tcp provider exercises discovery, connection and transfer paths on
+      # loopback without RDMA hardware.
+      - name: Run curvine-libfabric native provider tests
+        run: |
+          dnf install -y libfabric-devel
+          cargo test -p curvine-libfabric --features libfabric --jobs ${{ env.CARGO_BUILD_JOBS }}
+
       # `clippy --all-targets` only compiles the lab crate's tests, so without
       # this step they run only in the daily coverage workflow.
       - name: Run curvine-openraft lab unit tests

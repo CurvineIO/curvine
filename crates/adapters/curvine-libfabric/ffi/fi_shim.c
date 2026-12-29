@@ -41,6 +41,7 @@ struct cvfi_domain {
     struct fi_info *cli_info;
     char *node;
     int mr_mode;
+    size_t mr_key_size;
     size_t max_inject;
 };
 
@@ -75,6 +76,8 @@ static struct fi_info *cvfi_make_hints(const char *node) {
     }
     hints->ep_attr->type = FI_EP_MSG;
     hints->caps = FI_MSG | FI_RMA;
+    hints->mode = FI_RX_CQ_DATA;
+    hints->domain_attr->threading = FI_THREAD_SAFE;
     hints->domain_attr->mr_mode = FI_MR_LOCAL | FI_MR_VIRT_ADDR |
                                   FI_MR_ALLOCATED | FI_MR_PROV_KEY;
     hints->addr_format = (node && strchr(node, ':')) ? FI_SOCKADDR_IN6
@@ -230,6 +233,34 @@ static int cvfi_pin_hints(struct fi_info *hints, const struct fi_info *srv) {
     return ret;
 }
 
+static int cvfi_validate_info(const struct fi_info *info, int *mr_mode_out) {
+    if (!info || !info->domain_attr || !info->fabric_attr ||
+        !info->tx_attr || !info->rx_attr) {
+        return -FI_EINVAL;
+    }
+    if (!cvfi_addr_format_supported(info->addr_format)) {
+        return -FI_EOPNOTSUPP;
+    }
+    if (!cvfi_info_has_caps(info, FI_MSG | FI_RMA)) {
+        return -FI_EOPNOTSUPP;
+    }
+    if (info->domain_attr->threading != FI_THREAD_SAFE) {
+        return -FI_EOPNOTSUPP;
+    }
+    int mode = 0;
+    int ret = cvfi_normalize_mr_mode(info->domain_attr->mr_mode, &mode);
+    if (ret) {
+        return ret;
+    }
+    if (mode & (FI_MR_RAW | FI_MR_ENDPOINT | FI_MR_MMU_NOTIFY)) {
+        return -FI_EOPNOTSUPP;
+    }
+    if (mr_mode_out) {
+        *mr_mode_out = mode;
+    }
+    return FI_SUCCESS;
+}
+
 int cvfi_domain_open(const char *node, cvfi_domain **out, char *errbuf,
                      size_t errlen) {
     if (!node || !out) {
@@ -244,6 +275,10 @@ int cvfi_domain_open(const char *node, cvfi_domain **out, char *errbuf,
         return -FI_ENOMEM;
     }
     struct fi_info *hints = NULL;
+    struct fi_info *srv_list = NULL;
+    struct fi_info *chosen_srv = NULL;
+    struct fi_info *chosen_cli = NULL;
+    int chosen_mr_mode = 0;
     int ret = FI_SUCCESS;
 
     dom->node = strdup(node);
@@ -260,104 +295,77 @@ int cvfi_domain_open(const char *node, cvfi_domain **out, char *errbuf,
         goto fail;
     }
 
-    ret = fi_getinfo(fi_version(), node, "0", FI_SOURCE, hints, &dom->srv_info);
-    if (ret) {
+    ret = fi_getinfo(fi_version(), node, "0", FI_SOURCE, hints, &srv_list);
+    if (ret || !srv_list) {
         cvfi_set_err(errbuf, errlen, "fi_getinfo failed for passive endpoint");
         goto fail;
     }
 
-    if (!dom->srv_info || !dom->srv_info->domain_attr ||
-        !dom->srv_info->fabric_attr || !dom->srv_info->tx_attr ||
-        !dom->srv_info->rx_attr) {
-        cvfi_set_err(errbuf, errlen, "provider returned incomplete fi_info");
-        ret = -FI_EINVAL;
-        goto fail;
+    for (struct fi_info *cand = srv_list; cand; cand = cand->next) {
+        int srv_mr = 0;
+        if (cvfi_validate_info(cand, &srv_mr)) {
+            continue;
+        }
+        if (cvfi_pin_hints(hints, cand)) {
+            ret = -FI_ENOMEM;
+            cvfi_set_err(errbuf, errlen, "out of memory");
+            break;
+        }
+        struct fi_info *cli = NULL;
+        ret = fi_getinfo(fi_version(), node, "0", 0, hints, &cli);
+        if (ret || !cli) {
+            if (cli) {
+                fi_freeinfo(cli);
+            }
+            continue;
+        }
+        int cli_mr = 0;
+        if (cvfi_validate_info(cli, &cli_mr) || cli_mr != srv_mr ||
+            !cvfi_same_provider(cand, cli)) {
+            fi_freeinfo(cli);
+            continue;
+        }
+        chosen_srv = fi_dupinfo(cand);
+        if (!chosen_srv) {
+            fi_freeinfo(cli);
+            ret = -FI_ENOMEM;
+            cvfi_set_err(errbuf, errlen, "out of memory");
+            break;
+        }
+        chosen_cli = cli;
+        chosen_mr_mode = srv_mr;
+        ret = FI_SUCCESS;
+        break;
     }
 
-    if (!cvfi_addr_format_supported(dom->srv_info->addr_format)) {
-        cvfi_set_err(errbuf, errlen, "unsupported libfabric address format");
-        ret = -FI_EOPNOTSUPP;
-        goto fail;
-    }
-
-    if (!cvfi_info_has_caps(dom->srv_info, FI_MSG | FI_RMA)) {
-        cvfi_set_err(errbuf, errlen,
-                     "provider does not support FI_MSG and FI_RMA");
-        ret = -FI_EOPNOTSUPP;
-        goto fail;
-    }
-
-    ret = cvfi_normalize_mr_mode(dom->srv_info->domain_attr->mr_mode,
-                                 &dom->mr_mode);
-    if (ret) {
-        cvfi_set_err(errbuf, errlen, "invalid libfabric MR mode");
-        goto fail;
-    }
-    if (dom->mr_mode & (FI_MR_RAW | FI_MR_ENDPOINT | FI_MR_MMU_NOTIFY)) {
-        cvfi_set_err(errbuf, errlen,
-                     "provider uses unsupported MR mode (raw/endpoint/mmu)");
-        ret = -FI_EOPNOTSUPP;
-        goto fail;
-    }
-
-    ret = cvfi_pin_hints(hints, dom->srv_info);
-    if (ret) {
-        cvfi_set_err(errbuf, errlen, "out of memory");
-        goto fail;
-    }
-
-    ret = fi_getinfo(fi_version(), node, "0", 0, hints, &dom->cli_info);
     fi_freeinfo(hints);
     hints = NULL;
-    if (ret) {
-        cvfi_set_err(errbuf, errlen, "fi_getinfo failed for active endpoint");
+    fi_freeinfo(srv_list);
+    srv_list = NULL;
+
+    if (!chosen_srv || !chosen_cli) {
+        if (ret != -FI_ENOMEM) {
+            cvfi_set_err(errbuf, errlen,
+                         "no compatible libfabric provider found");
+            ret = -FI_ENODATA;
+        }
         goto fail;
     }
 
-    if (!dom->cli_info || !dom->cli_info->domain_attr ||
-        !dom->cli_info->fabric_attr || !dom->cli_info->tx_attr ||
-        !dom->cli_info->rx_attr) {
-        cvfi_set_err(errbuf, errlen,
-                     "provider returned incomplete client fi_info");
-        ret = -FI_EINVAL;
-        goto fail;
-    }
+    dom->srv_info = chosen_srv;
+    dom->cli_info = chosen_cli;
+    chosen_srv = NULL;
+    chosen_cli = NULL;
+    dom->mr_mode = chosen_mr_mode;
 
-    if (dom->cli_info->addr_format != dom->srv_info->addr_format) {
-        cvfi_set_err(errbuf, errlen,
-                     "active and passive address formats do not match");
-        ret = -FI_EOPNOTSUPP;
-        goto fail;
-    }
-
-    if (!cvfi_info_has_caps(dom->cli_info, FI_MSG | FI_RMA)) {
-        cvfi_set_err(errbuf, errlen,
-                     "active endpoint does not support FI_MSG and FI_RMA");
-        ret = -FI_EOPNOTSUPP;
-        goto fail;
-    }
-
-    int cli_mr_mode = 0;
-    ret = cvfi_normalize_mr_mode(dom->cli_info->domain_attr->mr_mode,
-                                 &cli_mr_mode);
-    if (ret || cli_mr_mode != dom->mr_mode) {
-        cvfi_set_err(errbuf, errlen,
-                     "active and passive MR modes do not match");
-        ret = -FI_EOPNOTSUPP;
-        goto fail;
-    }
-    if (dom->cli_info->domain_attr->mr_mode & FI_MR_MMU_NOTIFY) {
-        cvfi_set_err(errbuf, errlen,
-                     "provider uses unsupported MR mode (mmu notify)");
-        ret = -FI_EOPNOTSUPP;
-        goto fail;
-    }
-
-    if (!cvfi_same_provider(dom->srv_info, dom->cli_info)) {
-        cvfi_set_err(errbuf, errlen,
-                     "active and passive endpoints use different providers");
-        ret = -FI_EOPNOTSUPP;
-        goto fail;
+    size_t srv_key = dom->srv_info->domain_attr->mr_key_size;
+    size_t cli_key = dom->cli_info->domain_attr->mr_key_size;
+    if (srv_key == 0) {
+        dom->mr_key_size = cli_key;
+    } else if (cli_key == 0) {
+        dom->mr_key_size = srv_key;
+    } else {
+        dom->mr_key_size = srv_key < cli_key ? srv_key : cli_key;
     }
 
     size_t srv_inject =
@@ -384,6 +392,15 @@ int cvfi_domain_open(const char *node, cvfi_domain **out, char *errbuf,
 fail:
     if (hints) {
         fi_freeinfo(hints);
+    }
+    if (srv_list) {
+        fi_freeinfo(srv_list);
+    }
+    if (chosen_srv) {
+        fi_freeinfo(chosen_srv);
+    }
+    if (chosen_cli) {
+        fi_freeinfo(chosen_cli);
     }
     cvfi_domain_close(dom);
     return ret;
@@ -419,6 +436,10 @@ size_t cvfi_domain_max_inject(const cvfi_domain *dom) {
 
 int cvfi_domain_uses_prov_key(const cvfi_domain *dom) {
     return dom && (dom->mr_mode & FI_MR_PROV_KEY);
+}
+
+size_t cvfi_domain_mr_key_size(const cvfi_domain *dom) {
+    return dom ? dom->mr_key_size : 0;
 }
 
 int cvfi_mr_register(cvfi_domain *dom, void *buf, size_t len, int local_write,
@@ -491,7 +512,6 @@ static void cvfi_ep_release(cvfi_ep *ep) {
         ep->eq = NULL;
     }
 }
-
 int cvfi_ep_create(cvfi_domain *dom, size_t tx_depth, size_t rx_depth,
                    cvfi_ep **out, uint8_t *addr, size_t addr_cap,
                    size_t *addr_len) {
@@ -596,15 +616,6 @@ int cvfi_ep_getpeer(cvfi_ep *ep, uint8_t *addr, size_t *len) {
         return -FI_ENOTCONN;
     }
     return fi_getpeer(ep->ep, addr, len);
-}
-
-int cvfi_ep_tcp_connected(cvfi_ep *ep) {
-    if (!ep || !ep->ep) {
-        return 0;
-    }
-    union cvfi_addr_buf addr;
-    size_t len = sizeof(addr.bytes);
-    return fi_getpeer(ep->ep, addr.bytes, &len) == FI_SUCCESS ? 1 : 0;
 }
 
 int cvfi_ep_connect(cvfi_ep *ep, const uint8_t *remote, size_t remote_len) {
@@ -817,15 +828,22 @@ int cvfi_ep_poll_cq(cvfi_ep *ep, cvfi_cq_entry *out, size_t max_entries) {
     }
     size_t count = 0;
     while (count < max_entries) {
-        struct fi_cq_msg_entry entry;
-        memset(&entry, 0, sizeof(entry));
-        ssize_t n = fi_cq_read(ep->cq, &entry, 1);
-        if (n == 1) {
-            out[count].ctx = entry.op_context;
-            out[count].len = entry.len;
-            out[count].is_error = 0;
-            out[count].err = 0;
-            count++;
+        size_t room = max_entries - count;
+        size_t chunk = room < 32 ? room : 32;
+        struct fi_cq_msg_entry entries[32];
+        memset(entries, 0, sizeof(entries));
+        ssize_t n = fi_cq_read(ep->cq, entries, chunk);
+        if (n > 0) {
+            for (ssize_t i = 0; i < n; i++) {
+                out[count].ctx = entries[i].op_context;
+                out[count].len = entries[i].len;
+                out[count].is_error = 0;
+                out[count].err = 0;
+                count++;
+            }
+            if ((size_t)n < chunk) {
+                break;
+            }
             continue;
         }
         if (n == -FI_EAGAIN) {
@@ -912,9 +930,9 @@ int cvfi_ep_post_inject_write(cvfi_ep *ep, const uint8_t *buf, size_t len,
                            remote_key);
 }
 
-void cvfi_ep_close(cvfi_ep *ep) {
+int cvfi_ep_close(cvfi_ep *ep) {
     if (!ep) {
-        return;
+        return FI_SUCCESS;
     }
     if (ep->ep) {
         if (ep->state == CVFI_EP_CONNECTED ||
@@ -922,22 +940,35 @@ void cvfi_ep_close(cvfi_ep *ep) {
             ep->state == CVFI_EP_ACCEPTING) {
             fi_shutdown(ep->ep, 0);
         }
-        fi_close(&ep->ep->fid);
+        int ret = fi_close(&ep->ep->fid);
+        if (ret) {
+            return ret;
+        }
         ep->ep = NULL;
     }
     if (ep->pep) {
-        fi_close(&ep->pep->fid);
+        int ret = fi_close(&ep->pep->fid);
+        if (ret) {
+            return ret;
+        }
         ep->pep = NULL;
     }
     if (ep->cq) {
-        fi_close(&ep->cq->fid);
+        int ret = fi_close(&ep->cq->fid);
+        if (ret) {
+            return ret;
+        }
         ep->cq = NULL;
     }
     if (ep->eq) {
-        fi_close(&ep->eq->fid);
+        int ret = fi_close(&ep->eq->fid);
+        if (ret) {
+            return ret;
+        }
         ep->eq = NULL;
     }
     free(ep);
+    return FI_SUCCESS;
 }
 
 int cvfi_error_kind(int fi_err) {
