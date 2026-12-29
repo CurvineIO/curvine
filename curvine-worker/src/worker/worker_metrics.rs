@@ -147,7 +147,7 @@ impl WorkerMetrics {
             #[cfg(all(feature = "compio-net", target_os = "linux"))]
             compio_linked_splice_read_failures: m::new_counter(
                 "compio_linked_splice_read_failures",
-                "Linked splice reads that failed to send and closed their connection",
+                "Linked splice reads whose file could not be read or whose response was not sent",
             )?,
             read_error_count: m::new_counter_vec(
                 "read_error_count",

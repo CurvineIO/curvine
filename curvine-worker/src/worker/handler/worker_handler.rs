@@ -35,14 +35,12 @@ use curvine_proto::*;
 use curvine_rpc::handler::MessageHandler;
 use curvine_rpc::message::{Builder, Message, RequestStatus, ResponseStatus};
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
-use curvine_rpc::server::{CompioConnectionIo, CompioDispatch};
+use curvine_rpc::server::{CompioConnectionIo, CompioDispatch, CompioFileReport};
 use curvine_runtime::common::SerdeUtils;
 use curvine_runtime::runtime::Runtime;
 use curvine_runtime::sync::FastMutex;
 use log::info;
 use std::sync::Arc;
-#[cfg(all(feature = "compio-net", target_os = "linux"))]
-use std::time::Instant;
 
 /// Connection-level peer metadata for a data connection, resolved exactly once
 /// from the first data-plane open frame.
@@ -81,7 +79,8 @@ pub struct CompioReadState {
 struct LinkedRead {
     request: Message,
     read: PositionalRead,
-    started: Instant,
+    /// What became of the file, which is read while the response is sent.
+    file: CompioFileReport,
 }
 
 pub struct WorkerHandler {
@@ -191,18 +190,27 @@ impl MessageHandler for WorkerHandler {
         let Some(linked) = state.linked.take() else {
             return Ok(());
         };
-        let metrics = Worker::get_metrics()?;
-        if sent.is_err() {
-            metrics.compio_linked_splice_read_failures.inc();
+        self.finish_linked_read(linked, sent)
+            .map_err(|error| IOError::create(error.to_string()))
+    }
+
+    /// The file of a linked read could not be read. The client gets the error,
+    /// and the session goes on, as after any other failed read.
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    fn compio_abort_pending(&self, error: &IOError, state: &mut CompioReadState) -> IOResult<()> {
+        let Some(linked) = state.linked.take() else {
             return Ok(());
-        }
-        let used_us = linked.started.elapsed().as_micros() as u64;
-        self.with_reader(&linked.request, |reader| {
-            reader.finish_splice_read(&linked.request, linked.read, used_us)
-        })
-        .map_err(|error| IOError::create(error.to_string()))?;
-        metrics.compio_linked_splice_read_count.inc();
-        Ok(())
+        };
+        let record = || -> FsResult<()> {
+            Worker::get_metrics()?
+                .compio_linked_splice_read_failures
+                .inc();
+            self.with_reader(&linked.request, |reader| {
+                reader.record_file_error(error);
+                Ok(())
+            })
+        };
+        record().map_err(|error| IOError::create(error.to_string()))
     }
 }
 
@@ -283,15 +291,15 @@ impl WorkerHandler {
             match staged {
                 Ok(Some(spliced)) if linked => {
                     state.linked = Some(LinkedRead {
+                        file: spliced.file_report().unwrap_or_default(),
                         request,
                         read,
-                        started: Instant::now(),
                     });
                     return Ok(CompioDispatch::Splice(spliced));
                 }
                 Ok(Some(spliced)) => {
                     self.with_reader(msg, |reader| {
-                        reader.finish_splice_read(msg, read, used_us())
+                        reader.finish_sent_read(msg, read, used_us(), true)
                     })?;
                     return Ok(CompioDispatch::Splice(spliced));
                 }
@@ -312,6 +320,31 @@ impl WorkerHandler {
         let response =
             self.with_reader(msg, |reader| reader.finish_read(msg, read, data, used_us()))?;
         Ok(CompioDispatch::Handled(response))
+    }
+
+    /// The second half of a linked read, once its response has been sent or
+    /// has failed to be.
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    fn finish_linked_read(&self, linked: LinkedRead, sent: &IOResult<()>) -> FsResult<()> {
+        let metrics = Worker::get_metrics()?;
+        if sent.is_err() {
+            // The peer is gone, so the disk is not to blame.
+            metrics.compio_linked_splice_read_failures.inc();
+            return Ok(());
+        }
+        let file = linked.file.get();
+        let buffered = file.is_some_and(|file| file.buffered);
+        // Without the wait for the peer, which would look like a slow disk.
+        let used_us = file.map_or(0, |file| file.time.as_micros() as u64);
+        self.with_reader(&linked.request, |reader| {
+            reader.finish_sent_read(&linked.request, linked.read, used_us, !buffered)
+        })?;
+        if buffered {
+            metrics.compio_splice_read_fallbacks.inc();
+        } else {
+            metrics.compio_linked_splice_read_count.inc();
+        }
+        Ok(())
     }
 
     #[cfg(all(feature = "compio-net", target_os = "linux"))]
@@ -1341,6 +1374,103 @@ mod tests {
             !has_handler(&worker),
             "mismatched non-Open frame must drop the active handler"
         );
+        Ok(())
+    }
+
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    #[test]
+    fn a_linked_read_is_committed_only_once_its_response_is_sent() -> FsResult<()> {
+        use super::{CompioReadState, LinkedRead};
+        use crate::worker::Worker;
+        use curvine_io::{IOError, IOResult};
+        use curvine_rpc::server::{CompioFileRead, CompioFileReport};
+        use std::time::Duration;
+
+        let worker = worker_handler("linked-commit")?;
+        let block = ExtendedBlock::new(81, 64, StorageType::Disk, FileType::File);
+        send(&worker, &write_frame(&block, RequestStatus::Open, 1))?;
+        let data = Builder::new()
+            .code(RpcCode::WriteBlock)
+            .request(RequestStatus::Running)
+            .req_id(1)
+            .seq_id(2)
+            .data(DataSlice::Buffer(vec![7u8; 64].as_slice().into()))
+            .build();
+        send(&worker, &data)?;
+        send(&worker, &write_frame(&block, RequestStatus::Complete, 3))?;
+
+        let read_frame = |status: RequestStatus| {
+            Builder::new()
+                .code(RpcCode::ReadBlock)
+                .request(status)
+                .req_id(5)
+                .seq_id(1)
+        };
+        let open = read_frame(RequestStatus::Open)
+            .proto_header(BlockReadRequest {
+                id: 81,
+                len: 64,
+                chunk_size: 16,
+                ..Default::default()
+            })
+            .build();
+        send(&worker, &open)?;
+        let running = read_frame(RequestStatus::Running).build();
+        let plan = || worker.with_reader(&running, |reader| reader.plan_read(&running));
+        let dir = worker.with_reader(&running, |reader| {
+            Ok(reader.context.as_ref().unwrap().dir_id.to_string())
+        })?;
+
+        let metrics = Worker::get_metrics()?;
+        let counts = || {
+            [
+                metrics.compio_linked_splice_read_failures.get(),
+                metrics.read_error_count.with_label_values(&[&dir]).get(),
+                metrics.compio_linked_splice_read_count.get(),
+                metrics.compio_splice_read_fallbacks.get(),
+            ]
+        };
+        // Ends the next read, and returns what was counted for it.
+        type End<'a> = &'a dyn Fn(&mut CompioReadState) -> IOResult<()>;
+        let end_read = |buffered: bool, end: End| -> FsResult<[_; 4]> {
+            let file = CompioFileReport::default();
+            file.set(CompioFileRead {
+                time: Duration::from_micros(7),
+                buffered,
+            })
+            .unwrap();
+            let mut state = CompioReadState {
+                linked: Some(LinkedRead {
+                    request: read_frame(RequestStatus::Running).build(),
+                    read: plan()?,
+                    file,
+                }),
+            };
+            let before = counts();
+            end(&mut state).unwrap();
+            assert!(state.linked.is_none());
+            let after = counts();
+            Ok(std::array::from_fn(|i| after[i] - before[i]))
+        };
+
+        let sent = |state: &mut _| worker.compio_complete(&Ok(()), state);
+        let not_sent =
+            |state: &mut _| worker.compio_complete(&Err(IOError::create("not sent")), state);
+        let unreadable =
+            |state: &mut _| worker.compio_abort_pending(&IOError::create("EIO"), state);
+
+        // The peer is gone: counted, and the disk is not blamed.
+        assert_eq!(end_read(false, &not_sent)?, [1, 0, 0, 0]);
+        assert_eq!(plan()?.device_offset(), 0, "the cursor moved");
+        // The file failed.
+        assert_eq!(end_read(false, &unreadable)?, [1, 1, 0, 0]);
+        assert_eq!(plan()?.device_offset(), 0, "the cursor moved");
+
+        assert_eq!(end_read(false, &sent)?, [0, 0, 1, 0]);
+        assert_eq!(plan()?.device_offset(), 16);
+        // Sent from a buffer, as the file could not be spliced.
+        assert_eq!(end_read(true, &sent)?, [0, 0, 0, 1]);
+        assert_eq!(plan()?.device_offset(), 32);
         Ok(())
     }
 }
