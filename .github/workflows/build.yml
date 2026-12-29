@@ -447,6 +447,12 @@ jobs:
         run: |
           cargo test -p curvine-codec -p curvine-error --jobs ${{ env.CARGO_BUILD_JOBS }}
 
+      # The mock loopback needs no RDMA hardware, so keep these tests on every
+      # PR instead of only the daily coverage workflow.
+      - name: Run curvine-rdma unit tests
+        run: |
+          cargo test -p curvine-rdma --jobs ${{ env.CARGO_BUILD_JOBS }}
+
       # `clippy --all-targets` only compiles the lab crate's tests, so without
       # this step they run only in the daily coverage workflow.
       - name: Run curvine-openraft lab unit tests
