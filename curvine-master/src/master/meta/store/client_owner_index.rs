@@ -192,11 +192,12 @@ impl ClientOwnerIndex {
     /// Reconcile one file's writer markers after its inode batch committed.
     pub fn sync_writers(&self, ino: i64, before: &[String], after: &[String]) {
         let mut state = self.write();
+        let current: HashSet<&str> = after.iter().map(String::as_str).collect();
         for client_id in after {
             state.add_ref(client_id, OwnerKind::Writer, ino);
         }
         for client_id in before {
-            if !after.iter().any(|new| new == client_id) {
+            if !current.contains(client_id.as_str()) {
                 state.remove_ref(client_id, OwnerKind::Writer, ino);
             }
         }
@@ -217,14 +218,13 @@ impl ClientOwnerIndex {
     /// committed.
     pub fn sync_locks(&self, ino: i64, before: &HashSet<String>, locks: &[FileLock]) {
         let mut state = self.write();
+        let mut current = HashSet::with_capacity(locks.len());
         for lock in locks.iter().filter(|lock| lock.session_owned) {
+            current.insert(lock.client_id.as_str());
             state.add_ref(&lock.client_id, OwnerKind::Lock, ino);
         }
         for client_id in before {
-            let still_owned = locks
-                .iter()
-                .any(|lock| lock.session_owned && &lock.client_id == client_id);
-            if !still_owned {
+            if !current.contains(client_id.as_str()) {
                 state.remove_ref(client_id, OwnerKind::Lock, ino);
             }
         }
@@ -268,6 +268,48 @@ impl ClientOwnerIndex {
                     break;
                 }
                 result.push((OwnerKind::Writer, *ino));
+            }
+        }
+        result
+    }
+
+    /// Highest inode ids one client owns, ordered for O(1) tail removal by the
+    /// session reaper. Kept separate from `get_client_owners_limited`, whose
+    /// ascending order backs the resumable lock scan and session summaries.
+    pub fn get_client_owners_tail_limited(
+        &self,
+        client_id: &str,
+        kind: Option<OwnerKind>,
+        limit: usize,
+    ) -> Vec<(OwnerKind, i64)> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let state = self.read();
+        let Some(owners) = state.clients.get(client_id) else {
+            return Vec::new();
+        };
+        let capacity = match kind {
+            Some(OwnerKind::Lock) => owners.locks.len(),
+            Some(OwnerKind::Writer) => owners.writers.len(),
+            None => owners.locks.len() + owners.writers.len(),
+        }
+        .min(limit);
+        let mut result = Vec::with_capacity(capacity);
+        if kind != Some(OwnerKind::Writer) {
+            for &ino in owners.locks.iter().rev() {
+                if result.len() >= limit {
+                    return result;
+                }
+                result.push((OwnerKind::Lock, ino));
+            }
+        }
+        if kind != Some(OwnerKind::Lock) {
+            for &ino in owners.writers.iter().rev() {
+                if result.len() >= limit {
+                    break;
+                }
+                result.push((OwnerKind::Writer, ino));
             }
         }
         result
@@ -483,5 +525,36 @@ mod tests {
             index.get_client_owners(&second),
             vec![(OwnerKind::Writer, 22)]
         );
+    }
+
+    #[test]
+    fn tail_limited_returns_highest_hints_for_tail_removal() {
+        let index = ClientOwnerIndex::new();
+        for ino in [5, 15, 25] {
+            index.add("client-a", OwnerKind::Lock, ino);
+        }
+        for ino in [10, 20, 30] {
+            index.add("client-a", OwnerKind::Writer, ino);
+        }
+
+        assert_eq!(
+            index.get_client_owners_tail_limited("client-a", Some(OwnerKind::Writer), 2),
+            vec![(OwnerKind::Writer, 30), (OwnerKind::Writer, 20)]
+        );
+        assert_eq!(
+            index.get_client_owners_tail_limited("client-a", None, 4),
+            vec![
+                (OwnerKind::Lock, 25),
+                (OwnerKind::Lock, 15),
+                (OwnerKind::Lock, 5),
+                (OwnerKind::Writer, 30)
+            ]
+        );
+        assert!(index
+            .get_client_owners_tail_limited("client-a", None, 0)
+            .is_empty());
+        assert!(index
+            .get_client_owners_tail_limited("missing", None, 4)
+            .is_empty());
     }
 }

@@ -531,13 +531,7 @@ impl FsWriterBase {
                                 } else {
                                     lb
                                 };
-                                BlockWriter::new(
-                                    self.fs_context.clone(),
-                                    lb,
-                                    off,
-                                    self.file_blocks.status.block_size,
-                                )
-                                .await?
+                                self.open_with_replacement(lb, off).await?
                             }
                         };
 
@@ -549,7 +543,7 @@ impl FsWriterBase {
                         // CreateFile/OpenFile, skipping the AddBlock RPC.
                         let lb = try_option!(self.first_block.take());
                         self.file_blocks.add_block(lb.clone())?;
-                        let writer = self.open_fresh_writer(lb).await?;
+                        let writer = self.open_with_replacement(lb, 0).await?;
 
                         self.cur_writer.replace(writer);
                     }
@@ -577,7 +571,7 @@ impl FsWriterBase {
                             }
                         };
                         self.file_blocks.add_block(lb.clone())?;
-                        let writer = self.open_fresh_writer(lb).await?;
+                        let writer = self.open_with_replacement(lb, 0).await?;
 
                         self.cur_writer.replace(writer);
                     }
@@ -588,11 +582,11 @@ impl FsWriterBase {
         Ok(try_option_mut!(self.cur_writer))
     }
 
-    /// Opens a writer on a block the master just allocated. Replicas that
-    /// fail to open are replaced through the master before any byte is
-    /// written (#2966), and the cached block locations follow the replicas
-    /// the writer actually opened.
-    async fn open_fresh_writer(&mut self, lb: LocatedBlock) -> FsResult<BlockWriter> {
+    /// Opens a writer on a freshly allocated or cached block. Fresh
+    /// multi-replica blocks can replace replicas that fail to open through the
+    /// master before any byte is written (#2966), and the cached block
+    /// locations follow the replicas the writer actually opened.
+    async fn open_with_replacement(&mut self, lb: LocatedBlock, pos: i64) -> FsResult<BlockWriter> {
         let replacer = MasterReplacer {
             client: &self.fs_client,
             path: &self.path,
@@ -601,7 +595,7 @@ impl FsWriterBase {
         let writer = BlockWriter::open_with_replacer(
             self.fs_context.clone(),
             lb,
-            0,
+            pos,
             self.file_blocks.status.block_size,
             Some(&replacer),
         )

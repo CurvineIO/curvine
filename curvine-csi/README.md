@@ -84,7 +84,7 @@ embedded-mode behavior changes are involved.
 
 ## Build and test
 
-You need the Go version in [`go.mod`](go.mod) (currently 1.26). The CSI driver targets Linux; it mounts filesystems and includes Linux-specific mount/syscall code. The native `go build`, `go test`, `go vet`, and `make format-csi` commands require a Linux environment.
+You need the Go version declared in [`go.mod`](go.mod). The CSI driver targets Linux; it mounts filesystems and includes Linux-specific mount/syscall code. The native `go build`, `go test`, `go vet`, and `make format-csi` commands require a Linux environment.
 
 From `curvine-csi/` on Linux:
 

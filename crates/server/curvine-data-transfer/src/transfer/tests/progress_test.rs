@@ -400,6 +400,7 @@ fn deferral_contract(store: &impl TransferStore) {
     task.worker_session_id = "session".into();
     task.last_report_at = 100;
     task.stale_deadline_at = 200;
+    task.updated_at = 50;
     store.insert_tasks(vec![task.clone()]).unwrap();
 
     let deferral = super::StaleTaskDeferral {
@@ -418,6 +419,9 @@ fn deferral_contract(store: &impl TransferStore) {
         },
         stale_deadline_at: 260,
         now_ms: 250,
+        observed_updated_at: 50,
+        observed_last_report_at: 100,
+        observed_stale_deadline_at: 200,
     };
     assert!(store.defer_stale_task(deferral.clone()).unwrap());
     let deferred = store
@@ -470,6 +474,42 @@ fn deferral_contract(store: &impl TransferStore) {
         .unwrap()
         .remove(0);
     assert_eq!(reported.last_report_at, 300);
+
+    // A deferred probe snapshot from before the accepted report must not
+    // overwrite the newer progress or deadline.
+    let before_stale = store.get_transfer(&job.job_id).unwrap().unwrap();
+    let stale_snapshot = super::StaleTaskDeferral {
+        job_id: job.job_id.clone(),
+        run_id: job.run_id,
+        task_id: task.task_id.clone(),
+        attempt_id: task.attempt_id,
+        worker_id: task.worker_id,
+        worker_session_id: task.worker_session_id.clone(),
+        progress: TransferProgress {
+            loaded_size: 900,
+            total_size: 1024,
+            update_time: 310,
+            message: "worker status is temporarily unavailable".into(),
+            ..Default::default()
+        },
+        stale_deadline_at: 315,
+        now_ms: 310,
+        observed_updated_at: 250,
+        observed_last_report_at: 100,
+        observed_stale_deadline_at: 260,
+    };
+    assert!(!store.defer_stale_task(stale_snapshot).unwrap());
+    let after_stale = store.get_transfer(&job.job_id).unwrap().unwrap();
+    assert_eq!(after_stale.summary, before_stale.summary);
+    assert_eq!(after_stale.updated_at, before_stale.updated_at);
+    let preserved = store
+        .list_transfer_tasks(&job.job_id, job.run_id)
+        .unwrap()
+        .remove(0);
+    assert_eq!(preserved.progress.loaded_size, 1024);
+    assert_eq!(preserved.progress.message, "running");
+    assert_eq!(preserved.stale_deadline_at, 360);
+    assert_eq!(preserved.updated_at, 300);
 }
 
 #[test]
