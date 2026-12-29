@@ -25,7 +25,7 @@
 //! * server: `OK <file_len> <ep_addr_hex> <region_addr> <region_key> <region_len> <slots> <chunk>`
 //! * PUT: client `CHUNK <seq> <slot> <len> <crc32c>` → server `ACK <slot>`
 //! * GET: client `REQ <seq> <slot> <len>` → server `READY <seq> <slot> <len> <crc32c>`
-//!        then client `DONE <slot>`
+//!   then client `DONE <slot>`
 //! * finish: client `DONE` (PUT) or `FINISH` (GET) → server `OK <file_len>`
 
 #[path = "common/mod.rs"]
@@ -310,9 +310,7 @@ where
 
     drop(write_tx);
     let _ = writer_handle.await;
-    if let Err(err) = loop_result {
-        return Err(err);
-    }
+    loop_result?;
     send_line(writer, &format!("OK {file_size}\n")).await
 }
 struct GetTaskResult {
@@ -562,9 +560,7 @@ where
         let _ = handle.await;
     }
 
-    if let Err(err) = loop_result {
-        return Err(err);
-    }
+    loop_result?;
     send_line(writer, &format!("OK {file_size}\n")).await
 }
 

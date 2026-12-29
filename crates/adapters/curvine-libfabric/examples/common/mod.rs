@@ -47,7 +47,7 @@ impl Pattern {
     pub fn new() -> Self {
         let mut base = vec![0u8; BLOCK_SIZE];
         let mut state = 0x1234_5678_9ABC_DEF0u64;
-        for (i, chunk) in base.chunks_exact_mut(8).enumerate() {
+        for (i, chunk) in base.as_chunks_mut::<8>().0.iter_mut().enumerate() {
             state = splitmix64(state ^ i as u64);
             chunk.copy_from_slice(&state.to_le_bytes());
         }
@@ -146,7 +146,7 @@ pub fn chunk_len(file_size: u64, chunk_seq: u64, chunk_size: usize) -> usize {
 }
 
 pub fn total_chunks(file_size: u64, chunk_size: usize) -> u64 {
-    (file_size + chunk_size as u64 - 1) / chunk_size as u64
+    file_size.div_ceil(chunk_size as u64)
 }
 
 pub fn resolve_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
@@ -181,12 +181,12 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 }
 
 pub fn hex_decode(text: &str) -> Result<Vec<u8>, String> {
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return Err("hex string has odd length".to_string());
     }
     let mut out = Vec::with_capacity(text.len() / 2);
     let bytes = text.as_bytes();
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let hi = hex_digit(pair[0])?;
         let lo = hex_digit(pair[1])?;
         out.push((hi << 4) | lo);
