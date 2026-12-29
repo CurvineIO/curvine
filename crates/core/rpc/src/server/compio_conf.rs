@@ -87,10 +87,9 @@ pub struct CompioConf {
     pub splice_read: bool,
     /// Submit the two splices of a spliced read as one linked pair, instead of
     /// one after the other. Off by default, and needs `splice_read`.
-    /// The pair sends what the socket has room for, and the rest follows.
-    ///
-    /// Known limitation: a block file that cannot be spliced fails the read and
-    /// closes the connection, where `splice_read` alone reads it into a buffer.
+    /// The pair sends what the socket has room for, and the rest follows. A
+    /// block file that cannot be spliced is read into a buffer, as with
+    /// `splice_read` alone.
     pub linked_splice_read: bool,
 }
 

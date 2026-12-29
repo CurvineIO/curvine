@@ -335,8 +335,7 @@ log = { level = "info", log_dir = "logs", file_name = "worker.log" }
 # reads of about 1MB or more stay buffered.
 # splice_read = false
 # Submit both splices of such a read as one linked io_uring pair. Needs
-# splice_read, and Linux support for IOSQE_IO_LINK. A block file that cannot be
-# spliced then fails the read instead of being read into a buffer.
+# splice_read, and Linux support for IOSQE_IO_LINK.
 # linked_splice_read = false
 
 # Customer service configuration.

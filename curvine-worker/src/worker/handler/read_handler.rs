@@ -304,14 +304,15 @@ impl ReadHandler {
         Ok(msg.success_with_data(None, region))
     }
 
-    /// The second half for a planned read staged for splice, which is sent
-    /// from the file.
+    /// The second half for a planned read that the shard sends itself: `spliced`
+    /// from the file, or from a buffer that the splice fell back to.
     #[cfg(all(feature = "compio-net", target_os = "linux"))]
-    pub(crate) fn finish_splice_read(
+    pub(crate) fn finish_sent_read(
         &mut self,
         msg: &Message,
         read: PositionalRead,
         used_us: u64,
+        spliced: bool,
     ) -> FsResult<()> {
         let file = try_option_mut!(self.file);
         let context = try_option_mut!(self.context);
@@ -324,8 +325,18 @@ impl ReadHandler {
         self.record_read(len, used_us);
         self.metrics.compio_read_count.inc();
         self.metrics.compio_read_bytes.inc_by(len as i64);
-        self.metrics.compio_splice_read_count.inc();
+        if spliced {
+            self.metrics.compio_splice_read_count.inc();
+        }
         Ok(())
+    }
+
+    /// Record that the file of the session could not be read for a linked splice.
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    pub(crate) fn record_file_error(&self, error: &curvine_io::IOError) {
+        if let Some(context) = &self.context {
+            Self::record_read_error(self.metrics, context.dir_id, error);
+        }
     }
 
     pub fn complete(&mut self, msg: &Message) -> FsResult<Message> {
