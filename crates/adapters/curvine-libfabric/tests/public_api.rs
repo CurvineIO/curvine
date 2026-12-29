@@ -507,10 +507,16 @@ mod libfabric_tests {
             client.post_write(local, bad_addr, 13),
             Err(RdmaError::InvalidConfig(_))
         ));
+        let mut unknown_key = src_region.key.wrapping_add(1);
+        while unknown_key == u64::MAX
+            || [src_region.key, none_region.key, local_region.key].contains(&unknown_key)
+        {
+            unknown_key = unknown_key.wrapping_add(1);
+        }
         let unknown_region = RemoteRegion {
             addr: local_region.addr,
             len: 8,
-            key: u64::MAX,
+            key: unknown_key,
         };
         assert!(matches!(
             client.post_write(local, unknown_region, 14),
