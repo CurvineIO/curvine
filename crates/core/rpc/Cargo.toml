@@ -32,7 +32,7 @@ socket2 = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Fork of Compio 0.19.1 that can submit linked io_uring operations.
-compio = { git = "https://github.com/thuongle2210/compio.git", rev = "1a2c4ae291791b88d6e836e2dce84114850f3f4d", features = ["runtime", "net", "time", "io-uring", "bytes"], optional = true }
+compio = { git = "https://github.com/thuongle2210/compio.git", rev = "6738f017a5fe54b6e644b97b6c1a495ca68f5881", features = ["runtime", "net", "time", "io-uring", "bytes"], optional = true }
 libc = { workspace = true, optional = true }
 
 [dev-dependencies]
