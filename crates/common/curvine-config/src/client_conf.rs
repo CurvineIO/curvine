@@ -211,7 +211,9 @@ pub struct ClientConf {
     // Whether to enable pre-reading
     #[client_cli]
     pub enable_read_ahead: bool,
-    // Default is 0, the value is read_chunk_size * read_chunk_num
+    // When read_ahead_len_str is 0 or negative, this is derived as
+    // min(read_chunk_size * read_chunk_num, MAX_READ_AHEAD). A positive explicit
+    // value is preserved here and rejected above MAX_READ_AHEAD by ReadHandler::open.
     #[serde(skip)]
     pub read_ahead_len: i64,
     #[serde(alias = "read_ahead_len")]
@@ -223,10 +225,23 @@ pub struct ClientConf {
     #[client_cli]
     pub drop_cache_len_str: String,
 
-    // Worker blacklist survival time, in milliseconds.
+    // How long a worker whose circuit breaker tripped stays excluded from block
+    // allocation, in milliseconds. After it elapses the worker is half-open: it
+    // can be allocated again as a probe, and any counted failure re-opens it.
     #[serde(alias = "failed_worker_ttl")]
     #[client_cli]
     pub failed_worker_ttl_ms: u64,
+
+    // Consecutive transient worker errors (timeouts, resets, unclassified
+    // errors) that trip the worker circuit breaker. Hard errors such as
+    // connection refused or disk full trip it immediately. 0 is treated as 1.
+    #[client_cli]
+    pub failed_worker_transient_threshold: usize,
+
+    // Transient errors further apart than this window, in milliseconds, do not
+    // add up toward `failed_worker_transient_threshold`. 0 disables the decay.
+    #[client_cli]
+    pub failed_worker_failure_window_ms: u64,
 
     // How many times a writer asks the master for replacement workers when a
     // replica of a freshly allocated, still empty block fails to open. The
@@ -364,6 +379,10 @@ impl ClientConf {
     pub const DEFAULT_FILE_SYSTEM_MODE: u32 = 0o777;
 
     pub const DEFAULT_CLEAN_TASK_INTERVAL_MS: u64 = 60 * 1000;
+
+    pub const DEFAULT_FAILED_WORKER_TRANSIENT_THRESHOLD: usize = 3;
+
+    pub const DEFAULT_FAILED_WORKER_FAILURE_WINDOW_MS: u64 = 60 * 1000;
 
     /// Default client session heartbeat cadence: `master.client_session_timeout`
     /// defaults to 60s, i.e. 5 missed heartbeats before a session expires.
@@ -594,6 +613,8 @@ impl Default for ClientConf {
             drop_cache_len_str: "1MB".to_string(),
 
             failed_worker_ttl_ms: 10 * 60 * 1000,
+            failed_worker_transient_threshold: Self::DEFAULT_FAILED_WORKER_TRANSIENT_THRESHOLD,
+            failed_worker_failure_window_ms: Self::DEFAULT_FAILED_WORKER_FAILURE_WINDOW_MS,
             write_replace_worker_attempts: 2,
 
             enable_unified_fs: true,

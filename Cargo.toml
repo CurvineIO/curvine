@@ -35,6 +35,7 @@ members = [
     "crates/metadata/curvine-openraft",
     "crates/adapters/curvine-storage-local",
     "crates/adapters/curvine-storage-spdk",
+    "crates/adapters/curvine-rdma",
     "crates/adapters/curvine-ufs-opendal",
     "crates/adapters/curvine-ufs-oss-hdfs",
     "crates/adapters/curvine-ufs-cosn",
@@ -93,6 +94,7 @@ default-members = [
     "crates/metadata/curvine-raft",
     "crates/metadata/curvine-openraft",
     "crates/adapters/curvine-storage-local",
+    "crates/adapters/curvine-rdma",
     "crates/server/curvine-data-transfer",
     "curvine-mds",
     "curvine-master",
@@ -133,6 +135,7 @@ curvine-service-discovery = { path = "crates/adapters/curvine-service-discovery"
 curvine-raft = { path = "crates/metadata/curvine-raft" }
 curvine-storage-local = { path = "crates/adapters/curvine-storage-local" }
 curvine-storage-spdk = { path = "crates/adapters/curvine-storage-spdk" }
+curvine-rdma = { path = "crates/adapters/curvine-rdma" }
 curvine-ufs-opendal = { path = "crates/adapters/curvine-ufs-opendal" }
 curvine-ufs-oss-hdfs = { path = "crates/adapters/curvine-ufs-oss-hdfs" }
 curvine-ufs-cosn = { path = "crates/adapters/curvine-ufs-cosn" }

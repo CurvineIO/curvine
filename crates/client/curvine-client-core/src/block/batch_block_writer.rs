@@ -289,7 +289,7 @@ impl BatchBlockWriter {
         });
 
         if let Err((worker_addr, e)) = try_join_all(futures).await {
-            self.fs_context.add_failed_worker(&worker_addr);
+            self.fs_context.record_worker_failure(&worker_addr, &e);
             return Err(e);
         }
 
@@ -306,7 +306,7 @@ impl BatchBlockWriter {
         });
 
         if let Err((worker_addr, e)) = try_join_all(futures).await {
-            self.fs_context.add_failed_worker(&worker_addr);
+            self.fs_context.record_worker_failure(&worker_addr, &e);
             return Err(e);
         }
         Ok(())
@@ -323,10 +323,14 @@ impl BatchBlockWriter {
         });
 
         if let Err((worker_addr, e)) = try_join_all(futures).await {
-            self.fs_context.add_failed_worker(&worker_addr);
+            self.fs_context.record_worker_failure(&worker_addr, &e);
             return Err(e);
         }
 
+        for group in &self.groups {
+            self.fs_context
+                .record_worker_success(group.writer.worker_address());
+        }
         Ok(self.to_commit_blocks())
     }
 

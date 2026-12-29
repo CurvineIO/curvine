@@ -93,3 +93,30 @@ func TestIsStaticVolumeID(t *testing.T) {
 		t.Fatal("expected structured volume handle to be dynamic")
 	}
 }
+
+func TestValidateStorageClassParamsNormalizesFSPath(t *testing.T) {
+	tests := []struct {
+		name   string
+		fsPath string
+		want   string
+	}{
+		{name: "trailing slash", fsPath: "/data/", want: "/data"},
+		{name: "redundant slashes", fsPath: "/a//b/", want: "/a/b"},
+		{name: "redundant root slashes", fsPath: "///", want: "/"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ValidateStorageClassParams(map[string]string{
+				"master-addrs": "m1:8995",
+				"fs-path":      tc.fsPath,
+			}, "test-req")
+			if err != nil {
+				t.Fatalf("ValidateStorageClassParams(%q) error = %v", tc.fsPath, err)
+			}
+			if got.FSPath != tc.want {
+				t.Fatalf("ValidateStorageClassParams(%q).FSPath = %q, want %q", tc.fsPath, got.FSPath, tc.want)
+			}
+		})
+	}
+}
