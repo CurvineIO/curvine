@@ -46,7 +46,7 @@ use common::{
     RDMA_RING_SLOTS,
 };
 use crc32c::crc32c;
-use curvine_libfabric::{LibfabricDomain, LibfabricEndpoint};
+use curvine_libfabric::LibfabricDomain;
 use curvine_rdma::{Access, MemoryRegion, RdmaEndpoint};
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -63,9 +63,8 @@ use tokio::task::JoinHandle;
 const TX_DEPTH: usize = 64;
 const RX_DEPTH: usize = 16;
 const HANDSHAKE_TIMEOUT_MS: u64 = 30_000;
+const CONTROL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_micros(100);
-const PUT_RETRY_DELAY: Duration = Duration::from_millis(1);
-const PUT_ARRIVAL_TIMEOUT_MS: u64 = 30_000;
 const MAX_CONCURRENT_CONNECTIONS: usize = 8;
 const ACTIVE_SLOT: usize = 0;
 
@@ -123,34 +122,16 @@ async fn flush_outbox<W: AsyncWrite + Unpin>(writer: &mut W, outbox: &mut String
     Ok(())
 }
 
-async fn verify_put_chunk(
-    ep: &mut LibfabricEndpoint,
-    data: SlotPtr,
-    expected_crc: u32,
-    seq: u64,
-) -> SResult<()> {
-    let deadline = Instant::now() + Duration::from_millis(PUT_ARRIVAL_TIMEOUT_MS);
-    let mut completions = Vec::new();
-    loop {
-        let snapshot = data.clone();
-        let actual = tokio::task::spawn_blocking(move || crc32c(snapshot.as_slice()))
-            .await
-            .map_err(err_str)?;
-        if actual == expected_crc {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(format!(
-                "chunk {seq} crc mismatch after timeout: client={expected_crc:08x}, server={actual:08x}"
-            ));
-        }
-        completions.clear();
-        ep.poll_completions(&mut completions).map_err(err_str)?;
-        for completion in completions.drain(..) {
-            completion.result.map_err(err_str)?;
-        }
-        tokio::time::sleep(PUT_RETRY_DELAY).await;
+async fn verify_put_chunk(data: SlotPtr, expected_crc: u32, seq: u64) -> SResult<()> {
+    let actual = tokio::task::spawn_blocking(move || crc32c(data.as_slice()))
+        .await
+        .map_err(err_str)?;
+    if actual != expected_crc {
+        return Err(format!(
+            "chunk {seq} crc mismatch: client={expected_crc:08x}, server={actual:08x}"
+        ));
     }
+    Ok(())
 }
 
 fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
@@ -195,7 +176,7 @@ async fn serve_put<R, W>(
     control: &mut ControlReader<R>,
     writer: &mut W,
     conn: &mut ConnectionGuard,
-    staged: &mut StagedFile,
+    mut staged: StagedFile,
     slot_base: BufferPtr,
     initial_grant: Option<MemoryRegion>,
     file_size: u64,
@@ -230,12 +211,17 @@ where
     let mut active_grant = initial_grant;
     let mut done_received = false;
     let mut outbox = String::new();
+    let mut last_progress = Instant::now();
 
     let loop_result: SResult<()> = 'serve: loop {
+        if last_progress.elapsed() >= CONTROL_IDLE_TIMEOUT {
+            break 'serve Err("PUT control loop idle timeout".to_string());
+        }
         if let Err(err) = flush_outbox(writer, &mut outbox).await {
             break 'serve Err(err);
         }
         while let Ok(result) = done_rx.try_recv() {
+            last_progress = Instant::now();
             pending_writes = match pending_writes.checked_sub(1) {
                 Some(value) => value,
                 None => break 'serve Err("unexpected PUT write result".to_string()),
@@ -285,6 +271,7 @@ where
                     Ok(line) => line,
                     Err(err) => break 'serve Err(err),
                 };
+                last_progress = Instant::now();
                 let tokens: Vec<&str> = line.split_whitespace().collect();
                 match tokens.as_slice() {
                     ["CHUNK", seq_s, slot_s, len_s, crc_s] => {
@@ -336,7 +323,7 @@ where
                         let slot_off = slot * RDMA_CHUNK_SIZE;
                         let data = slot_base.slot(slot_off, len);
                         slot_in_use[slot] = true;
-                        if let Err(err) = verify_put_chunk(conn.ep_mut(), data.clone(), crc, seq).await {
+                        if let Err(err) = verify_put_chunk(data.clone(), crc, seq).await {
                             break 'serve Err(err);
                         }
                         next_seq += 1;
@@ -362,6 +349,7 @@ where
             result = done_rx.recv() => {
                 match result {
                     Some(result) => {
+                        last_progress = Instant::now();
                         pending_writes = match pending_writes.checked_sub(1) {
                             Some(value) => value,
                             None => break 'serve Err("unexpected PUT write result".to_string()),
@@ -414,7 +402,9 @@ where
     drop(write_tx);
     let _ = writer_handle.await;
     loop_result?;
-    staged.commit()?;
+    tokio::task::spawn_blocking(move || staged.commit())
+        .await
+        .map_err(err_str)??;
     send_line(writer, &format!("OK {file_size}\n")).await
 }
 struct GetTaskResult {
@@ -534,8 +524,12 @@ where
         slot_phase: [GetSlotPhase::Free; RDMA_RING_SLOTS],
         outbox: String::new(),
     };
+    let mut last_progress = Instant::now();
 
     let loop_result: SResult<()> = 'serve: loop {
+        if last_progress.elapsed() >= CONTROL_IDLE_TIMEOUT {
+            break 'serve Err("GET control loop idle timeout".to_string());
+        }
         if let Err(err) = flush_outbox(writer, &mut state.outbox).await {
             break 'serve Err(err);
         }
@@ -557,6 +551,7 @@ where
                     Ok(line) => line,
                     Err(err) => break 'serve Err(err),
                 };
+                last_progress = Instant::now();
                 let tokens: Vec<&str> = line.split_whitespace().collect();
                 match tokens.as_slice() {
                     ["REQ", seq_s, slot_s, len_s] => {
@@ -660,6 +655,7 @@ where
             result = read_rx.recv() => {
                 match result {
                     Some(result) => {
+                        last_progress = Instant::now();
                         let GetReadResult {
                             seq,
                             slot,
@@ -691,6 +687,7 @@ where
             result = rx.recv() => {
                 match result {
                     Some(result) => {
+                        last_progress = Instant::now();
                         if result.slot >= RDMA_RING_SLOTS
                             || state.slot_phase[result.slot] != GetSlotPhase::Reading
                             || state.in_flight == 0
@@ -756,7 +753,9 @@ async fn handle_connection(
     let (read_half, mut write_half) = stream.into_split();
     let mut control = ControlReader::new(read_half);
 
-    let first = control.read_line().await?;
+    let first = tokio::time::timeout(CONTROL_IDLE_TIMEOUT, control.read_line())
+        .await
+        .map_err(|_| "timed out waiting for request".to_string())??;
     let request_result: SResult<Request> = (|| {
         let tokens: Vec<&str> = first.split_whitespace().collect();
         match tokens.as_slice() {
@@ -819,14 +818,13 @@ async fn handle_connection(
         RDMA_RING_SLOTS,
         RDMA_CHUNK_SIZE
     );
-    let mut request = request;
     let result: SResult<()> = async {
         send_line(&mut write_half, &handshake).await?;
         conn.ep_mut()
             .accept(HANDSHAKE_TIMEOUT_MS)
             .await
             .map_err(err_str)?;
-        match &mut request {
+        match request {
             Request::Put { staged, size } => {
                 serve_put(
                     &mut control,
@@ -835,7 +833,7 @@ async fn handle_connection(
                     staged,
                     slot_base.clone(),
                     initial_grant,
-                    *size,
+                    size,
                 )
                 .await
             }
@@ -844,9 +842,9 @@ async fn handle_connection(
                     &mut control,
                     &mut write_half,
                     &mut conn,
-                    file,
+                    &file,
                     slot_base.clone(),
-                    *size,
+                    size,
                 )
                 .await
             }

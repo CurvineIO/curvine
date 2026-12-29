@@ -26,29 +26,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
-const MAX_REGION_ID: u64 = (1u64 << 24) - 1;
+const MAX_REGION_ID: u64 = u64::MAX - 1;
 const MAX_REGION_LEN: u64 = 1u64 << 40;
-const OWNER_SHIFT: u32 = 24;
-const OWNER_MASK: u64 = (1u64 << (64 - OWNER_SHIFT)) - 1;
 const CONNECT_POLL_INTERVAL: Duration = Duration::from_micros(500);
 const CLOSE_RETRY_LIMIT: usize = 64;
 // libfabric FI_KEY_NOTAVAIL from fabric.h.
 const FI_KEY_NOTAVAIL: u64 = u64::MAX;
 
-static NEXT_DOMAIN_SEQ: AtomicU64 = AtomicU64::new(1);
+static NEXT_REGION_ID: AtomicU64 = AtomicU64::new(1);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn alloc_domain_owner() -> u64 {
-    loop {
-        let seq = NEXT_DOMAIN_SEQ.fetch_add(1, Ordering::Relaxed);
-        let owner = seq & OWNER_MASK;
-        if owner != 0 {
-            return owner;
-        }
-    }
 }
 
 struct RawDomain(*mut ffi::CvfiDomain);
@@ -113,8 +101,6 @@ struct EndpointMeta {
 
 struct DomainInner {
     raw: RawDomain,
-    owner: u64,
-    next_id: AtomicU64,
     next_key: AtomicU64,
     mr_key_size: usize,
     virt_addr: bool,
@@ -208,8 +194,6 @@ impl DomainInner {
         let mr_key_size = unsafe { ffi::cvfi_domain_mr_key_size(raw) };
         Ok(Self {
             raw: RawDomain(raw),
-            owner: alloc_domain_owner(),
-            next_id: AtomicU64::new(1),
             next_key: AtomicU64::new(1),
             mr_key_size,
             virt_addr,
@@ -221,15 +205,15 @@ impl DomainInner {
         })
     }
 
-    fn allocate_region_seq(&self) -> RdmaResult<u64> {
-        let mut current = self.next_id.load(Ordering::Relaxed);
+    fn allocate_region_id(&self) -> RdmaResult<u64> {
+        let mut current = NEXT_REGION_ID.load(Ordering::Relaxed);
         loop {
             if current == 0 || current > MAX_REGION_ID {
                 return Err(RdmaError::Memory(
                     "libfabric memory region identity space exhausted".into(),
                 ));
             }
-            match self.next_id.compare_exchange_weak(
+            match NEXT_REGION_ID.compare_exchange_weak(
                 current,
                 current + 1,
                 Ordering::Relaxed,
@@ -291,8 +275,7 @@ impl DomainInner {
                     .into(),
             ));
         }
-        let seq = self.allocate_region_seq()?;
-        let id = (self.owner << OWNER_SHIFT) | seq;
+        let id = self.allocate_region_id()?;
         let requested_key = if self.prov_key {
             0
         } else {
@@ -762,6 +745,29 @@ impl Drop for ConnectGuard<'_> {
     }
 }
 
+struct AcceptGuard<'a> {
+    ep: &'a mut LibfabricEndpoint,
+    armed: bool,
+}
+
+impl<'a> AcceptGuard<'a> {
+    fn new(ep: &'a mut LibfabricEndpoint) -> Self {
+        Self { ep, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for AcceptGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed && self.ep.state == EpState::Accepting {
+            let _ = self.ep.restore_listening_with(true);
+        }
+    }
+}
+
 impl LibfabricEndpoint {
     fn raw_ptr(&self) -> *mut ffi::CvfiEp {
         self.raw.0
@@ -902,14 +908,20 @@ impl LibfabricEndpoint {
     }
 
     fn close_and_flush(&mut self) -> RdmaResult<()> {
+        let mut drain_error = None;
         if !self.c_closed {
-            let _ = self.drain_cq_into_ready();
+            if let Err(err) = self.drain_cq_into_ready() {
+                drain_error = Some(err);
+            }
             self.close_c_resources()?;
         }
         // Release slots only after the provider endpoint is closed; a failed
         // close must keep in-flight registrations alive for retry/drop.
         self.flush_active_slots();
-        Ok(())
+        match drain_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     fn abort_connect(&mut self) {
@@ -1212,7 +1224,6 @@ impl LibfabricEndpoint {
             return Ok(());
         }
         self.last_error = err;
-        let _ = self.drain_cq_into_ready();
         self.release_target_reservation();
         self.peer_raw = None;
         self.peer_same_domain = false;
@@ -1283,6 +1294,13 @@ impl LibfabricEndpoint {
                     return self.handle_disconnect(None);
                 }
                 ffi::CVFI_EVENT_ERROR => {
+                    if self.state == EpState::Listening {
+                        continue;
+                    }
+                    if self.state == EpState::Accepting {
+                        self.restore_listening_with(true)?;
+                        continue;
+                    }
                     if self.state == EpState::Connecting {
                         self.last_error = Some(event.err);
                         let restore = self.restore_listening();
@@ -1491,28 +1509,34 @@ impl RdmaEndpoint for LibfabricEndpoint {
                 }
                 EpState::Listening | EpState::Accepting => {}
             }
+            let mut guard = AcceptGuard::new(self);
             let deadline = Instant::now().checked_add(Duration::from_millis(timeout_ms));
             loop {
-                self.pump_eq_events()?;
-                if self.state == EpState::Connected {
-                    let peer_raw = self
+                guard.ep.pump_eq_events()?;
+                if guard.ep.state == EpState::Connected {
+                    let peer_raw = guard
+                        .ep
                         .peer_raw
                         .clone()
-                        .or_else(|| self.query_getpeer())
+                        .or_else(|| guard.ep.query_getpeer())
                         .ok_or(RdmaError::NotConnected)?;
+                    guard.disarm();
                     return Ok(addr::encode(&peer_raw));
                 }
-                if matches!(self.state, EpState::Disconnected | EpState::Closed) {
-                    return Err(self
+                if matches!(guard.ep.state, EpState::Disconnected | EpState::Closed) {
+                    guard.disarm();
+                    return Err(guard
+                        .ep
                         .last_error
                         .take()
                         .map(map_fi_error)
                         .unwrap_or(RdmaError::NotConnected));
                 }
                 if timeout_ms == 0 || deadline.is_none_or(|d| Instant::now() >= d) {
-                    if self.state == EpState::Accepting {
-                        self.restore_listening_with(true)?;
+                    if guard.ep.state == EpState::Accepting {
+                        guard.ep.restore_listening_with(true)?;
                     }
+                    guard.disarm();
                     return Err(RdmaError::Timeout);
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -1591,11 +1615,12 @@ impl RdmaEndpoint for LibfabricEndpoint {
     }
 
     fn post_recv(&mut self, local: RegisteredSlice<'_>, ctx: u64) -> RdmaResult<()> {
-        let local_info = self.domain.acquire_local(&local, true, "recv")?;
-        if matches!(self.state, EpState::Closed | EpState::Disconnected) {
-            self.domain.release_region(local_info.region_id);
+        if self.state == EpState::Connected {
+            self.ensure_connected()?;
+        } else if matches!(self.state, EpState::Closed | EpState::Disconnected) {
             return Err(RdmaError::NotConnected);
         }
+        let local_info = self.domain.acquire_local(&local, true, "recv")?;
         let rx_idx = match self.reserve_rx_index() {
             Ok(idx) => idx,
             Err(err) => {

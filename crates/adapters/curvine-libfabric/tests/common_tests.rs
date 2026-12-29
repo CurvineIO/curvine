@@ -16,10 +16,13 @@
 mod common;
 
 use common::{hex_decode, hex_encode, ControlReader, Pattern, RootDir};
+use std::ffi::CString;
 use std::fs;
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
 
@@ -137,4 +140,24 @@ fn root_dir_confines_paths_and_stages_atomically() {
     let link_root = root.path().join("root-link");
     std::os::unix::fs::symlink(root.path(), &link_root).unwrap();
     assert!(RootDir::open(&link_root).is_err());
+}
+
+#[test]
+fn root_dir_rejects_fifo_and_directory_reads() {
+    let root = TempDir::new();
+    let dir = RootDir::open(root.path()).unwrap();
+    let pipe = root.path().join("pipe");
+    let c_path = CString::new(pipe.as_os_str().as_bytes()).unwrap();
+    let ret = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+    assert_eq!(ret, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+    let started = Instant::now();
+    assert!(dir.open_read("pipe").is_err());
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "open_read blocked on a fifo"
+    );
+
+    fs::create_dir(root.path().join("nested")).unwrap();
+    assert!(dir.open_read("nested").is_err());
 }

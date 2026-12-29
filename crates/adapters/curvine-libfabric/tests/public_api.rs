@@ -259,6 +259,56 @@ mod libfabric_tests {
     }
 
     #[tokio::test]
+    async fn cancelled_accept_restores_listener() {
+        let domain = LibfabricDomain::open_with_node("127.0.0.1").unwrap();
+        let mut server = domain.create_endpoint(8, 8).unwrap();
+        let mut client = domain.create_endpoint(8, 8).unwrap();
+        let server_addr = server.local_addr().unwrap();
+
+        let connect_addr = server_addr.clone();
+        let connecting = tokio::spawn(async move { client.connect(&connect_addr, 5000).await });
+        tokio::task::yield_now().await;
+
+        let mut accept = Box::pin(server.accept(5000));
+        let cancelled = tokio::select! {
+            biased;
+            result = &mut accept => panic!("accept unexpectedly completed: {result:?}"),
+            _ = tokio::task::yield_now() => true,
+        };
+        assert!(cancelled);
+        drop(accept);
+
+        connecting.abort();
+        let _ = connecting.await;
+
+        assert_eq!(server.local_addr().unwrap(), server_addr);
+        let mut next = domain.create_endpoint(8, 8).unwrap();
+        connect_pair(&mut server, &mut next).await;
+        server.shutdown().unwrap();
+        next.shutdown().unwrap();
+    }
+
+    #[tokio::test]
+    async fn post_recv_after_shutdown_reports_not_connected() {
+        let domain = LibfabricDomain::open_with_node("127.0.0.1").unwrap();
+        let mut server = domain.create_endpoint(8, 8).unwrap();
+        let mut client = domain.create_endpoint(8, 8).unwrap();
+        connect_pair(&mut server, &mut client).await;
+
+        let mut buf = AlignedBuffer::new(64).unwrap();
+        let region = register(&domain, buf.as_mut_slice(), Access::data_plane());
+        server.shutdown().unwrap();
+        let slice = RegisteredSlice::new(&region, 0, 4).unwrap();
+        assert!(matches!(
+            server.post_recv(slice, 1),
+            Err(RdmaError::NotConnected)
+        ));
+        assert_eq!(server.rx_size_left(), 8);
+        domain.deregister(&region).unwrap();
+        client.shutdown().unwrap();
+    }
+
+    #[tokio::test]
     async fn connect_retries_after_timeout_and_cancellation() {
         let domain = LibfabricDomain::open_with_node("127.0.0.1").unwrap();
         let mut server = domain.create_endpoint(8, 8).unwrap();
@@ -413,18 +463,13 @@ mod libfabric_tests {
         loop {
             server.poll_completions(&mut Vec::new()).unwrap();
             client.poll_completions(&mut Vec::new()).unwrap();
-            if &dst_buf.as_slice()[16..20] == b"tiny" {
+            if client.tx_size_left() == t_before {
                 break;
             }
-            assert!(Instant::now() < deadline, "inject write did not land");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while client.tx_size_left() != t_before {
-            client.poll_completions(&mut Vec::new()).unwrap();
             assert!(Instant::now() < deadline, "inject completion not reaped");
             std::thread::sleep(Duration::from_millis(1));
         }
+        assert_eq!(&dst_buf.as_slice()[16..20], b"tiny");
 
         let too_big = vec![0x5a; domain.max_inject_write() + 1];
         assert!(matches!(

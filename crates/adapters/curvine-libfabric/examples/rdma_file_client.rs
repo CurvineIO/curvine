@@ -427,11 +427,10 @@ async fn run(connect: &str, path: &str, node: &str, op: Op) -> CResult<()> {
     let ep = domain
         .create_endpoint(TX_DEPTH, RX_DEPTH)
         .map_err(err_str)?;
-    let buffer = RegisteredBuffer::new(RDMA_RING_SLOTS * RDMA_CHUNK_SIZE).map_err(err_str)?;
+    let buffer = RegisteredBuffer::new(RDMA_CHUNK_SIZE).map_err(err_str)?;
     let mut conn = ConnectionGuard::new(domain, ep, buffer);
     let slot_base = conn.base();
-    let buffer_len = RDMA_RING_SLOTS * RDMA_CHUNK_SIZE;
-    let mut local_slot = slot_base.slot(0, buffer_len);
+    let mut local_slot = slot_base.slot(0, RDMA_CHUNK_SIZE);
     let local_access = Access::from_bits(Access::LOCAL_WRITE).map_err(err_str)?;
     let region = conn.register(local_slot.as_mut_slice(), local_access)?;
     let server_addr = EndpointAddr::from_bytes(handshake.ep_addr.clone());

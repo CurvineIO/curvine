@@ -245,7 +245,7 @@ impl RootDir {
             libc::openat(
                 parent.as_raw_fd(),
                 file_name.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
             )
         };
         if fd < 0 {
@@ -255,7 +255,14 @@ impl RootDir {
             ));
         }
         // SAFETY: `fd` is a newly opened owned descriptor.
-        Ok(unsafe { File::from_raw_fd(fd) })
+        let file = unsafe { File::from_raw_fd(fd) };
+        let metadata = file
+            .metadata()
+            .map_err(|err| format!("stat opened file failed: {err}"))?;
+        if !metadata.file_type().is_file() {
+            return Err("only regular files may be served".to_string());
+        }
+        Ok(file)
     }
 
     pub fn prepare_put(&self, rel: &str) -> Result<StagedFile, String> {

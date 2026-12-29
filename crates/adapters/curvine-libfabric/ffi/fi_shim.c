@@ -58,6 +58,7 @@ struct cvfi_ep {
     union cvfi_addr_buf local_addr;
     size_t local_addr_len;
     struct fi_info *pending_req;
+    struct fi_info *pending_reject;
 };
 
 static void cvfi_set_err(char *errbuf, size_t errlen, const char *msg) {
@@ -513,30 +514,98 @@ void *cvfi_mr_desc(void *mr) {
     return fi_mr_desc((struct fid_mr *)mr);
 }
 
-static void cvfi_ep_release(cvfi_ep *ep) {
+static int cvfi_ep_reject_info(cvfi_ep *ep, struct fi_info *info) {
+    if (!info) {
+        return FI_SUCCESS;
+    }
+    fid_t handle = info->handle;
+    if (ep && ep->pep && handle) {
+        int ret = fi_reject(ep->pep, handle, NULL, 0);
+        if (ret) {
+            return ret;
+        }
+    }
+    fi_freeinfo(info);
+    return FI_SUCCESS;
+}
+
+static int cvfi_ep_reject_or_retain(cvfi_ep *ep, struct fi_info *info) {
+    int ret = cvfi_ep_reject_info(ep, info);
+    if (ret) {
+        if (ep && !ep->pending_reject) {
+            ep->pending_reject = info;
+        } else {
+            fi_freeinfo(info);
+        }
+    }
+    return ret;
+}
+
+static int cvfi_ep_release_pending_reject(cvfi_ep *ep) {
+    if (!ep || !ep->pending_reject) {
+        return FI_SUCCESS;
+    }
+    struct fi_info *req = ep->pending_reject;
+    ep->pending_reject = NULL;
+    int ret = cvfi_ep_reject_info(ep, req);
+    if (ret) {
+        ep->pending_reject = req;
+        return ret;
+    }
+    return FI_SUCCESS;
+}
+
+static int cvfi_ep_release(cvfi_ep *ep) {
     if (!ep) {
-        return;
+        return FI_SUCCESS;
     }
     if (ep->pending_req) {
-        fi_freeinfo(ep->pending_req);
+        struct fi_info *req = ep->pending_req;
         ep->pending_req = NULL;
+        int ret = cvfi_ep_reject_info(ep, req);
+        if (ret) {
+            ep->pending_req = req;
+            return ret;
+        }
+    }
+    int reject_ret = cvfi_ep_release_pending_reject(ep);
+    if (reject_ret) {
+        return reject_ret;
     }
     if (ep->ep) {
-        fi_close(&ep->ep->fid);
+        if (ep->state == CVFI_EP_CONNECTED ||
+            ep->state == CVFI_EP_CONNECTING ||
+            ep->state == CVFI_EP_ACCEPTING) {
+            (void)fi_shutdown(ep->ep, 0);
+        }
+        int ret = fi_close(&ep->ep->fid);
+        if (ret) {
+            return ret;
+        }
         ep->ep = NULL;
     }
     if (ep->pep) {
-        fi_close(&ep->pep->fid);
+        int ret = fi_close(&ep->pep->fid);
+        if (ret) {
+            return ret;
+        }
         ep->pep = NULL;
     }
     if (ep->cq) {
-        fi_close(&ep->cq->fid);
+        int ret = fi_close(&ep->cq->fid);
+        if (ret) {
+            return ret;
+        }
         ep->cq = NULL;
     }
     if (ep->eq) {
-        fi_close(&ep->eq->fid);
+        int ret = fi_close(&ep->eq->fid);
+        if (ret) {
+            return ret;
+        }
         ep->eq = NULL;
     }
+    return FI_SUCCESS;
 }
 int cvfi_ep_create(cvfi_domain *dom, size_t tx_depth, size_t rx_depth,
                    cvfi_ep **out, uint8_t *addr, size_t addr_cap,
@@ -616,7 +685,12 @@ int cvfi_ep_create(cvfi_domain *dom, size_t tx_depth, size_t rx_depth,
     return FI_SUCCESS;
 
 fail:
-    cvfi_ep_release(ep);
+    {
+        int release_ret = cvfi_ep_release(ep);
+        if (release_ret) {
+            return release_ret;
+        }
+    }
     free(ep);
     return ret;
 }
@@ -685,23 +759,24 @@ int cvfi_ep_connect(cvfi_ep *ep, const uint8_t *remote, size_t remote_len) {
         }
     }
 
-    struct fid *pep_fid = &ep->pep->fid;
-    ep->pep = NULL;
-    int pep_ret = fi_close(pep_fid);
+    int pep_ret = fi_close(&ep->pep->fid);
     if (pep_ret) {
         fi_freeinfo(info);
         return pep_ret;
     }
+    ep->pep = NULL;
 
     info->tx_attr->size = (uint32_t)ep->tx_depth;
     info->rx_attr->size = (uint32_t)ep->rx_depth;
 
-    int ret = fi_endpoint(ep->dom->domain, info, &ep->ep, NULL);
+    struct fid_ep *new_ep = NULL;
+    int ret = fi_endpoint(ep->dom->domain, info, &new_ep, NULL);
     fi_freeinfo(info);
     if (ret) {
         ep->state = CVFI_EP_CLOSED;
         return ret;
     }
+    ep->ep = new_ep;
     ret = fi_ep_bind(ep->ep, &ep->cq->fid, FI_TRANSMIT | FI_RECV);
     if (!ret) {
         ret = fi_ep_bind(ep->ep, &ep->eq->fid, 0);
@@ -713,7 +788,10 @@ int cvfi_ep_connect(cvfi_ep *ep, const uint8_t *remote, size_t remote_len) {
         ret = fi_connect(ep->ep, remote, NULL, 0);
     }
     if (ret) {
-        fi_close(&ep->ep->fid);
+        int close_ret = fi_close(&ep->ep->fid);
+        if (close_ret) {
+            return close_ret;
+        }
         ep->ep = NULL;
         ep->state = CVFI_EP_CLOSED;
         return ret;
@@ -722,9 +800,9 @@ int cvfi_ep_connect(cvfi_ep *ep, const uint8_t *remote, size_t remote_len) {
     return FI_SUCCESS;
 }
 
-static void cvfi_ep_drain_eq(cvfi_ep *ep) {
+static int cvfi_ep_drain_eq(cvfi_ep *ep) {
     if (!ep || !ep->eq) {
-        return;
+        return FI_SUCCESS;
     }
     for (;;) {
         union {
@@ -739,40 +817,56 @@ static void cvfi_ep_drain_eq(cvfi_ep *ep) {
             struct fi_eq_err_entry ee;
             memset(&ee, 0, sizeof(ee));
             ssize_t er = fi_eq_readerr(ep->eq, &ee, 0);
-            if (er <= 0) {
-                return;
+            if (er == -FI_EAGAIN) {
+                return FI_SUCCESS;
+            }
+            if (er < 0) {
+                return (int)er;
             }
             continue;
         }
-        if (n <= 0) {
-            return;
+        if (n == -FI_EAGAIN) {
+            return FI_SUCCESS;
+        }
+        if (n < 0) {
+            return (int)n;
+        }
+        if (n == 0) {
+            return FI_SUCCESS;
         }
         if (ev == FI_CONNREQ && buf.cm.info) {
-            fi_freeinfo(buf.cm.info);
+            int ret = cvfi_ep_reject_or_retain(ep, buf.cm.info);
+            if (ret) {
+                return ret;
+            }
         }
     }
 }
 
 static int cvfi_ep_release_pending_req(cvfi_ep *ep) {
-    if (!ep || !ep->pending_req) {
+    if (!ep) {
         return FI_SUCCESS;
     }
-    fid_t handle = ep->pending_req->handle;
-    if (ep->pep && handle) {
-        int ret = fi_reject(ep->pep, handle, NULL, 0);
+    if (ep->pending_req) {
+        struct fi_info *req = ep->pending_req;
+        ep->pending_req = NULL;
+        int ret = cvfi_ep_reject_info(ep, req);
         if (ret) {
+            ep->pending_req = req;
             return ret;
         }
     }
-    fi_freeinfo(ep->pending_req);
-    ep->pending_req = NULL;
-    return FI_SUCCESS;
+    return cvfi_ep_release_pending_reject(ep);
 }
 
 int cvfi_ep_relisten(cvfi_ep *ep, int keep_port) {
     if (!ep || !ep->dom || !ep->dom->fabric || !ep->dom->srv_info ||
         !ep->eq) {
         return -FI_EINVAL;
+    }
+    int reject_ret = cvfi_ep_release_pending_reject(ep);
+    if (reject_ret) {
+        return reject_ret;
     }
     if (keep_port && ep->pep) {
         if (ep->ep) {
@@ -807,6 +901,10 @@ int cvfi_ep_relisten(cvfi_ep *ep, int keep_port) {
     if (pending_ret) {
         return pending_ret;
     }
+    int drain_ret = cvfi_ep_drain_eq(ep);
+    if (drain_ret) {
+        return drain_ret;
+    }
     if (ep->pep) {
         int ret = fi_close(&ep->pep->fid);
         if (ret) {
@@ -815,7 +913,6 @@ int cvfi_ep_relisten(cvfi_ep *ep, int keep_port) {
         ep->pep = NULL;
     }
     ep->pending_cq_err = 0;
-    cvfi_ep_drain_eq(ep);
 
     int old_port = cvfi_addr_port(ep->local_addr.bytes, ep->local_addr_len);
     struct fi_info *info = fi_dupinfo(ep->dom->srv_info);
@@ -830,18 +927,22 @@ int cvfi_ep_relisten(cvfi_ep *ep, int keep_port) {
             return pr;
         }
     }
-    int ret = fi_passive_ep(ep->dom->fabric, info, &ep->pep, NULL);
+    struct fid_pep *new_pep = NULL;
+    int ret = fi_passive_ep(ep->dom->fabric, info, &new_pep, NULL);
     fi_freeinfo(info);
     if (ret) {
-        ep->pep = NULL;
         return ret;
     }
+    ep->pep = new_pep;
     ret = fi_pep_bind(ep->pep, &ep->eq->fid, 0);
     if (!ret) {
         ret = fi_listen(ep->pep);
     }
     if (ret) {
-        (void)fi_close(&ep->pep->fid);
+        int close_ret = fi_close(&ep->pep->fid);
+        if (close_ret) {
+            return close_ret;
+        }
         ep->pep = NULL;
         return ret;
     }
@@ -850,12 +951,18 @@ int cvfi_ep_relisten(cvfi_ep *ep, int keep_port) {
     size_t len = sizeof(addr.bytes);
     ret = fi_getname(&ep->pep->fid, addr.bytes, &len);
     if (ret) {
-        (void)fi_close(&ep->pep->fid);
+        int close_ret = fi_close(&ep->pep->fid);
+        if (close_ret) {
+            return close_ret;
+        }
         ep->pep = NULL;
         return ret;
     }
     if (len > sizeof(ep->local_addr.bytes)) {
-        (void)fi_close(&ep->pep->fid);
+        int close_ret = fi_close(&ep->pep->fid);
+        if (close_ret) {
+            return close_ret;
+        }
         ep->pep = NULL;
         return -FI_ETOOSMALL;
     }
@@ -873,12 +980,8 @@ static int cvfi_ep_begin_accept(cvfi_ep *ep, struct fi_info *cinfo,
     if (!cinfo) {
         return 0;
     }
-    fid_t handle = cinfo->handle;
     if (ep->state != CVFI_EP_LISTENING || ep->ep != NULL) {
-        if (ep->pep && handle) {
-            fi_reject(ep->pep, handle, NULL, 0);
-        }
-        fi_freeinfo(cinfo);
+        (void)cvfi_ep_reject_or_retain(ep, cinfo);
         return 0;
     }
 
@@ -888,17 +991,12 @@ static int cvfi_ep_begin_accept(cvfi_ep *ep, struct fi_info *cinfo,
     if (cinfo->rx_attr) {
         cinfo->rx_attr->size = (uint32_t)ep->rx_depth;
     }
-    int ret = fi_endpoint(ep->dom->domain, cinfo, &ep->ep, NULL);
-    fi_freeinfo(cinfo);
-    if (ret) {
-        if (ep->pep && handle) {
-            fi_reject(ep->pep, handle, NULL, 0);
-        }
-        out->type = CVFI_EVENT_ERROR;
-        out->err = -ret;
-        return 1;
+    struct fid_ep *new_ep = NULL;
+    int ret = fi_endpoint(ep->dom->domain, cinfo, &new_ep, NULL);
+    if (!ret) {
+        ep->ep = new_ep;
+        ret = fi_ep_bind(ep->ep, &ep->cq->fid, FI_TRANSMIT | FI_RECV);
     }
-    ret = fi_ep_bind(ep->ep, &ep->cq->fid, FI_TRANSMIT | FI_RECV);
     if (!ret) {
         ret = fi_ep_bind(ep->ep, &ep->eq->fid, 0);
     }
@@ -909,18 +1007,26 @@ static int cvfi_ep_begin_accept(cvfi_ep *ep, struct fi_info *cinfo,
         ret = fi_accept(ep->ep, NULL, 0);
     }
     if (ret) {
+        int close_ret = FI_SUCCESS;
         if (ep->ep) {
-            fi_close(&ep->ep->fid);
-            ep->ep = NULL;
+            close_ret = fi_close(&ep->ep->fid);
+            if (!close_ret) {
+                ep->ep = NULL;
+            }
         }
-        if (ep->pep && handle) {
-            fi_reject(ep->pep, handle, NULL, 0);
-        }
+        int reject_ret = cvfi_ep_reject_or_retain(ep, cinfo);
         ep->state = CVFI_EP_LISTENING;
         out->type = CVFI_EVENT_ERROR;
-        out->err = -ret;
+        if (close_ret) {
+            out->err = -close_ret;
+        } else if (reject_ret) {
+            out->err = -reject_ret;
+        } else {
+            out->err = -ret;
+        }
         return 1;
     }
+    fi_freeinfo(cinfo);
     ep->state = CVFI_EP_ACCEPTING;
     out->type = CVFI_EVENT_CONNREQ_ACCEPTED;
     return 1;
@@ -992,11 +1098,7 @@ int cvfi_ep_poll_eq(cvfi_ep *ep, cvfi_eq_event *out) {
                 if (!ep->pending_req) {
                     ep->pending_req = cinfo;
                 } else {
-                    fid_t handle = cinfo->handle;
-                    if (ep->pep && handle) {
-                        fi_reject(ep->pep, handle, NULL, 0);
-                    }
-                    fi_freeinfo(cinfo);
+                    (void)cvfi_ep_reject_or_retain(ep, cinfo);
                 }
                 continue;
             }
@@ -1192,6 +1294,10 @@ int cvfi_ep_close(cvfi_ep *ep) {
         }
         ep->ep = NULL;
     }
+    int drain_ret = cvfi_ep_drain_eq(ep);
+    if (drain_ret) {
+        return drain_ret;
+    }
     if (ep->pep) {
         int ret = fi_close(&ep->pep->fid);
         if (ret) {
@@ -1226,14 +1332,14 @@ int cvfi_error_kind(int fi_err) {
     }
     if (fi_err == ENOSYS || fi_err == EOPNOTSUPP || fi_err == FI_EOPNOTSUPP ||
         fi_err == ENOTSUP || fi_err == EPROTONOSUPPORT ||
-        fi_err == EAFNOSUPPORT) {
+        fi_err == EAFNOSUPPORT || fi_err == FI_ENODATA) {
         return CVFI_ERR_UNSUPPORTED;
     }
     if (fi_err == EINVAL || fi_err == EBADF || fi_err == FI_ETOOSMALL ||
         fi_err == FI_EBADFLAGS || fi_err == FI_ETRUNC || fi_err == FI_ENOKEY ||
         fi_err == FI_ENORX || fi_err == FI_ENOCQ || fi_err == FI_ENOEQ ||
         fi_err == FI_EDOMAIN || fi_err == FI_EOPBADSTATE ||
-        fi_err == FI_ENOENT || fi_err == FI_ENODATA) {
+        fi_err == FI_ENOENT) {
         return CVFI_ERR_INVALID_CONFIG;
     }
     if (fi_err == ENOMEM || fi_err == FI_ENOMEM) {

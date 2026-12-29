@@ -24,10 +24,9 @@ mod common;
 use common::{sanitize_message, ControlReader, RootDir, StagedFile, CHUNK_SIZE};
 use crc32c::crc32c_append;
 use std::fs::{self, File};
-use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::io::{AsyncRead, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 type IoResult<T> = Result<T, String>;
@@ -44,13 +43,14 @@ async fn send_line<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W, line: &str)
 async fn handle_put<R, W>(
     reader: &mut ControlReader<R>,
     writer: &mut W,
-    staged: &mut StagedFile,
+    mut staged: StagedFile,
     size: u64,
 ) -> IoResult<()>
 where
     R: AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
+    let mut file = tokio::fs::File::from_std(staged.file().try_clone().map_err(map_err)?);
     let mut buffer = vec![0u8; CHUNK_SIZE];
     let mut remaining = size;
     let mut crc = 0u32;
@@ -61,10 +61,11 @@ where
             .await
             .map_err(map_err)?;
         crc = crc32c_append(crc, &buffer[..want]);
-        staged.write_all(&buffer[..want]).map_err(map_err)?;
+        file.write_all(&buffer[..want]).await.map_err(map_err)?;
         remaining -= want as u64;
     }
-    staged.flush().map_err(map_err)?;
+    file.flush().await.map_err(map_err)?;
+    drop(file);
 
     let mut trailer = [0u8; 8];
     reader.read_exact(&mut trailer).await.map_err(map_err)?;
@@ -82,15 +83,18 @@ where
         .await?;
         return Ok(());
     }
-    staged.commit()?;
+    tokio::task::spawn_blocking(move || staged.commit())
+        .await
+        .map_err(map_err)??;
     send_line(writer, &format!("OK {crc:08x}\n")).await
 }
 
-async fn handle_get<W>(writer: &mut W, mut file: File) -> IoResult<()>
+async fn handle_get<W>(writer: &mut W, file: File) -> IoResult<()>
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let size = file.metadata().map_err(map_err)?.len();
+    let mut file = tokio::fs::File::from_std(file);
+    let size = file.metadata().await.map_err(map_err)?.len();
     send_line(writer, &format!("OK {size}\n")).await?;
 
     let mut buffer = vec![0u8; CHUNK_SIZE];
@@ -98,7 +102,9 @@ where
     let mut crc = 0u32;
     while remaining > 0 {
         let want = remaining.min(buffer.len() as u64) as usize;
-        file.read_exact(&mut buffer[..want]).map_err(map_err)?;
+        file.read_exact(&mut buffer[..want])
+            .await
+            .map_err(map_err)?;
         crc = crc32c_append(crc, &buffer[..want]);
         writer.write_all(&buffer[..want]).await.map_err(map_err)?;
         remaining -= want as u64;
@@ -133,9 +139,9 @@ async fn handle_connection(stream: TcpStream, root: Arc<RootDir>) -> IoResult<()
                     }
                 };
                 match root.prepare_put(rel) {
-                    Ok(mut staged) => {
+                    Ok(staged) => {
                         if let Err(err) =
-                            handle_put(&mut reader, &mut write_half, &mut staged, size).await
+                            handle_put(&mut reader, &mut write_half, staged, size).await
                         {
                             let _ = send_line(
                                 &mut write_half,
