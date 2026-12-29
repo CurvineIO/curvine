@@ -118,6 +118,7 @@ Web arayüzleri: master `http://<host>:9001`, worker `http://<host>:9002`.
 | **Model dağıtımı** | Model ağırlıklarını her düğümde nesne depolamadan çekmek yerine önbellek aracılığıyla bölgeler arasında dağıtır. |
 | **Çok modlu (Multimodal) veri gölleri** | Görüntüleri, videoları ve Lance veri kümelerini yerel diske kopyalamadan POSIX üzerinden sunar. |
 | **OLAP hızlandırma** | StarRocks gibi hesaplama-depolama ayrılmış motorlar için sıcak verileri önbelleğe alır. |
+| **Büyük veri işleme** | Apache Celeborn kullanan Spark işleri için uzak shuffle depolama alanı sağlar. |
 | **Çoklu bulut önbellekleme** | Farklı bulut sağlayıcılarının nesne depolama alanlarının önüne tek bir önbellek katmanı koyar. |
 
 <details>

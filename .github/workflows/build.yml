@@ -447,6 +447,12 @@ jobs:
         run: |
           cargo test -p curvine-codec -p curvine-error --jobs ${{ env.CARGO_BUILD_JOBS }}
 
+      # The mock loopback needs no RDMA hardware, so keep these tests on every
+      # PR instead of only the daily coverage workflow.
+      - name: Run curvine-rdma unit tests
+        run: |
+          cargo test -p curvine-rdma --jobs ${{ env.CARGO_BUILD_JOBS }}
+
       # `clippy --all-targets` only compiles the lab crate's tests, so without
       # this step they run only in the daily coverage workflow.
       - name: Run curvine-openraft lab unit tests
@@ -660,6 +666,13 @@ jobs:
       - name: CLI mv into-directory tests
         run: |
           cargo test -p curvine-tests --features fault-injection --test cli_mv_test --jobs ${{ env.CARGO_BUILD_JOBS }} -- --test-threads=1
+
+      # #2966: a worker refuses the first block open and the writer gets a
+      # replacement from the master. Same feature set as the steps above, so
+      # only one more small test binary is linked.
+      - name: Write replica replacement tests
+        run: |
+          cargo test -p curvine-tests --features fault-injection --test write_replace_worker_test --jobs ${{ env.CARGO_BUILD_JOBS }} -- --test-threads=1
 
       # #2986 enforces the master path byte and depth limits over RPC; it
       # otherwise runs only in the nightly workspace suite. Reuses the

@@ -14,6 +14,10 @@
 
 use crate::block::{BlockClient, BlockClientPool, WriteLimiter};
 use crate::file::WriteBudget;
+use crate::file::{
+    classify_worker_error, BreakerConf, FailureClass, FailureTransition, SuccessTransition,
+    WorkerBreaker,
+};
 use crate::file::{FsClient, MasterHandshake, SessionPathTracker, WorkerPrecheck};
 use crate::ClientMetrics;
 use curvine_config::ClusterConf;
@@ -30,17 +34,13 @@ use curvine_rpc::client::{ClientConf, ClusterConnector};
 use curvine_runtime::common::{TimeSpent, Utils};
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use curvine_runtime::sync::FastRwLock;
-use fxhash::FxHasher;
 use log::{debug, info, warn};
-use moka::policy::EvictionPolicy;
-use moka::sync::{Cache, CacheBuilder};
 use once_cell::sync::OnceCell;
 use std::collections::HashMap;
 use std::future::Future;
-use std::hash::BuildHasherDefault;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 static CLIENT_METRICS: OnceCell<ClientMetrics> = OnceCell::new();
 
@@ -57,7 +57,9 @@ pub struct FsContext {
     pub(crate) connector: Arc<ClusterConnector>,
     pub(crate) client_addr: ClientAddress,
     pub(crate) os_cache: CacheManager,
-    pub(crate) failed_workers: Cache<u32, WorkerAddress, BuildHasherDefault<FxHasher>>,
+    // Per-worker circuit breaker deciding which workers are excluded from
+    // block allocation (#2967). Replaces the single-strike TTL blacklist.
+    pub(crate) worker_breaker: WorkerBreaker,
     pub(crate) block_pool: Arc<BlockClientPool>,
     session_path_tracker: SessionPathTracker,
     /// Queued-byte budget shared by every buffered writer of this client.
@@ -165,10 +167,11 @@ impl FsContext {
             conf.client.read_chunk_size as i64,
         );
 
-        let exclude_workers = CacheBuilder::default()
-            .time_to_live(Duration::from_millis(conf.client.failed_worker_ttl_ms))
-            .eviction_policy(EvictionPolicy::lru())
-            .build_with_hasher(BuildHasherDefault::<FxHasher>::default());
+        let worker_breaker = WorkerBreaker::new(BreakerConf::new(
+            conf.client.failed_worker_transient_threshold,
+            conf.client.failed_worker_failure_window_ms,
+            conf.client.failed_worker_ttl_ms,
+        ));
 
         let write_budget = WriteBudget::new(conf.client.write_buffer_bytes()).unwrap();
         let write_limiter = Arc::new(WriteLimiter::new(conf.client.write_limit_bytes_per_sec()));
@@ -188,7 +191,7 @@ impl FsContext {
             connector: Arc::new(connector),
             client_addr,
             os_cache,
-            failed_workers: exclude_workers,
+            worker_breaker,
             block_pool,
             session_path_tracker,
             write_budget,
@@ -420,30 +423,112 @@ impl FsContext {
         result
     }
 
-    // Exclude a worker
+    /// Exclude a worker now: trips its circuit breaker as a hard failure,
+    /// whatever its current count. Use [`Self::record_worker_failure`] when the
+    /// error is at hand so it can be classified.
     pub fn add_failed_worker(&self, addr: &WorkerAddress) {
-        self.failed_workers.insert(addr.worker_id, addr.clone())
+        let transition =
+            self.worker_breaker
+                .record_failure(addr, FailureClass::Hard, Instant::now());
+        self.on_breaker_failure(addr, FailureClass::Hard, transition, None);
+    }
+
+    /// Record a replica error against `addr`. Hard errors exclude the worker
+    /// at once, transient errors only after `failed_worker_transient_threshold`
+    /// in a row, and request-level errors never do.
+    pub fn record_worker_failure(&self, addr: &WorkerAddress, err: &FsError) -> FailureTransition {
+        let class = classify_worker_error(err);
+        let transition = self
+            .worker_breaker
+            .record_failure(addr, class, Instant::now());
+        self.on_breaker_failure(addr, class, transition, Some(err));
+        transition
+    }
+
+    /// Record that a block operation against `addr` completed. Clears a
+    /// transient count and closes a half-open breaker.
+    pub fn record_worker_success(&self, addr: &WorkerAddress) -> SuccessTransition {
+        let transition = self
+            .worker_breaker
+            .record_success(addr.worker_id, Instant::now());
+        if transition == SuccessTransition::Closed {
+            Self::get_metrics().worker_breaker.close.inc();
+            info!("worker {} recovered, circuit breaker closed", addr);
+        }
+        transition
+    }
+
+    fn on_breaker_failure(
+        &self,
+        addr: &WorkerAddress,
+        class: FailureClass,
+        transition: FailureTransition,
+        err: Option<&FsError>,
+    ) {
+        let metrics = &Self::get_metrics().worker_breaker;
+        let err = err.map_or_else(String::new, |e| format!(": {}", e));
+        let ttl_ms = self.worker_breaker.conf().open_ttl.as_millis();
+        match transition {
+            FailureTransition::Ignored => {
+                metrics.ignored.inc();
+                debug!(
+                    "worker {} request error does not count against it{}",
+                    addr, err
+                );
+            }
+            FailureTransition::Counted { consecutive } => {
+                debug!(
+                    "worker {} {:?} error {}/{}{}",
+                    addr,
+                    class,
+                    consecutive,
+                    self.worker_breaker.conf().threshold,
+                    err
+                );
+            }
+            FailureTransition::TrippedHard => {
+                metrics.trip_hard.inc();
+                warn!(
+                    "excluding worker {} for {}ms after a hard error{}",
+                    addr, ttl_ms, err
+                );
+            }
+            FailureTransition::TrippedThreshold => {
+                metrics.trip_threshold.inc();
+                warn!(
+                    "excluding worker {} for {}ms after {} consecutive errors{}",
+                    addr,
+                    ttl_ms,
+                    self.worker_breaker.conf().threshold,
+                    err
+                );
+            }
+            FailureTransition::Reopened => {
+                metrics.reopen.inc();
+                warn!(
+                    "worker {} failed its half-open probe, excluding it again for {}ms{}",
+                    addr, ttl_ms, err
+                );
+            }
+            FailureTransition::AlreadyOpen => {}
+        }
     }
 
     pub fn is_failed_worker(&self, addr: &WorkerAddress) -> bool {
-        self.failed_workers.contains_key(&addr.worker_id)
+        self.worker_breaker.is_open(addr.worker_id, Instant::now())
     }
 
     pub fn get_failed_workers(&self) -> Vec<u32> {
-        let mut res = vec![];
-        for item in self.failed_workers.iter() {
-            res.push(item.1.worker_id);
-        }
-
-        res
+        self.exclude_workers()
     }
 
     pub fn client_addr_pb(&self) -> ClientAddressProto {
         ProtoUtils::client_address_to_pb(self.client_addr.clone())
     }
 
+    /// Workers whose circuit breaker is open, excluded from block allocation.
     pub fn exclude_workers(&self) -> Vec<u32> {
-        self.failed_workers.iter().map(|x| x.1.worker_id).collect()
+        self.worker_breaker.open_workers(Instant::now())
     }
 
     /// Heartbeat cadence this client agreed to, in milliseconds. `0` disables the
@@ -726,6 +811,63 @@ mod tests {
         ctx.set_session_active(true);
         ctx.set_session_active(false);
         assert!(!ctx.is_session_owner(&own));
+    }
+
+    fn breaker_context(ttl_ms: u64) -> FsContext {
+        let mut conf = ClusterConf::default();
+        conf.client.failed_worker_ttl_ms = ttl_ms;
+        FsContext::new(conf).unwrap()
+    }
+
+    fn worker(id: u32) -> WorkerAddress {
+        WorkerAddress {
+            worker_id: id,
+            hostname: format!("worker-{id}"),
+            ip_addr: "127.0.0.1".into(),
+            rpc_port: 1,
+            web_port: 1,
+        }
+    }
+
+    #[test]
+    fn add_failed_worker_still_excludes_immediately() {
+        // Callers without an error at hand rely on this staying single-strike.
+        let ctx = breaker_context(60_000);
+        let (w1, w2) = (worker(1), worker(2));
+        ctx.add_failed_worker(&w1);
+        assert!(ctx.is_failed_worker(&w1));
+        assert!(!ctx.is_failed_worker(&w2));
+        assert_eq!(ctx.exclude_workers(), vec![1]);
+        assert_eq!(ctx.get_failed_workers(), vec![1]);
+    }
+
+    #[test]
+    fn classified_failures_follow_the_default_threshold() {
+        let ctx = breaker_context(60_000);
+        let w = worker(3);
+        let transient = FsError::common("timeout-ish");
+        for _ in 0..2 {
+            ctx.record_worker_failure(&w, &transient);
+            assert!(ctx.exclude_workers().is_empty());
+        }
+        assert_eq!(
+            ctx.record_worker_failure(&w, &transient),
+            FailureTransition::TrippedThreshold
+        );
+        assert_eq!(ctx.exclude_workers(), vec![3]);
+    }
+
+    #[test]
+    fn excluded_worker_becomes_allocatable_after_the_ttl_and_closes_on_success() {
+        let ctx = breaker_context(20);
+        let w = worker(4);
+        ctx.add_failed_worker(&w);
+        assert!(ctx.is_failed_worker(&w));
+        std::thread::sleep(Duration::from_millis(40));
+        // Half-open: allocatable again so a block can probe it.
+        assert!(!ctx.is_failed_worker(&w));
+        assert!(ctx.exclude_workers().is_empty());
+        assert_eq!(ctx.record_worker_success(&w), SuccessTransition::Closed);
     }
 
     #[test]

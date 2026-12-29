@@ -54,6 +54,54 @@ func csiLockDir() (string, error) {
 	return shared, nil
 }
 
+func openCrossProcessLock(kind, key string) (*os.File, string, error) {
+	dir, err := csiLockDir()
+	if err != nil {
+		return nil, "", err
+	}
+	sum := sha256.Sum256([]byte(key))
+	lockPath := filepath.Join(dir, fmt.Sprintf("%s-%s.lock", kind, hex.EncodeToString(sum[:16])))
+	file, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, "", fmt.Errorf("open CSI lock %s: %w", lockPath, err)
+	}
+	return file, lockPath, nil
+}
+
+func crossProcessUnlock(file *os.File) func() {
+	return func() {
+		_ = unix.Flock(int(file.Fd()), unix.LOCK_UN)
+		_ = file.Close()
+	}
+}
+
+func tryAcquireCrossProcessLock(ctx context.Context, kind, key string) (func(), bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	file, lockPath, err := openCrossProcessLock(kind, key)
+	if err != nil {
+		return nil, false, err
+	}
+	for {
+		err = unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		if err == nil {
+			return crossProcessUnlock(file), true, nil
+		}
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		_ = file.Close()
+		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("lock %s: %w", lockPath, err)
+	}
+}
+
 func acquireCrossProcessLock(ctx context.Context, kind, key string) (func(), error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -92,10 +140,7 @@ func acquireCrossProcessLock(ctx context.Context, kind, key string) (func(), err
 		case <-timer.C:
 		}
 	}
-	return func() {
-		_ = unix.Flock(int(file.Fd()), unix.LOCK_UN)
-		_ = file.Close()
-	}, nil
+	return crossProcessUnlock(file), nil
 }
 
 func (fm *FuseManager) lockMountLifecycle(ctx context.Context, mntPath, clusterID string) (func(), error) {

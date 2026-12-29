@@ -14,13 +14,19 @@
 
 package io.curvine;
 
+import java.util.UUID;
+
+import io.curvine.bench.BenchParams;
 import io.curvine.bench.CurvineBenchV2;
 import io.curvine.bench.NNBenchWithoutMR;
 import io.curvine.bench.Utils;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FsShell;
+import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.util.ToolRunner;
 import org.junit.Test;
+
+import static org.junit.Assert.assertEquals;
 
 public class BenchTest {
 
@@ -29,7 +35,8 @@ public class BenchTest {
         System.setProperty("java.library.path", useDir + "/../../target/debug");
         System.setProperty("curvine.conf.dir", useDir + "/../../etc");
 
-        System.setProperty("fs.cv.default.master_addrs", "localhost:51753");
+        System.setProperty("fs.cv.default.master_addrs",
+                System.getProperty("fs.cv.default.master_addrs", "localhost:51753"));
         System.setProperty("fs.cv.log_level", "debug");
         // System.setProperty("fs.cv.client_hostname", "localhost");
     }
@@ -44,25 +51,37 @@ public class BenchTest {
     }
 
     @Test
-    public void benchV2() {
-        String userNIO = "true";
-        String[] writerArgs = {
-                "-action", "fs.write",
-                "-useNIO", userNIO,
-                "-dataDir", "/target/bench",
-                "-fileNum", "1",
-                "-fileSize", "10MB",
-        };
-        CurvineBenchV2.main(writerArgs);
+    public void benchV2() throws Exception {
+        Path dir = new Path("cv://default/bench-" + UUID.randomUUID());
+        BenchParams params = new BenchParams();
+        params.dataDir = dir.toString();
+        params.fileNum = 1;
+        params.threads = 1;
+        params.fileSize = 10 * 1024 * 1024 + 1024;
+        try {
+            params.action = "fs.write";
+            CurvineBenchV2 writer = new CurvineBenchV2(params);
+            writer.run();
+            assertEquals(params.fileSize, writer.getTotalLen());
 
-        String[] readArgs = {
-                "-action", "fs.read",
-                "-useNIO", userNIO,
-                "-dataDir", "/target/bench",
-                "-fileNum", "1",
-                "-fileSize", "10MB",
-        };
-        CurvineBenchV2.main(readArgs);
+            for (String action : new String[]{"fs.read", "fs.pread"}) {
+                params.action = action;
+                CurvineBenchV2 reader = new CurvineBenchV2(params);
+                reader.run();
+                assertEquals(params.fileSize, reader.getTotalLen());
+                assertEquals(writer.getChecksum(), reader.getChecksum());
+            }
+
+            params.action = "fs.randomRead";
+            params.bufferSize = 1024;
+            params.requests = 17;
+            params.checksum = false;
+            CurvineBenchV2 random = new CurvineBenchV2(params);
+            random.run();
+            assertEquals((long) params.requests * params.bufferSize, random.getTotalLen());
+        } finally {
+            dir.getFileSystem(Utils.getCurvineConf()).delete(dir, true);
+        }
     }
 
     @Test

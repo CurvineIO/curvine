@@ -12,11 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::master::fs::policy::{ChooseContext, WorkerPolicyAdapter};
+use crate::master::fs::policy::{ChooseContext, NoAvailableWorker, WorkerPolicyAdapter};
 use crate::master::fs::state::{BlockMap, WorkerMap};
 use crate::master::fs::DeleteResult;
 use curvine_config::ClusterConf;
-use curvine_core_error::{err_box, CommonResult};
+use curvine_core_error::{err_box, err_msg, CommonResult};
 use curvine_error::{FsError, FsResult};
 use curvine_model::{
     BlockLocation, CommitBlock, ExtendedBlock, HeartbeatStatus, LocatedBlock, StorageInfo,
@@ -358,7 +358,7 @@ impl WorkerManager {
         let workers = self.worker_policy.choose(self.worker_map.workers(), ctx)?;
 
         if workers.is_empty() {
-            err_box!("No available worker found")
+            NoAvailableWorker::err(err_msg!("No available worker found"))
         } else if workers.len() > replicas as usize {
             err_box!("The number of workers exceeds the number of replicas")
         } else {
@@ -493,7 +493,7 @@ impl WorkerManager {
                 .choose_workers(self.worker_map.workers(), count, exclude_workers)?;
 
         if workers.is_empty() {
-            err_box!("No available worker found")
+            NoAvailableWorker::err(err_msg!("No available worker found"))
         } else if workers.len() > count {
             err_box!("The number of workers exceeds the requested count")
         } else {
