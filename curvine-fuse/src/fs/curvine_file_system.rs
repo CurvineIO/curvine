@@ -623,8 +623,8 @@ impl CurvineFileSystem {
 
         if old_parent_status.mode & libc::S_ISVTX as u32 != 0 {
             let file_status = self.state.fs_stat(old_parent, Some(old_name)).await?;
-            let parent_uid = self.resolve_file_uid(&old_parent_status.owner);
-            let file_uid = self.resolve_file_uid(&file_status.owner);
+            let parent_uid = self.resolve_file_uid_async(&old_parent_status.owner).await;
+            let file_uid = self.resolve_file_uid_async(&file_status.owner).await;
             if header.uid != parent_uid && header.uid != file_uid {
                 return err_fuse!(
                     libc::EPERM,
@@ -637,8 +637,8 @@ impl CurvineFileSystem {
             flags.exchange_mode() || self.state.fs_stat(new_parent, Some(new_name)).await.is_ok();
         if dest_exists && new_parent_status.mode & libc::S_ISVTX as u32 != 0 {
             let dest_status = self.state.fs_stat(new_parent, Some(new_name)).await?;
-            let parent_uid = self.resolve_file_uid(&new_parent_status.owner);
-            let dest_uid = self.resolve_file_uid(&dest_status.owner);
+            let parent_uid = self.resolve_file_uid_async(&new_parent_status.owner).await;
+            let dest_uid = self.resolve_file_uid_async(&dest_status.owner).await;
             if header.uid != parent_uid && header.uid != dest_uid {
                 return err_fuse!(
                     libc::EPERM,
@@ -795,8 +795,10 @@ impl CurvineFileSystem {
         mask: u32,
         caller: &CallerCredentials,
     ) -> FuseResult<()> {
-        let file_uid = self.resolve_file_uid(&status.owner);
-        let file_gid = self.resolve_file_gid(&status.group);
+        let (file_uid, file_gid) = tokio::join!(
+            self.resolve_file_uid_async(&status.owner),
+            self.resolve_file_gid_async(&status.group)
+        );
         let caller_status = caller.access_status(file_uid, file_gid).await;
         self.check_access_permissions_resolved(
             status,
@@ -901,6 +903,66 @@ impl CurvineFileSystem {
         match sys::get_gid_by_name(group) {
             Some(gid) => gid,
             None => {
+                debug!(
+                    "Failed to resolve group '{}', using fallback GID {}",
+                    group, self.conf.gid
+                );
+                self.conf.gid
+            }
+        }
+    }
+
+    async fn resolve_file_uid_async(&self, owner: &str) -> u32 {
+        if owner.is_empty() {
+            return self.conf.uid;
+        }
+        if let Ok(numeric_uid) = owner.parse::<u32>() {
+            return numeric_uid;
+        }
+        if let Some(cached) = sys::peek_uid_by_name(owner) {
+            return cached.unwrap_or_else(|| {
+                debug!(
+                    "Failed to resolve username '{}', using fallback UID {}",
+                    owner, self.conf.uid
+                );
+                self.conf.uid
+            });
+        }
+
+        let lookup_name = owner.to_string();
+        match tokio::task::spawn_blocking(move || sys::get_uid_by_name(&lookup_name)).await {
+            Ok(Some(uid)) => uid,
+            _ => {
+                debug!(
+                    "Failed to resolve username '{}', using fallback UID {}",
+                    owner, self.conf.uid
+                );
+                self.conf.uid
+            }
+        }
+    }
+
+    async fn resolve_file_gid_async(&self, group: &str) -> u32 {
+        if group.is_empty() {
+            return self.conf.gid;
+        }
+        if let Ok(numeric_gid) = group.parse::<u32>() {
+            return numeric_gid;
+        }
+        if let Some(cached) = sys::peek_gid_by_name(group) {
+            return cached.unwrap_or_else(|| {
+                debug!(
+                    "Failed to resolve group '{}', using fallback GID {}",
+                    group, self.conf.gid
+                );
+                self.conf.gid
+            });
+        }
+
+        let lookup_name = group.to_string();
+        match tokio::task::spawn_blocking(move || sys::get_gid_by_name(&lookup_name)).await {
+            Ok(Some(gid)) => gid,
+            _ => {
                 debug!(
                     "Failed to resolve group '{}', using fallback GID {}",
                     group, self.conf.gid
@@ -1664,8 +1726,10 @@ impl fs::FileSystem for CurvineFileSystem {
         self.ensure_writable_path(&path)?;
 
         let cur_status = self.state.fs_stat(op.header.nodeid, None).await?;
-        let file_uid = self.resolve_file_uid(&cur_status.owner);
-        let file_gid = self.resolve_file_gid(&cur_status.group);
+        let (file_uid, file_gid) = tokio::join!(
+            self.resolve_file_uid_async(&cur_status.owner),
+            self.resolve_file_gid_async(&cur_status.group)
+        );
         let caller = CallerCredentials::new(op.header, self.conf.check_permission);
         // Normalize the (uid_t)-1 sentinel from chown(2)/fchown/lchown here so downstream
         // permission checks and SetAttrOpts persistence both see "attribute not present"
@@ -1979,7 +2043,11 @@ impl fs::FileSystem for CurvineFileSystem {
             self.ensure_writable_path(&path)?;
         }
         if let Some(mask) = Self::open_userspace_acl_mask(action) {
-            self.check_permissions(op.header, mask).await?;
+            if op.header.uid != 0 && self.conf.check_permission {
+                let caller = CallerCredentials::new(op.header, self.conf.check_permission);
+                self.check_access_permissions_for_caller(&status, op.header, mask, &caller)
+                    .await?;
+            }
         }
         let ino = op.header.nodeid;
         let opts = FuseUtils::open_opts(&self.fs);
@@ -2275,22 +2343,28 @@ impl fs::FileSystem for CurvineFileSystem {
         // Sticky may_link checks use dcache only. Missing dcache entries must not
         // abort the link: the kernel may still hold oldnodeid after FORGET, and
         // master link of dangling symlink inodes is valid (LTP link01 case 2).
-        {
+        let sticky_inputs = {
             let dir = self.state.dir_read();
-            if let (Some(src), Some(dest_dir)) = (
-                dir.get_inode(oldnodeid, None),
-                dir.get_inode(parent_ino, None),
-            ) {
-                let src_uid = self.resolve_file_uid(&src.status.owner);
-                let dest_dir_uid = self.resolve_file_uid(&dest_dir.status.owner);
-                FuseUtils::check_sticky_hardlink(
-                    self.conf.check_permission,
-                    op.header.uid,
-                    dest_dir_uid,
-                    src_uid,
-                    dest_dir.mode,
-                )?;
-            }
+            dir.get_inode(oldnodeid, None)
+                .zip(dir.get_inode(parent_ino, None))
+                .map(|(src, dest_dir)| {
+                    (
+                        src.status.owner.clone(),
+                        dest_dir.status.owner.clone(),
+                        dest_dir.mode,
+                    )
+                })
+        };
+        if let Some((src_owner, dest_dir_owner, dest_mode)) = sticky_inputs {
+            let src_uid = self.resolve_file_uid_async(&src_owner).await;
+            let dest_dir_uid = self.resolve_file_uid_async(&dest_dir_owner).await;
+            FuseUtils::check_sticky_hardlink(
+                self.conf.check_permission,
+                op.header.uid,
+                dest_dir_uid,
+                src_uid,
+                dest_mode,
+            )?;
         }
 
         self.state.fs_fsync(oldnodeid, None).await?;
@@ -2313,7 +2387,7 @@ impl fs::FileSystem for CurvineFileSystem {
                 Some(status) => status,
                 None => self.state.fs_stat(oldnodeid, None).await?,
             };
-            let file_uid = self.resolve_file_uid(&src_status.owner);
+            let file_uid = self.resolve_file_uid_async(&src_status.owner).await;
             let has_read_write = self
                 .check_access_permissions_for_caller(
                     &src_status,
@@ -2446,11 +2520,11 @@ impl fs::FileSystem for CurvineFileSystem {
         // reliably enforced for this FUSE mount, so apply the same sticky-dir policy
         // when the kernel issues READLINK to follow a symlink. Root is not exempt.
         if self.conf.check_permission {
-            let symlink_uid = self.resolve_file_uid(&status.owner);
+            let symlink_uid = self.resolve_file_uid_async(&status.owner).await;
             let parent_ino = self.state.get_parent_ino(op.header.nodeid)?;
             if parent_ino != 0 {
                 let parent_status = self.state.fs_stat(parent_ino, None).await?;
-                let parent_uid = self.resolve_file_uid(&parent_status.owner);
+                let parent_uid = self.resolve_file_uid_async(&parent_status.owner).await;
                 Self::check_protected_symlink_follow(
                     true,
                     op.header.uid,
@@ -3144,6 +3218,41 @@ mod tests {
                 .unwrap();
             assert_eq!(crate::FuseUtils::proc_status_reads(), 1);
         }
+    }
+
+    #[test]
+    fn async_nss_resolution_matches_sync_permission_path() {
+        use super::CurvineFileSystem;
+        use curvine_config::ClusterConf;
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use std::sync::Arc;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        let mut conf = ClusterConf::default();
+        conf.fuse.uid = 4242;
+        conf.fuse.gid = 4343;
+        conf.fuse.metrics_enabled = false;
+        let fs = CurvineFileSystem::new(conf, rt.clone()).unwrap();
+
+        for owner in ["", "1234"] {
+            assert_eq!(
+                rt.block_on(fs.resolve_file_uid_async(owner)),
+                fs.resolve_file_uid(owner)
+            );
+        }
+        for group in ["", "2345"] {
+            assert_eq!(
+                rt.block_on(fs.resolve_file_gid_async(group)),
+                fs.resolve_file_gid(group)
+            );
+        }
+
+        let missing_user = format!("curvine-async-missing-user-{}", std::process::id());
+        let async_uid = rt.block_on(fs.resolve_file_uid_async(&missing_user));
+        assert_eq!(async_uid, fs.resolve_file_uid(&missing_user));
+        let missing_group = format!("curvine-async-missing-group-{}", std::process::id());
+        let async_gid = rt.block_on(fs.resolve_file_gid_async(&missing_group));
+        assert_eq!(async_gid, fs.resolve_file_gid(&missing_group));
     }
 
     #[test]

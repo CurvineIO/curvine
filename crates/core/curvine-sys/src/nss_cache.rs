@@ -73,6 +73,19 @@ impl<K: Eq + Hash, V: Clone> TtlCache<K, V> {
         now.saturating_duration_since(entry.at) < ttl
     }
 
+    /// Returns the cached value for `key` without resolving. The outer `None` means
+    /// absent or expired; `Some(None)` is a live cached miss.
+    pub(crate) fn peek<Q>(&self, key: &Q) -> Option<Option<V>>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        let map = self.map.read().unwrap_or_else(|e| e.into_inner());
+        let entry = map.get(key)?;
+        self.fresh(entry, Instant::now())
+            .then(|| entry.value.clone())
+    }
+
     /// Returns the cached value for `key`, or runs `resolve` and caches its result.
     ///
     /// `resolve` returns `Ok(Some(v))` when found, `Ok(None)` when the name/id does not exist
@@ -268,6 +281,29 @@ mod tests {
         }
         c.get_or_resolve_at("u0", t0 + 10 * SEC, found(&calls, 100));
         assert_eq!(c.len(), 4);
+    }
+
+    #[test]
+    fn peek_reports_hits_and_misses_without_resolving() {
+        let c = cache();
+        let calls = AtomicUsize::new(0);
+        let t0 = Instant::now();
+        assert_eq!(c.peek("alice"), None);
+
+        c.get_or_resolve_at("alice", t0, found(&calls, 1000));
+        c.get_or_resolve_at("ghost", t0, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, ()>(None)
+        });
+        assert_eq!(c.peek("alice"), Some(Some(1000)));
+        assert_eq!(c.peek("ghost"), Some(None));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        assert_eq!(
+            c.get_or_resolve_at("alice", t0 + SEC, found(&calls, 7)),
+            Some(1000)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]

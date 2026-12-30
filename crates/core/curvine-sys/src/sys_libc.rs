@@ -599,6 +599,20 @@ pub fn get_uid_by_name(username: &str) -> Option<u32> {
     }
 }
 
+/// Cached UID lookup without calling NSS. Outer `None` means cache absent/expired.
+pub fn peek_uid_by_name(username: &str) -> Option<Option<u32>> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::nss_cache::UID_BY_NAME.peek(username)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = username;
+        None
+    }
+}
+
 /// Get username by UID (cached `getpwuid_r`).
 pub fn get_username_by_uid(uid: u32) -> Option<String> {
     #[cfg(target_os = "linux")]
@@ -624,6 +638,20 @@ pub fn get_gid_by_name(groupname: &str) -> Option<u32> {
             nss_not_found(nix::unistd::Group::from_name(groupname))
                 .map(|g| g.map(|g| g.gid.as_raw()))
         })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = groupname;
+        None
+    }
+}
+
+/// Cached GID lookup without calling NSS. Outer `None` means cache absent/expired.
+pub fn peek_gid_by_name(groupname: &str) -> Option<Option<u32>> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::nss_cache::GID_BY_NAME.peek(groupname)
     }
 
     #[cfg(not(target_os = "linux"))]
