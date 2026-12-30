@@ -18,7 +18,7 @@ use crate::file::{
     classify_worker_error, BreakerConf, FailureClass, FailureTransition, SuccessTransition,
     WorkerBreaker,
 };
-use crate::file::{FsClient, MasterHandshake, SessionPathTracker, WorkerPrecheck};
+use crate::file::{FsClient, MasterContract, MasterHandshake, SessionPathTracker, WorkerPrecheck};
 use crate::ClientMetrics;
 use curvine_config::ClusterConf;
 use curvine_core_error::err_box;
@@ -48,6 +48,12 @@ static CLIENT_METRICS: OnceCell<ClientMetrics> = OnceCell::new();
 // keys at 4 KiB each and conservatively pins all reads to the leader on overflow.
 const SESSION_PATH_TRACKER_CAPACITY: usize = 1_024;
 
+// Upper bound on release ids kept for writers that died before they could
+// settle them. One entry per file, cleared as soon as a request that carried
+// the id was answered, so the overflow only guards against a pathological
+// sequence of cancelled resizes.
+pub(crate) const ORPHAN_RELEASE_CAPACITY: usize = 4_096;
+
 // The core feature of the file system is thread-safe, which can be shared between multiple threads through Arc.
 // 1. The cluster configuration file is saved.
 // 2. Create client.
@@ -67,12 +73,14 @@ pub struct FsContext {
     /// Write bandwidth budget shared by every block writer of this client.
     pub(crate) write_limiter: Arc<WriteLimiter>,
     // Client-master handshake result: the master's advertised version /
-    // protocol / capabilities (or a legacy marker when the master does not
-    // advertise a compatibility contract). Populated by the first
-    // GetFilesystemInfo call and shared by every FsClient clone. Stored
-    // inline: FsContext itself is only ever shared behind an `Arc`, so the
-    // interior-mutable FastRwLock needs no extra heap allocation.
-    master_handshake: FastRwLock<MasterHandshake>,
+    // protocol / capabilities together with the peer that reported them (or a
+    // legacy marker when the master does not advertise a compatibility
+    // contract). Populated by `GetFilesystemInfo` and shared by every FsClient
+    // clone. The pair is one value so a contract is never read together with
+    // another peer's identity. Stored inline: FsContext itself is only ever
+    // shared behind an `Arc`, so the interior-mutable FastRwLock needs no extra
+    // heap allocation.
+    master_contract: FastRwLock<MasterContract>,
     // Last-known live workers reported by the master on GetFilesystemInfo,
     // keyed by worker_id. Used by the T10 client-side worker pre-check to
     // evaluate a worker's structured version before opening a data connection.
@@ -105,6 +113,18 @@ pub struct FsContext {
     // Interior mutability because the context is shared behind an `Arc` and the
     // mount path is recorded after construction.
     session_mount_point: FastRwLock<Option<String>>,
+    // Release ids taken out of a writer that a cancelled or abandoned buffer
+    // task never settled, keyed by file inode and kept in recording order. The
+    // id must outlive its writer: dropping it would leave the untouched block
+    // for the next sparse resize to extend into a hole. A later writer of the
+    // same file re-arms the oldest id, so any master request it carries
+    // releases the block.
+    orphan_releases: FastRwLock<HashMap<i64, Vec<i64>>>,
+    // Files whose untouched block a master may have extended in place because
+    // it ignored a release: inode -> the block. Kept until the block is
+    // observed gone or empty again, so a later open cannot silently accept the
+    // hole this one would have left.
+    release_repairs: FastRwLock<HashMap<i64, i64>>,
 }
 
 impl FsContext {
@@ -196,7 +216,7 @@ impl FsContext {
             session_path_tracker,
             write_budget,
             write_limiter,
-            master_handshake: FastRwLock::new(MasterHandshake::default()),
+            master_contract: FastRwLock::new(MasterContract::default()),
             live_workers: FastRwLock::new(HashMap::new()),
             worker_precheck: FastRwLock::new(WorkerPrecheck::default()),
             handshake_reported: AtomicBool::new(false),
@@ -204,6 +224,8 @@ impl FsContext {
             handshake_started: AtomicBool::new(false),
             session_active: AtomicBool::new(false),
             session_mount_point: FastRwLock::new(None),
+            orphan_releases: FastRwLock::new(HashMap::new()),
+            release_repairs: FastRwLock::new(HashMap::new()),
         };
         Ok(context)
     }
@@ -235,18 +257,192 @@ impl FsContext {
     }
 
     /// Cache the master's advertised version / protocol / capabilities from
-    /// the client-master handshake. A master without a compatibility contract
-    /// is recorded as legacy and never rejected. The worker pre-check bounds
-    /// are refreshed from the same contract.
-    pub fn set_master_handshake(&self, handshake: MasterHandshake) {
-        self.worker_precheck.write().refresh(&handshake);
-        *self.master_handshake.write() = handshake;
+    /// the client-master handshake, together with the peer that reported them.
+    /// A master without a compatibility contract is recorded as legacy and
+    /// never rejected. The worker pre-check bounds are refreshed from the same
+    /// contract.
+    pub fn set_master_contract(&self, contract: MasterContract) {
+        self.worker_precheck.write().refresh(contract.handshake());
+        *self.master_contract.write() = contract;
+    }
+
+    /// Cached handshake and the peer that reported it, read as one snapshot.
+    ///
+    /// A capability is only trustworthy for the peer that advertised it: a
+    /// different peer may run an older master that ignores the request fields
+    /// the capability covers, so callers compare [`MasterContract::responder`]
+    /// with the peer they are about to talk to.
+    pub fn master_contract(&self) -> MasterContract {
+        self.master_contract.read().clone()
+    }
+
+    /// Peer the session currently treats as the leader, when known.
+    ///
+    /// Only meaningful together with [`Self::master_contract`]: the contract
+    /// describes the peer [`MasterContract::responder`] names, which is this one
+    /// only when leadership has not moved since the handshake.
+    pub fn leader_id(&self) -> Option<u64> {
+        self.connector.leader_id()
     }
 
     /// Cached master handshake. Defaults to a legacy peer before the first
     /// successful handshake so no component is rejected by default.
     pub fn master_handshake(&self) -> MasterHandshake {
-        self.master_handshake.read().clone()
+        self.master_contract.read().handshake().clone()
+    }
+
+    /// Remember the release id a request is about to carry.
+    ///
+    /// Recorded before the request leaves, so a writer that is dropped (a data
+    /// timeout aborts the buffer task) leaves the id behind instead of taking
+    /// it. Keyed by the file's inode: the obligation belongs to the file, so it
+    /// survives a rename of the file or of any parent directory, an `EXCHANGE`,
+    /// a hard link or bind-view alias opened instead, and a move to the trash —
+    /// all of which change the path a record would have been keyed by.
+    ///
+    /// A file keeps every id it still owes, in recording order. One file can
+    /// hold more than one untouched pre-allocation, e.g. an overwrite that
+    /// truncated it while an older handle still had a block to give back, and
+    /// each of those has to be released: keeping only the newest would lose the
+    /// other one, and letting either settle the slot would drop an id that
+    /// still protects a block.
+    ///
+    /// Returns `false` when the session already tracks
+    /// [`ORPHAN_RELEASE_CAPACITY`] releases and this one is new. The caller
+    /// still carries the id — dropping the request would lose it with the
+    /// writer — but the release can no longer survive a cancelled request.
+    pub fn record_orphan_release(&self, inode: i64, block_id: i64) -> bool {
+        let mut releases = self.orphan_releases.write();
+        if let Some(pending) = releases.get_mut(&inode) {
+            if !pending.contains(&block_id) {
+                pending.push(block_id);
+            }
+            return true;
+        }
+
+        let tracked: usize = releases.values().map(Vec::len).sum();
+        if tracked >= ORPHAN_RELEASE_CAPACITY {
+            // Nothing is dropped to make room: an id may still be the only copy
+            // of a release for a file that is alive, and a file nobody reopens
+            // is indistinguishable from one whose record is still needed.
+            return false;
+        }
+
+        releases.insert(inode, vec![block_id]);
+        true
+    }
+
+    /// Whether this session still owes a release to some file.
+    ///
+    /// The lookup at open time needs the file's inode, which costs a metadata
+    /// read; this cheap check keeps that read off the path of every open in a
+    /// session that owes nothing, i.e. the normal case.
+    pub(crate) fn has_orphan_releases(&self) -> bool {
+        !self.orphan_releases.read().is_empty()
+    }
+
+    /// One release `inode` still owes, without claiming it.
+    ///
+    /// An open that spends the release clears the record only after the master
+    /// answered, so a settlement that was cancelled is retried by the next one
+    /// and a concurrent settlement that already applied it is a no-op.
+    pub fn orphan_release_for(&self, inode: i64) -> Option<i64> {
+        self.orphan_releases
+            .read()
+            .get(&inode)
+            .and_then(|pending| pending.first().copied())
+    }
+
+    /// The release `inode` owes for the block a resize is most likely to
+    /// extend, without claiming it.
+    ///
+    /// A file can owe several releases at once, and only one of them can ride on
+    /// a request. The one that matters is the block the extension would reuse in
+    /// place: `hint` is the tail the caller sees, and the newest allocation is
+    /// the next best guess, because an overwrite keeps the inode and allocates a
+    /// replacement block. Releasing an id for a block that is already gone is
+    /// harmless — the master answers that there is nothing to release — whereas
+    /// extending a block whose release was not carried leaves a hole.
+    pub(crate) fn orphan_release_preferring(&self, inode: i64, hint: Option<i64>) -> Option<i64> {
+        let releases = self.orphan_releases.read();
+        let pending = releases.get(&inode)?;
+        if let Some(hint) = hint.filter(|id| pending.contains(id)) {
+            return Some(hint);
+        }
+        pending.iter().copied().max()
+    }
+
+    /// Whether the session could still track the release of one more block.
+    ///
+    /// Checked before the master pre-allocates a block: an id that cannot be
+    /// tracked is lost with a cancelled writer, and the untouched block would be
+    /// extended into a hole by the next sparse resize. Without a pre-allocated
+    /// block there is nothing to lose, so the write simply skips that
+    /// optimisation while the registry is full.
+    pub(crate) fn has_release_capacity(&self) -> bool {
+        let releases = self.orphan_releases.read();
+        releases.values().map(Vec::len).sum::<usize>() < ORPHAN_RELEASE_CAPACITY
+    }
+
+    /// Every release `inode` still owes, in recording order.
+    pub(crate) fn orphan_releases_for(&self, inode: i64) -> Vec<i64> {
+        self.orphan_releases
+            .read()
+            .get(&inode)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Forget the record once a request carrying the id was answered.
+    ///
+    /// Only that id is dropped: an answer may be stale, and a file can owe
+    /// another release it recorded afterwards.
+    pub(crate) fn clear_orphan_release(&self, inode: i64, block_id: i64) {
+        let mut releases = self.orphan_releases.write();
+        if let Some(pending) = releases.get_mut(&inode) {
+            pending.retain(|id| *id != block_id);
+            if pending.is_empty() {
+                releases.remove(&inode);
+            }
+        }
+    }
+
+    /// Forget the record of a file that no longer exists.
+    pub(crate) fn forget_orphan_release(&self, inode: i64) {
+        self.orphan_releases.write().remove(&inode);
+    }
+
+    /// Remember that `inode` may hold a block a master extended in place.
+    ///
+    /// A release answered without the echo came from a master that ignores the
+    /// field: it extended the untouched block instead of dropping it, so the
+    /// file now reads zeros where no worker wrote. The release itself stays
+    /// pending, and the file keeps this marker until a later open observes that
+    /// the block is gone or empty again — settling the release and moving on
+    /// would hide the hole from everyone else.
+    pub(crate) fn mark_release_repair(&self, inode: i64, block_id: i64) {
+        self.release_repairs
+            .write()
+            .entry(inode)
+            .or_insert(block_id);
+    }
+
+    /// Whether this session must verify a file before writing to it again.
+    pub(crate) fn has_release_repairs(&self) -> bool {
+        !self.release_repairs.read().is_empty()
+    }
+
+    /// The block `inode` may have extended in place, if any.
+    pub(crate) fn release_repair_for(&self, inode: i64) -> Option<i64> {
+        self.release_repairs.read().get(&inode).copied()
+    }
+
+    /// Forget the marker once the block was observed gone or empty.
+    pub(crate) fn clear_release_repair(&self, inode: i64, block_id: i64) {
+        let mut repairs = self.release_repairs.write();
+        if repairs.get(&inode).is_some_and(|id| *id == block_id) {
+            repairs.remove(&inode);
+        }
     }
 
     pub(crate) fn session_path_tracker(&self) -> &SessionPathTracker {
@@ -421,6 +617,18 @@ impl FsContext {
             .with_label_values(&[operation])
             .observe(spent.used_us() as f64);
         result
+    }
+
+    /// Number of completed metadata operations recorded for `operation`
+    /// (`"Flush"`, `"Complete"`, `"AddBlock"`, ...).
+    ///
+    /// The counter is cumulative for the process, so callers compare the delta
+    /// across one operation to assert how many master requests it took.
+    pub fn metadata_operation_count(operation: &str) -> u64 {
+        Self::get_metrics()
+            .metadata_operation_duration
+            .with_label_values(&[operation])
+            .get_sample_count()
     }
 
     /// Exclude a worker now: trips its circuit breaker as a hard failure,
@@ -707,6 +915,77 @@ mod tests {
         let conf = ClusterConf::default();
         let rt = Arc::new(conf.client_rpc_conf().create_runtime());
         FsContext::with_rt_and_client_name(conf, rt, name.map(str::to_string)).unwrap()
+    }
+
+    #[test]
+    fn an_unsettled_release_is_never_evicted_for_another_file() {
+        let ctx = context(1_000);
+        for inode in 0..ORPHAN_RELEASE_CAPACITY as i64 {
+            assert!(ctx.record_orphan_release(inode, 100 + inode));
+        }
+
+        // A file the session already tracks can add what it owes, and that does
+        // not touch another file's obligation.
+        assert!(ctx.record_orphan_release(0, 9_999));
+        assert_eq!(ctx.orphan_releases_for(0), vec![100, 9_999]);
+        assert_eq!(ctx.orphan_releases_for(1), vec![101]);
+
+        // A new file is refused, and nothing is swept to make room for it: an
+        // id may still be the only copy of a release for a live file, and a file
+        // nobody reopened cannot be told apart from one whose record is still
+        // needed.
+        assert!(!ctx.record_orphan_release(-5, 1));
+        assert_eq!(ctx.orphan_release_for(-5), None);
+        for inode in 0..ORPHAN_RELEASE_CAPACITY as i64 {
+            assert!(
+                ctx.orphan_release_for(inode).is_some(),
+                "inode {inode} kept its unsettled release"
+            );
+        }
+    }
+
+    #[test]
+    fn an_answer_clears_only_the_release_it_settled() {
+        let ctx = context(1_000);
+        assert!(ctx.record_orphan_release(7, 42));
+
+        // A stale answer for another block leaves the record alone: a newer
+        // request for the same file must not lose it.
+        ctx.clear_orphan_release(7, 43);
+        assert_eq!(ctx.orphan_release_for(7), Some(42));
+        ctx.clear_orphan_release(7, 42);
+        assert_eq!(ctx.orphan_release_for(7), None);
+
+        // A vanished file drops its obligation outright.
+        assert!(ctx.record_orphan_release(7, 42));
+        ctx.forget_orphan_release(7);
+        assert_eq!(ctx.orphan_release_for(7), None);
+    }
+
+    #[test]
+    fn a_file_keeps_every_release_it_still_owes() {
+        let ctx = context(1_000);
+
+        // An overwrite keeps the inode, so an older handle's untouched block and
+        // the replacement allocation are both owed by the same file. Keeping
+        // only the newest would lose the first one, and its block would be left
+        // for the next sparse resize to extend into a hole.
+        assert!(ctx.record_orphan_release(7, 42));
+        assert!(ctx.record_orphan_release(7, 43));
+        assert_eq!(ctx.orphan_releases_for(7), vec![42, 43]);
+        assert_eq!(
+            ctx.orphan_release_for(7),
+            Some(42),
+            "a writer adopting one id takes the oldest"
+        );
+
+        // Answering the older request clears only its own id.
+        ctx.clear_orphan_release(7, 42);
+        assert_eq!(ctx.orphan_releases_for(7), vec![43]);
+
+        // The same id recorded twice is one obligation.
+        assert!(ctx.record_orphan_release(7, 43));
+        assert_eq!(ctx.orphan_releases_for(7), vec![43]);
     }
 
     #[test]

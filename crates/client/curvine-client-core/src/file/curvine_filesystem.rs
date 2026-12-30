@@ -248,6 +248,9 @@ impl CurvineFileSystem {
         dst: &Path,
         flags: RenameFlags,
     ) -> FsResult<bool> {
+        // Nothing to maintain here: a saved release is keyed by the file's
+        // inode, so a rename of the file, of a parent directory or an
+        // `EXCHANGE` leaves it attached to the file it belongs to.
         self.fs_client.rename(src, dst, flags).await
     }
 
@@ -261,6 +264,14 @@ impl CurvineFileSystem {
         recursive: bool,
         skip_trash: bool,
     ) -> FsResult<DeleteResult> {
+        // A delete does not touch saved releases: a plain unlink may only drop
+        // one of the file's links, a move to the trash keeps the file alive,
+        // and a recursive delete covers descendants this call never names. The
+        // records are inode-keyed, so the ones whose file is really gone are
+        // dropped when a settlement finds the inode missing; nothing is expired
+        // by age, because a block stays releasable on the master far longer than
+        // any client-side limit and dropping the id would leave it to be
+        // extended into a hole.
         self.fs_client
             .delete_with_opts(path, recursive, skip_trash)
             .await

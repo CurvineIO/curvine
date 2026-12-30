@@ -133,6 +133,7 @@ pub use self::proto_utils::ProtoUtils;
 mod compatibility;
 pub use self::compatibility::{
     feature_enabled, CompatibilityMode, CompatibilityPolicy, CompatibilityVerdict,
+    CAP_RESIZE_RELEASE_BLOCK,
 };
 
 mod display;

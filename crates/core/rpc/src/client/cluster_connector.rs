@@ -24,7 +24,7 @@ use log::{debug, warn};
 use prost::Message as PMessage;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // Cluster connection manager
 // 1. Request the master, automatically obtain the active master node, handle retries and master switching
@@ -191,6 +191,20 @@ impl ClusterConnector {
             } else {
                 Self::DEFAULT_LEADER_ID
             };
+    }
+
+    /// Clear the cached leader hint only if it still names `expected`.
+    ///
+    /// A late failure from one request must not discard a hint that a
+    /// concurrent request has already replaced with a healthy peer, which would
+    /// cost the cluster another round of discovery.
+    pub fn clear_leader_if(&self, expected: u64) -> bool {
+        let mut membership = self.membership.write().unwrap();
+        if membership.leader_id != expected {
+            return false;
+        }
+        membership.leader_id = Self::DEFAULT_LEADER_ID;
+        true
     }
 
     fn change_leader_if_current(&self, peer: &NodeAddr) {
@@ -454,7 +468,86 @@ impl ClusterConnector {
     where
         E: ErrorExt + From<IOError> + From<CommonError>,
     {
+        self.rpc_with_peer(msg).await.map(|(rep, _peer)| rep)
+    }
+
+    /// [`Self::rpc`] that also reports which peer answered.
+    ///
+    /// Callers that cache what a peer told them (for example the client-master
+    /// compatibility contract) need the answering peer rather than the mutable
+    /// leader hint, because the hint may already point elsewhere by the time
+    /// the response arrives.
+    pub async fn rpc_with_peer<E>(&self, msg: Message) -> Result<(Message, u64), E>
+    where
+        E: ErrorExt + From<IOError> + From<CommonError>,
+    {
+        self.rpc_with_peer_within_inner(msg, None).await
+    }
+
+    /// [`Self::rpc_with_peer`] bounded by a budget the caller supplies.
+    ///
+    /// The retry budget belongs to the connector, not to the request that has
+    /// to fit into a larger operation: a caller that is only allowed a fraction
+    /// of it (a leader probe or a handshake inside a resize with a shared
+    /// deadline) passes what is left here, so every attempt and every polling
+    /// round stays inside it. Expiry still closes and evicts the connection
+    /// instead of dropping the future, so no attempt is left unanswered in the
+    /// call map.
+    pub async fn rpc_with_peer_within<E>(
+        &self,
+        msg: Message,
+        budget: Duration,
+    ) -> Result<(Message, u64), E>
+    where
+        E: ErrorExt + From<IOError> + From<CommonError>,
+    {
+        self.rpc_with_peer_within_inner(msg, Some(budget)).await
+    }
+
+    pub async fn rpc_within<E>(&self, msg: Message, budget: Duration) -> Result<Message, E>
+    where
+        E: ErrorExt + From<IOError> + From<CommonError>,
+    {
+        self.rpc_with_peer_within(msg, budget)
+            .await
+            .map(|(rep, _peer)| rep)
+    }
+
+    /// What is left of both the retry budget and the caller's deadline.
+    ///
+    /// `no_retry_budget` means the configured budget is zero, not that the call
+    /// has no time: the first round still runs, bounded by the RPC timeout (and
+    /// by the caller's deadline when it gave one). Without that case a fresh
+    /// connector, which caches no leader, would fail its very first handshake.
+    fn call_remaining(
+        policy: &TimeBondedRetry,
+        deadline: Option<Instant>,
+        no_retry_budget: bool,
+    ) -> Duration {
+        let mut left = if no_retry_budget {
+            Duration::MAX
+        } else {
+            policy.remaining()
+        };
+        if let Some(deadline) = deadline {
+            // The caller's deadline is absolute and therefore shrinks across
+            // attempts; a budget that stayed constant would let every round and
+            // every back-off spend the whole of it again.
+            left = left.min(deadline.saturating_duration_since(Instant::now()));
+        }
+        left
+    }
+
+    async fn rpc_with_peer_within_inner<E>(
+        &self,
+        msg: Message,
+        budget: Option<Duration>,
+    ) -> Result<(Message, u64), E>
+    where
+        E: ErrorExt + From<IOError> + From<CommonError>,
+    {
         let mut last_error: Option<E> = None;
+        let deadline = budget.map(|budget| Instant::now() + budget);
         let msg = msg.into_arc();
 
         // One budget for the whole call. The retry policy is a deadline, not only
@@ -474,7 +567,7 @@ impl ClusterConnector {
                 // of the budget; otherwise a stalled leader would consume the whole
                 // budget and the call would fail without trying any other node.
                 // A zero configured budget keeps the pre-#1815 one-probe behaviour.
-                let remaining = policy.remaining();
+                let remaining = Self::call_remaining(&policy, deadline, no_retry_budget);
                 if !no_retry_budget && remaining.is_zero() {
                     // Budget already spent (e.g. a prior attempt consumed it): do
                     // not issue a zero-timeout probe, which would only report
@@ -482,18 +575,15 @@ impl ClusterConnector {
                     let err = err_msg!("rpc budget exhausted");
                     return Err(IOError::create(err).into());
                 }
-                let mut leader_timeout = self.rpc_timeout;
-                if !no_retry_budget {
-                    leader_timeout = leader_timeout.min(remaining);
-                    if self.peer_snapshot().len() > 1 {
-                        leader_timeout = leader_timeout.min(remaining / 2);
-                    }
+                let mut leader_timeout = self.rpc_timeout.min(remaining);
+                if !no_retry_budget && self.peer_snapshot().len() > 1 {
+                    leader_timeout = leader_timeout.min(remaining / 2);
                 }
                 match self
                     .timeout_rpc_to_peer_with_timeout::<E>(&peer, msg.clone(), leader_timeout)
                     .await
                 {
-                    Ok(v) => return Ok(v),
+                    Ok(v) => return Ok((v, peer.id)),
 
                     Err((false, e)) => {
                         return Err(e);
@@ -522,15 +612,11 @@ impl ClusterConnector {
             // by `rpc_timeout`. A budget spent by an earlier attempt, or a zero
             // `rpc_timeout`, stops the loop instead of issuing a round that can
             // only fail with "deadline has elapsed".
-            let attempt_timeout = if no_retry_budget {
-                self.rpc_timeout
-            } else {
-                let remaining = policy.remaining();
-                if remaining.is_zero() {
-                    break;
-                }
-                self.rpc_timeout.min(remaining)
-            };
+            let remaining = Self::call_remaining(&policy, deadline, no_retry_budget);
+            if !no_retry_budget && remaining.is_zero() {
+                break;
+            }
+            let attempt_timeout = self.rpc_timeout.min(remaining);
             if attempt_timeout.is_zero() {
                 break;
             }
@@ -568,7 +654,7 @@ impl ClusterConnector {
                 match res {
                     Ok(v) => {
                         self.change_leader_if_current(&peer);
-                        return Ok(v);
+                        return Ok((v, peer.id));
                     }
 
                     Err((false, e)) => {
@@ -861,6 +947,143 @@ mod tests {
 
         assert!(response.is_success());
         assert_eq!(connector.leader_id(), Some(1));
+    }
+
+    // With retries disabled the configured budget is zero, which must not mean
+    // "no time at all": a fresh connector caches no leader, so the first handshake
+    // has to reach the cluster in one round bounded by the RPC timeout.
+    #[test]
+    fn a_zero_retry_budget_still_runs_the_first_round() {
+        let server_addr = start_echo_server();
+        let conf = ClientConf {
+            io_threads: 1,
+            worker_threads: 1,
+            rpc_timeout_ms: 1_000,
+            io_retry_max_duration_ms: 0,
+            io_retry_min_sleep_ms: 1,
+            io_retry_max_sleep_ms: 10,
+            ..Default::default()
+        };
+        let connector = ClusterConnector::new(ClientFactory::new(conf));
+        connector
+            .reconcile_nodes(vec![NodeAddr::from_addr(2, server_addr)])
+            .unwrap();
+
+        let request = MessageBuilder::new_rpc(1)
+            .data(DataSlice::from_str("first-round"))
+            .build();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let peer = runtime.block_on(async {
+            connector
+                .rpc_with_peer::<CommonErrorExt>(request)
+                .await
+                .unwrap()
+                .1
+        });
+        assert_eq!(peer, 2);
+    }
+
+    // A caller that has to fit the call into its own deadline (`rpc_within`)
+    // must not be served at the connector's longer retry budget, and the budget
+    // must shrink across rounds instead of being spent again each time.
+    #[test]
+    fn a_caller_budget_bounds_the_whole_call() {
+        let conf = ClientConf {
+            io_threads: 1,
+            worker_threads: 1,
+            conn_retry_max_duration_ms: 100,
+            conn_retry_min_sleep_ms: 1,
+            conn_retry_max_sleep_ms: 10,
+            rpc_timeout_ms: 500,
+            io_retry_max_duration_ms: 5_000,
+            io_retry_min_sleep_ms: 20,
+            io_retry_max_sleep_ms: 50,
+            ..Default::default()
+        };
+        let connector = ClusterConnector::new(ClientFactory::new(conf));
+        // A peer that never answers: only the caller's budget can end the call.
+        connector
+            .reconcile_nodes(vec![peer(1, "127.0.0.1", 0)])
+            .unwrap();
+
+        let request = MessageBuilder::new_rpc(1)
+            .data(DataSlice::from_str("bounded"))
+            .build();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let started = std::time::Instant::now();
+        let result = runtime.block_on(async {
+            connector
+                .rpc_within::<CommonErrorExt>(request, Duration::from_millis(300))
+                .await
+        });
+        assert!(result.is_err(), "an unreachable peer must not answer");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the caller's 300ms budget must end the call, not the 5s retry budget: took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_stale_failure_cannot_clear_a_newer_leader_hint() {
+        let connector = test_connector();
+        connector
+            .reconcile_nodes(vec![peer(1, "m1", 1), peer(2, "m2", 2)])
+            .unwrap();
+        connector.change_leader(1);
+
+        // A request that failed against peer 1 must not discard a hint that a
+        // concurrent request has already replaced with a healthy peer.
+        connector.change_leader(2);
+        assert!(!connector.clear_leader_if(1));
+        assert_eq!(connector.leader_id(), Some(2));
+
+        // The current hint is cleared by its own failure.
+        assert!(connector.clear_leader_if(2));
+        assert_eq!(connector.leader_id(), None);
+        assert!(!connector.clear_leader_if(2));
+    }
+
+    #[test]
+    fn rpc_reports_the_peer_that_answered_on_both_routes() {
+        let server_addr = start_echo_server();
+        let conf = ClientConf {
+            io_threads: 1,
+            worker_threads: 1,
+            rpc_timeout_ms: 1_000,
+            io_retry_max_duration_ms: 2_000,
+            io_retry_min_sleep_ms: 1,
+            io_retry_max_sleep_ms: 10,
+            ..Default::default()
+        };
+        let connector = ClusterConnector::new(ClientFactory::new(conf));
+        connector
+            .reconcile_nodes(vec![NodeAddr::from_addr(2, server_addr)])
+            .unwrap();
+
+        let request = || {
+            MessageBuilder::new_rpc(1)
+                .data(DataSlice::from_str("who-answered"))
+                .build()
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            // No cached hint: the polling round reaches the peer, and the answer
+            // names it instead of the (empty) hint captured before the send.
+            let (_, peer_id) = connector
+                .rpc_with_peer::<CommonErrorExt>(request())
+                .await
+                .unwrap();
+            assert_eq!(peer_id, 2);
+            assert_eq!(connector.leader_id(), Some(2));
+
+            // A cached hint must report the same peer.
+            let (_, peer_id) = connector
+                .rpc_with_peer::<CommonErrorExt>(request())
+                .await
+                .unwrap();
+            assert_eq!(peer_id, 2);
+        });
     }
 
     #[test]

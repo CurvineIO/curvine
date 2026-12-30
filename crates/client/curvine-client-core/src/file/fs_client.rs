@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::file::{FsContext, MasterHandshake, SessionMutationGuard};
+use crate::file::{FsContext, MasterContract, MasterHandshake, SessionMutationGuard};
 use bytes::BytesMut;
 use curvine_config::{ClientConf, ClusterConf, UfsConf, UfsConfBuilder};
 use curvine_core_error::err_box;
@@ -26,7 +26,7 @@ use curvine_proto::*;
 use curvine_rpc::client::ClusterConnector;
 use curvine_rpc::message::{BoxMessage, Message, MessageBuilder, FOLLOWER_READ_SEQ_ID};
 use curvine_runtime::runtime::RpcRuntime;
-use log::warn;
+use log::{debug, warn};
 use prost::Message as PMessage;
 use std::collections::{HashMap, LinkedList};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -53,6 +53,10 @@ struct CompleteFileOptions {
 // fall back to pinning the full namespace for one sticky window.
 const MAX_ENCODED_MUTATION_PATHS: usize = 1_024;
 const MAX_ENCODED_MUTATION_PATH_BYTES: usize = 4 * 1_024;
+
+/// Leader rounds for a release-carrying resize. A second round only happens
+/// after leadership moved; beyond that the caller takes the legacy path.
+const RELEASE_LEADER_ATTEMPTS: usize = 2;
 
 /// Whether the master applied exactly the requested bind view. An N-1 master
 /// ignores `bind_sub_path`, so the re-read record is the only way to catch it.
@@ -266,6 +270,22 @@ impl FsClient {
         self.conf().client.alloc_first_block_on_create && self.context.exclude_workers().is_empty()
     }
 
+    /// Whether this open should ask the master to pre-allocate the first block.
+    ///
+    /// The block can only be given back if its release id can be tracked: an id
+    /// the session cannot record is lost with a cancelled writer, and the
+    /// untouched block would be extended into a hole by the next sparse resize.
+    /// Without a pre-allocated block there is nothing to lose, so a write skips
+    /// that optimisation while the registry is full instead of taking the block
+    /// without a way to return it.
+    fn pre_alloc_first_block(&self, alloc_first_block: bool, flags: OpenFlags) -> bool {
+        alloc_first_block
+            && self.can_alloc_first_block()
+            && !flags.read_only()
+            && (flags.create() || flags.truncate())
+            && self.context.has_release_capacity()
+    }
+
     async fn create_file0(
         &self,
         path: &Path,
@@ -314,10 +334,7 @@ impl FsClient {
         flags: OpenFlags,
         alloc_first_block: bool,
     ) -> FsResult<(FileBlocks, Option<LocatedBlock>)> {
-        let alloc = alloc_first_block
-            && self.can_alloc_first_block()
-            && !flags.read_only()
-            && (flags.create() || flags.truncate());
+        let alloc = self.pre_alloc_first_block(alloc_first_block, flags);
         self.open_file0(path, opts, flags, alloc).await
     }
 
@@ -330,11 +347,26 @@ impl FsClient {
     ) -> FsResult<(FileBlocks, Option<LocatedBlock>)> {
         // Any non-read-only access mode or status bit could create or mutate
         // metadata. Treat unknown flag bits conservatively as a write too.
-        let _mutation_guard = if flags.bits() != OpenFlags::RDONLY.bits() {
+        let writable = flags.bits() != OpenFlags::RDONLY.bits();
+        let _mutation_guard = if writable {
             self.mutation_guard([path])
         } else {
             None
         };
+
+        if writable && !flags.read_only() {
+            // Every open the master treats as writable hands the file's blocks
+            // to the opener, after which a release of an untouched pre-allocated
+            // tail is no longer allowed. Spending what this session still owes
+            // here covers every such open, including the ones that do not go
+            // through `open_for_write`.
+            //
+            // The access mode decides, not the presence of status bits: a
+            // request such as `O_RDONLY | O_APPEND` is still read-only in the
+            // master, so settling there would issue a mutating flush on a read
+            // (and fail through a read-only bind view).
+            self.settle_orphan_release(path).await?;
+        }
         let header = OpenFileRequest {
             path: path.encode(),
             opts: ProtoUtils::create_opts_to_pb(opts, self.context.clone_client_name()),
@@ -920,6 +952,35 @@ impl FsClient {
         self.rpc(RpcCode::GetCvMetadataSnapshotPage, header).await
     }
 
+    /// [`Self::get_filesystem_info`] bounded by `deadline`.
+    ///
+    /// The handshake inside a resize has to fit into that request's budget, so
+    /// the deadline reaches the connector instead of being enforced by dropping
+    /// the future.
+    async fn get_filesystem_info_until(&self, deadline: Instant) -> FsResult<FilesystemInfo> {
+        let (header, mut guard) = self.get_filesystem_info_request();
+        let (bytes, responder) = self
+            .raw_rpc_bytes_with_peer_until(RpcCode::GetFilesystemInfo, header, deadline)
+            .await?;
+        guard.commit();
+        let rep = GetFilesystemInfoResponse::decode(bytes.as_ref())
+            .map_err(|err| FsError::common(format!("decode filesystem info: {err}")))?;
+        self.context.set_master_contract(MasterContract::new(
+            Some(responder),
+            MasterHandshake::from_response(&rep),
+        ));
+        let info = ProtoUtils::filesystem_info_from_pb(rep);
+        self.context.set_live_workers(&info.live_workers);
+        Ok(info)
+    }
+
+    /// [`Self::handshake`] bounded by `deadline`.
+    async fn handshake_until(&self, deadline: Instant) -> FsResult<MasterHandshake> {
+        let _ = self.get_filesystem_info_until(deadline).await?;
+        self.context.mark_handshake_started();
+        Ok(self.master_handshake())
+    }
+
     pub async fn get_filesystem_info(&self) -> FsResult<FilesystemInfo> {
         // Attach this client's component_info only on the first
         // GetFilesystemInfo per session (the handshake). GetFilesystemInfo
@@ -928,16 +989,21 @@ impl FsClient {
         // cached on every call. Legacy masters skip the unknown field and
         // legacy clients omit it entirely.
         let (header, mut guard) = self.get_filesystem_info_request();
-        let rep: GetFilesystemInfoResponse =
-            self.raw_rpc(RpcCode::GetFilesystemInfo, header).await?;
+        let (rep, responder): (GetFilesystemInfoResponse, u64) = self
+            .raw_rpc_with_peer(RpcCode::GetFilesystemInfo, header)
+            .await?;
         // The report reached the master: keep the one-time claim. On error or
         // cancellation the guard's drop resets it so a later call can report.
         guard.commit();
-        // Cache the master's advertised version / protocol / capabilities; a
-        // master without a compatibility contract is recorded as legacy and
-        // never rejected.
-        self.context
-            .set_master_handshake(MasterHandshake::from_response(&rep));
+        // Cache the master's advertised version / protocol / capabilities
+        // against the peer that answered, not the mutable leader hint: a
+        // delayed reply from a previous leader must not be attributed to the
+        // one the client is about to talk to. A master without a compatibility
+        // contract is recorded as legacy and never rejected.
+        self.context.set_master_contract(MasterContract::new(
+            Some(responder),
+            MasterHandshake::from_response(&rep),
+        ));
         let info = ProtoUtils::filesystem_info_from_pb(rep);
         // Cache the live-worker versions for the T10 client-side worker
         // pre-check before data connections are opened.
@@ -994,8 +1060,8 @@ impl FsClient {
 
     pub async fn get_filesystem_info_bytes(&self) -> FsResult<BytesMut> {
         let (header, mut guard) = self.get_filesystem_info_request();
-        let bytes = self
-            .raw_rpc_bytes(RpcCode::GetFilesystemInfo, header)
+        let (bytes, responder) = self
+            .raw_rpc_bytes_with_peer(RpcCode::GetFilesystemInfo, header)
             .await?;
         guard.commit();
         // Decode the response so bytes-only callers (e.g. SDK paths) also
@@ -1003,8 +1069,10 @@ impl FsClient {
         // default legacy handshake. Best-effort: the raw bytes are returned
         // regardless.
         if let Ok(rep) = GetFilesystemInfoResponse::decode(bytes.as_ref()) {
-            self.context
-                .set_master_handshake(MasterHandshake::from_response(&rep));
+            self.context.set_master_contract(MasterContract::new(
+                Some(responder),
+                MasterHandshake::from_response(&rep),
+            ));
             // Cache the live-worker versions for the T10 client-side worker
             // pre-check before data connections are opened.
             let info = ProtoUtils::filesystem_info_from_pb(rep);
@@ -1230,6 +1298,85 @@ impl FsClient {
         Ok(ProtoUtils::file_status_from_pb(rep_header.file_status))
     }
 
+    /// Apply a release a cancelled writer of this session left behind.
+    ///
+    /// The id is kept in the session so an aborted buffer task cannot lose it
+    /// (see [`FsContext::record_orphan_release`]), and a writable open is where
+    /// it has to be spent: afterwards the master treats the file's blocks as
+    /// handed to the opener and refuses to release them, so the untouched tail
+    /// would be extended into a hole no worker ever wrote.
+    ///
+    /// The session keys the obligation by inode, so the path has to be resolved
+    /// to find it — but only while the session owes something, which the cheap
+    /// `has_orphan_releases` check keeps off the normal path. Resolving also
+    /// keeps the record attached to the *file*: a hard link or bind-view alias
+    /// opened instead reaches the same inode. The release itself rides on a
+    /// flush: `CompleteFile` carries it in every master version, and `len` never
+    /// shrinks the file, so passing zero leaves the length alone.
+    async fn settle_orphan_release(&self, path: &Path) -> FsResult<()> {
+        if !self.context.has_orphan_releases() && !self.context.has_release_repairs() {
+            return Ok(());
+        }
+
+        let inode = match self.file_status(path).await {
+            Ok(status) => status.id,
+            // Nothing to settle for a path that does not exist yet (a create)
+            // or no longer exists (deleted elsewhere while the obligation was
+            // recorded): the open's own flags decide what happens next, and a
+            // record for a vanished file is aged out of the session registry.
+            Err(FsError::FileNotFound(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+
+        // A file whose release was answered by a master that ignored it may hold
+        // a block extended in place. Verify before writing again: opening
+        // normally would hand the hole to the writer as if it were data, and
+        // settling the release first would erase the only trace of it.
+        if let Some(block_id) = self.context.release_repair_for(inode) {
+            let blocks = self.get_block_locations(path).await?;
+            let extended = blocks
+                .block_locs
+                .iter()
+                .any(|block| block.block.id == block_id && block.block.len > 0);
+            if extended {
+                return Err(FsError::common(format!(
+                    "{} needs repair: block {} was extended in place by a master that ignored \
+                     the release, so it reads as zeros no worker wrote",
+                    path.path(),
+                    block_id
+                )));
+            }
+            self.context.clear_release_repair(inode, block_id);
+        }
+
+        // One file can owe more than one release: an overwrite that truncated
+        // it keeps its inode, so an older handle may still have a block to give
+        // back while a newer one already pre-allocated the replacement.
+        for block_id in self.context.orphan_releases_for(inode) {
+            match self
+                .flush_file_by_id(path, inode, 0, Vec::new(), Some(block_id))
+                .await
+            {
+                // Cleared only after the answer: a settlement that was cancelled
+                // has to be retried by the next open, and one that already
+                // applied the release makes this a no-op. Only this id is
+                // dropped, so an answer to a stale request cannot clear a newer
+                // obligation for the same file.
+                Ok(()) => self.context.clear_orphan_release(inode, block_id),
+                // The file was removed or replaced between the lookup and the
+                // flush: its blocks are gone with it, so every obligation for it
+                // is over. Reporting the error would leave the records behind
+                // and fail every later writable open of this path.
+                Err(FsError::FileNotFound(_)) => {
+                    self.context.forget_orphan_release(inode);
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
     pub async fn resize(&self, path: &Path, alloc_opts: FileAllocOpts) -> FsResult<FileBlocks> {
         self.resize0(path, None, alloc_opts).await
     }
@@ -1243,6 +1390,269 @@ impl FsClient {
         self.resize0(path, Some(inode_id), alloc_opts).await
     }
 
+    /// `resize_by_id` that also drops `release_block_id`, a block that was
+    /// pre-allocated at create time and never written.
+    ///
+    /// Carrying the release on the resize request keeps a sparse extend from
+    /// paying a separate CompleteFile that exists only to release the block.
+    /// That is only safe on a master that drops the block *instead of*
+    /// extending it: an older master ignores the field and extends the
+    /// untouched block into a hole no worker ever wrote. The request is
+    /// therefore sent to the current leader only after that leader confirmed
+    /// [`CAP_RESIZE_RELEASE_BLOCK`] for this exact send, and `Ok(None)` tells
+    /// the caller to take the legacy flush path instead.
+    pub async fn resize_by_id_release(
+        &self,
+        path: &Path,
+        inode_id: i64,
+        alloc_opts: FileAllocOpts,
+        release_block_id: i64,
+    ) -> FsResult<Option<FileBlocks>> {
+        let _mutation_guard = self.mutation_guard([path]);
+        let req = FileResizeRequest {
+            path: path.encode(),
+            opts: ProtoUtils::file_alloc_opts_to_pb(alloc_opts),
+            inode_id: Some(inode_id),
+            release_block_id: Some(release_block_id),
+        };
+
+        // One deadline for the whole request, drawn from the configured
+        // metadata retry budget (`client.rpc_retry_max_duration_ms`, carried to
+        // the RPC layer as `io_retry_max_duration_ms`): the leader
+        // confirmation, the send, and the second round after a leader change
+        // all share it. A zero budget means retries are disabled, so the
+        // request keeps the previous single attempt bound by the RPC timeout.
+        let retry_budget = Duration::from_millis(self.connector.conf().io_retry_max_duration_ms);
+        let split_attempts = !retry_budget.is_zero();
+        let budget = if split_attempts {
+            retry_budget
+        } else {
+            self.connector.rpc_timeout()
+        };
+        let deadline = Instant::now() + budget;
+        // An attempt that already left the client makes the outcome ambiguous:
+        // it may have been applied before leadership moved, so the caller must
+        // not fall back to the legacy flush on top of it.
+        let mut last_error: Option<FsError> = None;
+        for attempt in 0..RELEASE_LEADER_ATTEMPTS {
+            let attempt_deadline = self.release_attempt_deadline(deadline, attempt, split_attempts);
+            let leader = match self.release_capable_leader(attempt_deadline).await {
+                Some(leader) => leader,
+                None => return Self::release_outcome(last_error),
+            };
+            let msg = MessageBuilder::new_rpc(RpcCode::ResizeFile)
+                .proto_header(req.clone())
+                .build();
+            match self
+                .send_to_peer_until(leader, msg.into_arc(), attempt_deadline)
+                .await
+            {
+                Ok(msg) => {
+                    let rep: FileResizeResponse = msg.parse_header()?;
+                    let blocks = ProtoUtils::file_blocks_from_pb(rep.file_blocks);
+                    // An answer without the echo came from a master that ignores
+                    // the field, so it extended the untouched block instead of
+                    // dropping it. Mark the file before failing: this write stops
+                    // here, and a later open has to verify the block before it
+                    // writes again.
+                    if let Some(block_id) =
+                        Self::release_repair_block(rep.release_applied, release_block_id, &blocks)
+                    {
+                        self.context.mark_release_repair(inode_id, block_id);
+                    }
+                    Self::check_release_report(rep.release_applied, release_block_id)?;
+                    Self::check_kept_after_ambiguous(
+                        rep.release_applied,
+                        release_block_id,
+                        last_error.is_some(),
+                        blocks
+                            .block_locs
+                            .iter()
+                            .any(|block| block.block.id == release_block_id),
+                    )?;
+                    return Ok(Some(blocks));
+                }
+                // A leader refusal or transport failure is not retried on an
+                // unconfirmed peer: the capability above belongs to `leader`.
+                Err((false, error)) => return Err(error),
+                Err((true, error)) => {
+                    // The peer may have been demoted without telling the
+                    // client: a hint that still points here would fail every
+                    // later sparse write without ever discovering the
+                    // replacement. Clearing it is a compare-and-clear, so a
+                    // concurrent request that already found a healthy leader
+                    // keeps it and this late failure does not cost the cluster
+                    // another round of probes.
+                    self.context.connector.clear_leader_if(leader);
+                    if !split_attempts {
+                        // Retries are disabled, so there is no second round to
+                        // fund: report the send's own error instead of spending
+                        // another attempt on a fresh leader.
+                        return Err(error);
+                    }
+                    debug!("resize with release to leader {leader} failed: {error}");
+                    last_error = Some(error);
+                }
+            }
+        }
+
+        Self::release_outcome(last_error)
+    }
+
+    /// No confirmed leader is left. An unsent request falls back to the legacy
+    /// path; an ambiguous attempt is reported as its own error.
+    fn release_outcome(last_error: Option<FsError>) -> FsResult<Option<FileBlocks>> {
+        match last_error {
+            Some(error) => Err(error),
+            None => Ok(None),
+        }
+    }
+
+    /// The block a release reply left unaccounted for, when the file may now
+    /// hold an extension nobody wrote.
+    ///
+    /// `None` when the reply echoed the outcome — including a deliberate "kept"
+    /// — and the block id when the answer carries no echo and the block is still
+    /// listed with a length: that is a master which ignored the release and
+    /// extended the untouched tail in place.
+    fn release_repair_block(
+        applied: Option<bool>,
+        release_block_id: i64,
+        blocks: &FileBlocks,
+    ) -> Option<i64> {
+        if applied.is_some() {
+            return None;
+        }
+        blocks
+            .block_locs
+            .iter()
+            .any(|block| block.block.id == release_block_id && block.block.len > 0)
+            .then_some(release_block_id)
+    }
+
+    /// Reject a "kept" release that answers an attempt whose own answer was
+    /// lost.
+    ///
+    /// On a first attempt "kept" is expected: another writer owns the block, or
+    /// it already holds data. After an ambiguous attempt it is only harmless
+    /// when the block is gone from the answer, because then that attempt did
+    /// apply the release and this one merely found the block already absent. If
+    /// the block is still listed, the earlier attempt may have reached a master
+    /// that ignores `release_block_id` and extended the untouched block in
+    /// place: non-empty without any worker data behind it, so reporting success
+    /// would accept a hole nobody wrote.
+    fn check_kept_after_ambiguous(
+        applied: Option<bool>,
+        release_block_id: i64,
+        ambiguous: bool,
+        still_listed: bool,
+    ) -> FsResult<()> {
+        if ambiguous && applied == Some(false) && still_listed {
+            return Err(FsError::common(format!(
+                "the master kept block {release_block_id} after an attempt whose answer was \
+                 lost; the block may have been extended in place without data on any worker, \
+                 so the file must be checked"
+            )));
+        }
+
+        Ok(())
+    }
+
+    /// Reject a release-carrying resize whose response does not report what
+    /// happened to the released block.
+    ///
+    /// A leader that ignores `release_block_id` extends the untouched block
+    /// into a hole no worker ever wrote, so an unanswered release must never be
+    /// treated as applied: the caller keeps it pending and the write fails
+    /// instead of leaving silent zeros in the file. A leader that did apply, or
+    /// deliberately kept, the block reports it either way.
+    fn check_release_report(applied: Option<bool>, release_block_id: i64) -> FsResult<()> {
+        match applied {
+            Some(_) => Ok(()),
+            None => Err(FsError::common(format!(
+                "the master did not report the release of block {release_block_id} on the \
+                 resize request; it may run a version that ignores the field, so the file \
+                 may hold a block no worker ever wrote"
+            ))),
+        }
+    }
+
+    /// Time this attempt may take.
+    ///
+    /// While another round could still try a different peer, an attempt gets
+    /// half of what is left: a peer that stops answering would otherwise
+    /// consume the whole budget and leave the second round no time to discover
+    /// a healthy replacement. With retries disabled (`split_attempts == false`)
+    /// there is no second round, so the attempt gets the whole RPC timeout a
+    /// plain connector call would get.
+    fn release_attempt_deadline(
+        &self,
+        deadline: Instant,
+        attempt: usize,
+        split_attempts: bool,
+    ) -> Instant {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let attempts_left = RELEASE_LEADER_ATTEMPTS - attempt;
+        let share = if split_attempts
+            && attempts_left > 1
+            && self.context.connector.peer_snapshot().len() > 1
+        {
+            remaining / 2
+        } else {
+            remaining
+        };
+        // A retry budget larger than one RPC timeout must not stretch a single
+        // exchange: handshake and resize each answer within the timeout the
+        // connector uses, which is what an unarmed request would have waited.
+        Instant::now() + share.min(self.context.connector.rpc_timeout())
+    }
+
+    /// The peer that confirmed [`CAP_RESIZE_RELEASE_BLOCK`] for itself, which
+    /// is the destination the release may be sent to.
+    ///
+    /// The contract is re-read after a leader change, because a capability
+    /// cached from the previous leader says nothing about this one; a leader
+    /// that reported no capability keeps the legacy path for the session
+    /// instead of re-asking on every resize.
+    async fn release_capable_leader(&self, deadline: Instant) -> Option<u64> {
+        let leader = self.ensure_leader_until(deadline).await.ok()?;
+        let contract = self.context.master_contract();
+        if contract.responder() == Some(leader) {
+            // This leader already reported its contract, so do not re-ask on
+            // every resize.
+            return Self::release_confirmed_for(&contract, Some(leader)).then_some(leader);
+        }
+
+        // Leadership moved since the handshake: ask the new leader for its
+        // contract before assuming it drops the block on the resize, bounded by
+        // what this request has left.
+        if deadline.saturating_duration_since(Instant::now()).is_zero() {
+            return None;
+        }
+        // Bounded by the remaining budget, and inside the connector so an
+        // expiry evicts the connection instead of dropping an unanswered
+        // attempt into the call map.
+        self.handshake_until(deadline).await.ok()?;
+
+        // The destination after the handshake, not the one before it: the
+        // handshake itself may have moved leadership, and only the peer whose
+        // contract was just read may receive the release.
+        let contract = self.context.master_contract();
+        let confirmed = contract.responder()?;
+        Self::release_confirmed_for(&contract, Some(confirmed)).then_some(confirmed)
+    }
+
+    /// Whether `leader` confirmed [`CAP_RESIZE_RELEASE_BLOCK`] in `contract`.
+    ///
+    /// The capability is only trusted together with the peer that reported it:
+    /// a contract learned from a previous leader, or a delayed reply from one,
+    /// says nothing about the leader the request is about to reach.
+    fn release_confirmed_for(contract: &MasterContract, leader: Option<u64>) -> bool {
+        leader.is_some()
+            && contract.responder() == leader
+            && contract.has_capability(CAP_RESIZE_RELEASE_BLOCK)
+    }
+
     async fn resize0(
         &self,
         path: &Path,
@@ -1254,6 +1664,7 @@ impl FsClient {
             path: path.encode(),
             opts: ProtoUtils::file_alloc_opts_to_pb(alloc_opts),
             inode_id,
+            release_block_id: None,
         };
 
         let rep: FileResizeResponse = self.rpc(RpcCode::ResizeFile, req).await?;
@@ -1408,16 +1819,54 @@ impl FsClient {
             .await
     }
 
-    /// Raw bytes master RPC without the lazy handshake guard; see
-    /// [`Self::raw_rpc`].
-    async fn raw_rpc_bytes(&self, code: RpcCode, header: impl PMessage) -> FsResult<BytesMut> {
+    /// [`Self::raw_rpc`] that also reports which peer answered, so callers can
+    /// cache what they learned against the peer that actually reported it.
+    async fn raw_rpc_with_peer<T, R>(&self, code: RpcCode, header: T) -> FsResult<(R, u64)>
+    where
+        T: PMessage + Default,
+        R: PMessage + Default,
+    {
         let msg = MessageBuilder::new_rpc(code).proto_header(header).build();
+        let (msg, peer) = self.connector.rpc_with_peer::<FsError>(msg).await?;
+        let rep = msg.parse_header().map_err(FsError::from)?;
+        Ok((rep, peer))
+    }
 
-        let msg = self.connector.rpc::<FsError>(msg).await?;
-        match msg.header {
-            None => Ok(BytesMut::new()),
-            Some(v) => Ok(v),
-        }
+    /// Raw bytes master RPC that also reports which peer answered; see
+    /// [`Self::raw_rpc_with_peer`].
+    async fn raw_rpc_bytes_with_peer(
+        &self,
+        code: RpcCode,
+        header: impl PMessage,
+    ) -> FsResult<(BytesMut, u64)> {
+        let msg = MessageBuilder::new_rpc(code).proto_header(header).build();
+        let (msg, peer) = self.connector.rpc_with_peer::<FsError>(msg).await?;
+        Self::decode_raw_peer_reply(msg, peer)
+    }
+
+    async fn raw_rpc_bytes_with_peer_until(
+        &self,
+        code: RpcCode,
+        header: impl PMessage,
+        deadline: Instant,
+    ) -> FsResult<(BytesMut, u64)> {
+        let msg = MessageBuilder::new_rpc(code).proto_header(header).build();
+        let (msg, peer) = self
+            .connector
+            .rpc_with_peer_within::<FsError>(
+                msg,
+                deadline.saturating_duration_since(Instant::now()),
+            )
+            .await?;
+        Self::decode_raw_peer_reply(msg, peer)
+    }
+
+    fn decode_raw_peer_reply(msg: Message, peer: u64) -> FsResult<(BytesMut, u64)> {
+        let bytes = match msg.header {
+            None => BytesMut::new(),
+            Some(v) => v,
+        };
+        Ok((bytes, peer))
     }
 
     /// Route requests through a follower only when the session opted in and
@@ -1538,8 +1987,7 @@ impl FsClient {
     /// GetFilesystemInfo is excluded from follower routing and is the
     /// leader-only probe used to establish or refresh the cached leader hint.
     async fn probe_leader_until(&self, deadline: Instant) -> FsResult<u64> {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        if deadline.saturating_duration_since(Instant::now()).is_zero() {
             return Err(FsError::common(
                 "metadata RPC deadline expired before leader discovery",
             ));
@@ -1548,9 +1996,15 @@ impl FsClient {
         let probe = MessageBuilder::new_rpc(RpcCode::GetFilesystemInfo)
             .proto_header(GetFilesystemInfoRequest::default())
             .build();
-        tokio::time::timeout(remaining, self.connector.rpc::<FsError>(probe))
-            .await
-            .map_err(FsError::from)??;
+        // Bounded by the caller's deadline, and inside the connector so an
+        // expiry closes and evicts the connection; cancelling the future here
+        // would leave its callback in the call map with no reply and no
+        // teardown. Without the deadline the probe would spend the connector's
+        // whole retry budget and eat the rounds the caller reserved for a
+        // replacement leader.
+        self.connector
+            .rpc_within::<FsError>(probe, deadline.saturating_duration_since(Instant::now()))
+            .await?;
         self.context
             .connector
             .leader_id()
@@ -1608,15 +2062,15 @@ impl FsClient {
                 FsError::common("metadata RPC deadline expired before peer send"),
             ));
         }
-        match tokio::time::timeout(
-            remaining,
-            self.context.connector.timeout_rpc::<FsError>(peer_id, msg),
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(error) => Err((true, FsError::from(error))),
-        }
+        // The deadline is enforced inside the connector, not by an outer
+        // `tokio::time::timeout`: cancelling the exchange would skip the
+        // connection-close path and leave the pooled connection holding a
+        // callback for every timed-out request until a reply or the next
+        // teardown.
+        self.context
+            .connector
+            .timeout_rpc_with_timeout::<FsError>(peer_id, msg, remaining)
+            .await
     }
 
     /// Run the client-master handshake once per session before the first
@@ -1702,6 +2156,7 @@ fn follower_read_message(msg: &Message) -> Option<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file::fs_context::ORPHAN_RELEASE_CAPACITY;
     use curvine_config::ClusterConf;
     use curvine_core_error::CommonErrorExt;
     use curvine_net::net::{ConnState, InetAddr, NetUtils, NodeAddr};
@@ -1948,6 +2403,223 @@ mod tests {
 
         let legacy = LegacyGetFilesystemInfoRequest::decode(encoded.as_slice()).unwrap();
         assert_eq!(legacy, LegacyGetFilesystemInfoRequest {});
+    }
+
+    fn capable_handshake() -> MasterHandshake {
+        MasterHandshake::from_response(&GetFilesystemInfoResponse {
+            compatibility: Some(curvine_proto::ServerCompatibilityInfoProto {
+                server: curvine_proto::ComponentInfoProto {
+                    component: Some("master".to_string()),
+                    capabilities: vec![CAP_RESIZE_RELEASE_BLOCK.to_string()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn a_confirmed_release_capability_only_counts_for_the_peer_that_reported_it() {
+        let capable = capable_handshake();
+        assert!(!capable.is_legacy());
+
+        // The leader that answered confirmed the capability for itself.
+        let confirmed = MasterContract::new(Some(1), capable.clone());
+        assert!(FsClient::release_confirmed_for(&confirmed, Some(1)));
+
+        // A contract cached from another peer (a delayed reply from a previous
+        // leader, or a leader that moved) must not be credited to the peer the
+        // next resize reaches.
+        let stale = MasterContract::new(Some(2), capable.clone());
+        assert!(!FsClient::release_confirmed_for(&stale, Some(1)));
+
+        // A peer without the capability, or one that never answered, confirms
+        // nothing.
+        let legacy = MasterContract::new(Some(1), MasterHandshake::legacy());
+        assert!(!FsClient::release_confirmed_for(&legacy, Some(1)));
+        let unanswered = MasterContract::new(None, capable);
+        assert!(!FsClient::release_confirmed_for(&unanswered, Some(1)));
+        assert!(!FsClient::release_confirmed_for(
+            &MasterContract::default(),
+            None
+        ));
+    }
+
+    #[test]
+    fn the_handshake_contract_is_published_against_its_responder() {
+        let context = mutation_test_context(false);
+        assert_eq!(context.master_contract().responder(), None);
+        assert!(context.master_contract().handshake().is_legacy());
+
+        context.set_master_contract(MasterContract::new(Some(7), capable_handshake()));
+        let snapshot = context.master_contract();
+        assert_eq!(snapshot.responder(), Some(7));
+        assert!(snapshot.has_capability(CAP_RESIZE_RELEASE_BLOCK));
+
+        // The pairing is one value: a later contract replaces both halves, so a
+        // reader never sees one peer's identity with another's capability.
+        context.set_master_contract(MasterContract::new(Some(8), MasterHandshake::legacy()));
+        let snapshot = context.master_contract();
+        assert_eq!(snapshot.responder(), Some(8));
+        assert!(!snapshot.has_capability(CAP_RESIZE_RELEASE_BLOCK));
+    }
+
+    #[test]
+    fn a_release_outcome_must_be_reported_and_may_say_kept() {
+        // No outcome means the master ignored the field: the resize must fail
+        // rather than count a release that never happened.
+        assert!(FsClient::check_release_report(None, 11).is_err());
+        // Applied, or deliberately kept (the block holds data or another writer
+        // owns it): both are answered outcomes.
+        assert!(FsClient::check_release_report(Some(true), 11).is_ok());
+        assert!(FsClient::check_release_report(Some(false), 11).is_ok());
+    }
+
+    #[test]
+    fn an_unaccounted_release_marks_the_file_for_repair() {
+        let block = |len: i64| {
+            let mut located = LocatedBlock::new(
+                ExtendedBlock::new(11, len, StorageType::Disk, FileType::File),
+                Vec::new(),
+            );
+            located.block.len = len;
+            located
+        };
+        let listed = |block_len: i64| {
+            FileBlocks::new(
+                FileStatus {
+                    id: 5,
+                    ..Default::default()
+                },
+                vec![block(block_len)],
+            )
+        };
+
+        // Echoed either way: the master accounted for the block, so nothing is
+        // left to repair.
+        assert_eq!(
+            FsClient::release_repair_block(Some(true), 11, &listed(0)),
+            None
+        );
+        assert_eq!(
+            FsClient::release_repair_block(Some(false), 11, &listed(64)),
+            None
+        );
+
+        // No echo and the block is still listed with a length: a master that
+        // ignored the release extended the untouched tail in place.
+        assert_eq!(
+            FsClient::release_repair_block(None, 11, &listed(64)),
+            Some(11)
+        );
+        // No echo but the block is gone, or still empty: nothing was extended.
+        assert_eq!(
+            FsClient::release_repair_block(None, 11, &FileBlocks::default()),
+            None
+        );
+        assert_eq!(FsClient::release_repair_block(None, 11, &listed(0)), None);
+    }
+
+    #[test]
+    fn a_release_repair_marker_survives_matching_and_mismatched_clears() {
+        let context = mutation_test_context(false);
+        assert!(!context.has_release_repairs());
+
+        context.mark_release_repair(5, 11);
+        assert!(context.has_release_repairs());
+        assert_eq!(context.release_repair_for(5), Some(11));
+        assert_eq!(context.release_repair_for(6), None);
+
+        // One marker per file is enough, and a stale observation of another
+        // block must not clear it: only seeing this block gone does.
+        context.mark_release_repair(5, 12);
+        assert_eq!(
+            context.release_repair_for(5),
+            Some(11),
+            "the block that was extended in place is the one to verify"
+        );
+        context.clear_release_repair(5, 12);
+        assert_eq!(context.release_repair_for(5), Some(11));
+        context.clear_release_repair(5, 11);
+        assert_eq!(context.release_repair_for(5), None);
+        assert!(!context.has_release_repairs());
+    }
+
+    #[test]
+    fn a_kept_release_only_counts_after_an_ambiguous_attempt() {
+        // First attempt: "kept" is a deliberate answer (another writer owns the
+        // block), and "applied" is the normal success.
+        assert!(FsClient::check_kept_after_ambiguous(Some(false), 11, false, true).is_ok());
+        assert!(FsClient::check_kept_after_ambiguous(Some(true), 11, false, false).is_ok());
+
+        // After an attempt whose answer was lost, "kept" over a block that is
+        // still listed may mean the block was extended in place by a master
+        // that ignored the release: that is the hole nobody wrote.
+        assert!(FsClient::check_kept_after_ambiguous(Some(false), 11, true, true).is_err());
+        assert!(FsClient::check_kept_after_ambiguous(Some(true), 11, true, true).is_ok());
+        assert!(FsClient::check_kept_after_ambiguous(None, 11, true, true).is_ok());
+
+        // Applied by the lost attempt: the block is gone from the answer, so the
+        // replay's "kept" only reports that it was already absent.
+        assert!(FsClient::check_kept_after_ambiguous(Some(false), 11, true, false).is_ok());
+    }
+
+    #[test]
+    fn a_full_release_registry_stops_new_pre_allocations() {
+        // `alloc_first_block_on_create` defaults to true, so only the registry
+        // decides here.
+        let context = mutation_test_context(false);
+        let client = FsClient::new(context.clone());
+        let flags = OpenFlags::new_write_only().set_create(true);
+        assert!(client.pre_alloc_first_block(true, flags));
+
+        // Every file the session can track already owes a release. A block
+        // handed out now could not be tracked, and a cancelled writer would
+        // leave it to be extended into a hole, so the write skips the
+        // pre-allocation instead of taking a block it cannot give back.
+        for inode in 0..ORPHAN_RELEASE_CAPACITY as i64 {
+            assert!(context.record_orphan_release(inode, 1));
+        }
+        assert!(!client.pre_alloc_first_block(true, flags));
+        // A read-only open never asks for one either.
+        assert!(!client.pre_alloc_first_block(true, OpenFlags::new_read_only()));
+    }
+
+    #[test]
+    fn a_release_attempt_reserves_time_for_another_peer() {
+        // The context already holds one master.
+        let context = mutation_test_context(false);
+        let client = FsClient::new(context.clone());
+        let rpc_timeout = client.context.connector.rpc_timeout();
+        // Larger than one RPC timeout but small enough that halving it stays
+        // under the clamp, so the split is observable.
+        let deadline = Instant::now() + rpc_timeout * 3 / 2;
+
+        // A retry budget larger than one RPC timeout must not stretch a single
+        // exchange into a wait for the whole budget: the attempt answers within
+        // the timeout an unarmed request would have waited.
+        let single = client.release_attempt_deadline(deadline, 0, true);
+        assert!(single <= Instant::now() + rpc_timeout);
+        assert!(single < deadline);
+
+        // With another peer available the first round keeps half of what is
+        // left for the round that may find a new leader.
+        context
+            .connector
+            .add_node(peer(2, &InetAddr::new("127.0.0.1", 7082)))
+            .unwrap();
+        let split = client.release_attempt_deadline(deadline, 0, true);
+        assert!(
+            split <= Instant::now() + rpc_timeout * 3 / 4,
+            "half of the budget is left for the round that may find another leader"
+        );
+        assert!(split < single);
+
+        // Retries disabled: one attempt, still bounded by the RPC timeout.
+        let unsplit = client.release_attempt_deadline(deadline, 0, false);
+        assert!(unsplit <= Instant::now() + rpc_timeout);
+        assert!(unsplit >= split);
     }
 
     #[test]
