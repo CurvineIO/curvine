@@ -459,6 +459,7 @@ fn cancelled_connect_after_accept_rolls_back_both_endpoints() {
         let client_addr = client.local_addr().unwrap();
         let recv = RegisteredSlice::new(&region, 0, 8).unwrap();
         client.post_recv(recv, 41).unwrap();
+        server.post_recv(recv, 42).unwrap();
 
         let mut connecting = client.connect(&addr, 1000);
         let mut cx = Context::from_waker(Waker::noop());
@@ -468,10 +469,16 @@ fn cancelled_connect_after_accept_rolls_back_both_endpoints() {
 
         assert!(server.remote_addr().is_none());
         assert!(client.remote_addr().is_none());
+        let mut server_cq = Vec::new();
+        assert_eq!(server.poll_completions(&mut server_cq).unwrap(), 1);
+        assert_eq!(server_cq[0].ctx, 42);
+        assert!(matches!(&server_cq[0].result, Err(RdmaError::NotConnected)));
         let mut cq = Vec::new();
         assert_eq!(client.poll_completions(&mut cq).unwrap(), 1);
         assert_eq!(cq[0].ctx, 41);
         assert!(matches!(&cq[0].result, Err(RdmaError::NotConnected)));
+        assert_eq!(server.rx_size_left(), 8);
+        assert_eq!(client.rx_size_left(), 8);
 
         let (connected, accepted) = tokio::join!(client.connect(&addr, 1000), server.accept(1000));
         connected.unwrap();
@@ -594,6 +601,40 @@ fn descriptors_are_validated_before_allocation() {
     ));
     assert!(matches!(
         RemoteRegion::new(u64::MAX, 2, 1),
+        Err(RdmaError::InvalidConfig(_))
+    ));
+
+    let real_len = src_region.len();
+    let inflated = MemoryRegion::new(
+        src_region.id(),
+        src_region.addr(),
+        real_len + 8,
+        src_region.key(),
+    )
+    .unwrap();
+    let forged_len = RegisteredSlice::new(&inflated, 0, real_len + 8).unwrap();
+    assert!(matches!(
+        ep.post_send(forged_len, 9),
+        Err(RdmaError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        ep.post_recv(forged_len, 10),
+        Err(RdmaError::InvalidConfig(_))
+    ));
+    let relocated = MemoryRegion::new(
+        src_region.id(),
+        src_region.addr() + 8,
+        real_len - 8,
+        src_region.key(),
+    )
+    .unwrap();
+    let forged_base = RegisteredSlice::new(&relocated, 0, 8).unwrap();
+    assert!(matches!(
+        ep.post_send(forged_base, 11),
+        Err(RdmaError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        ep.post_recv(forged_base, 12),
         Err(RdmaError::InvalidConfig(_))
     ));
 

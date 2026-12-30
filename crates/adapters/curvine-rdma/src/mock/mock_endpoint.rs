@@ -115,6 +115,23 @@ impl MockEndpoint {
         self.shared.region(id)
     }
 
+    fn local_backing(
+        &self,
+        local: &RegisteredSlice<'_>,
+        op: &str,
+    ) -> RdmaResult<Arc<RegionBacking>> {
+        let region = local.region();
+        let backing = self.backing(region.id())?;
+        if region.addr() != backing.base() || region.len() != backing.len() {
+            return Err(RdmaError::InvalidConfig(format!(
+                "rma {op} local descriptor does not match registered region {}",
+                region.id()
+            )));
+        }
+        backing.check_range(local.offset(), local.len(), op)?;
+        Ok(backing)
+    }
+
     fn reserve_tx(&self) -> RdmaResult<()> {
         if self.tx_inflight >= self.tx_depth {
             Err(RdmaError::QueueFull)
@@ -367,8 +384,7 @@ impl RdmaEndpoint for MockEndpoint {
 
     fn post_send(&mut self, local: RegisteredSlice<'_>, ctx: u64) -> RdmaResult<()> {
         self.reserve_tx()?;
-        let backing = self.backing(local.region().id())?;
-        backing.check_range(local.offset(), local.len(), "send")?;
+        let backing = self.local_backing(&local, "send")?;
         let mut payload = vec![0u8; local.len()];
         backing.read(local.offset(), &mut payload)?;
 
@@ -407,9 +423,8 @@ impl RdmaEndpoint for MockEndpoint {
     }
 
     fn post_recv(&mut self, local: RegisteredSlice<'_>, ctx: u64) -> RdmaResult<()> {
-        let backing = self.backing(local.region().id())?;
+        let backing = self.local_backing(&local, "recv")?;
         backing.check_access(Access::LOCAL_WRITE)?;
-        backing.check_range(local.offset(), local.len(), "recv")?;
         let mut state = lock(&self.ep.state);
         if state.closed {
             return Err(RdmaError::NotConnected);
@@ -442,8 +457,7 @@ impl RdmaEndpoint for MockEndpoint {
                 remote.len()
             )));
         }
-        let local_backing = self.backing(local.region().id())?;
-        local_backing.check_range(local.offset(), local.len(), "write local")?;
+        let local_backing = self.local_backing(&local, "write local")?;
         let remote_backing = self.backing(remote.key())?;
         remote_backing.check_access(Access::REMOTE_WRITE)?;
         let offset = remote_backing.offset_of(remote.addr())?;
@@ -474,9 +488,8 @@ impl RdmaEndpoint for MockEndpoint {
         remote_backing.check_access(Access::REMOTE_READ)?;
         let remote_offset = remote_backing.offset_of(remote.addr())?;
         remote_backing.check_range(remote_offset, remote.len(), "read remote")?;
-        let local_backing = self.backing(local.region().id())?;
+        let local_backing = self.local_backing(&local, "read local")?;
         local_backing.check_access(Access::LOCAL_WRITE)?;
-        local_backing.check_range(local.offset(), local.len(), "read local")?;
         let mut staging = vec![0u8; remote.len()];
         remote_backing.read(remote_offset, &mut staging)?;
         local_backing.write(local.offset(), &staging)?;
