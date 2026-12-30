@@ -88,10 +88,13 @@ pub struct CompioConf {
     /// needs `splice_read`.
     ///
     /// Needs Linux 6.5 to see what is cached, and a filesystem whose pages it
-    /// sees: not overlayfs. Other reads go through the ring as before.
+    /// sees: tmpfs, or one with non-blocking reads, such as ext4 and XFS, but
+    /// not overlayfs. The Worker warns at startup about a data directory where
+    /// it cannot work. Other reads go through the ring as before.
     ///
-    /// Known limitation: a page that is loading, or is dropped just after the
-    /// check, makes the shard thread wait for the disk, and with it every
+    /// Known limitation: only the last page of a range is checked to be loaded.
+    /// An earlier page that is still loading, or any page dropped just after
+    /// the check, makes the shard thread wait for the disk, and with it every
     /// connection of the shard.
     pub cached_splice_read: bool,
 }

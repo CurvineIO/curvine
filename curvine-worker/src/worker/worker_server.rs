@@ -24,11 +24,15 @@ use curvine_core_error::{CommonError, CommonResult};
 use curvine_fault::FaultHttpControl;
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
 use curvine_fs_api::RpcCode;
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+use curvine_model::StorageType;
 use curvine_model::{BlockReportInfo, CompatibilityPolicy, HeartbeatStatus, WorkerAddress};
 use curvine_net::net::ConnState;
 use curvine_rpc::handler::HandlerService;
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
 use curvine_rpc::message::Protocol;
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+use curvine_rpc::server::{compio_cached_splice_usable, NetworkBackend};
 use curvine_rpc::server::{RpcServer, ServerStateListener};
 use curvine_runtime::common::Utils;
 use curvine_runtime::common::{LocalTime, Logger};
@@ -179,6 +183,32 @@ impl WebHandlerService for WorkerService {
     }
 }
 
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+fn warn_if_cached_splice_unusable(conf: &ClusterConf, store: &BlockStore) -> CommonResult<()> {
+    if conf.worker.network_backend != NetworkBackend::Compio
+        || !conf.worker.compio.cached_splice_read
+    {
+        return Ok(());
+    }
+    let unusable: Vec<String> = store
+        .read()?
+        .dir_iter()
+        .filter(|dir| dir.storage_type() != StorageType::SpdkDisk)
+        .filter_map(|dir| match compio_cached_splice_usable(dir.base_path()) {
+            Ok(true) => None,
+            Ok(false) => Some(dir.path_str().to_string()),
+            Err(e) => Some(format!("{} (not checked: {e})", dir.path_str())),
+        })
+        .collect();
+    if !unusable.is_empty() {
+        log::warn!(
+            "compio.cached_splice_read has no effect on {unusable:?}: it needs Linux 6.5 and \
+             tmpfs or a filesystem with non-blocking reads, not overlayfs"
+        );
+    }
+    Ok(())
+}
+
 // block data start service.
 pub struct Worker {
     pub start_ms: u64,
@@ -271,6 +301,8 @@ impl Worker {
         info!("allocator: {}", curvine_alloc::allocator_type_name());
         info!("git version: {}", curvine_sys::version::git_info().commit);
         conf.print();
+        #[cfg(all(feature = "compio-net", target_os = "linux"))]
+        warn_if_cached_splice_unusable(&conf, &service.store)?;
 
         let block_store = service.store.clone();
         let rpc_server = RpcServer::with_rt(rt.clone(), conf.worker_server_conf(), service.clone());

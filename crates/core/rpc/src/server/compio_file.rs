@@ -24,7 +24,9 @@ use curvine_io::{IOError, IOResult};
 use std::cell::Cell;
 use std::fs::File;
 use std::io;
+use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::path::Path;
 
 thread_local!(static READS_IN_FLIGHT: Cell<usize> = const { Cell::new(0) });
 
@@ -74,6 +76,17 @@ struct Cachestat {
     nr_writeback: u64,
     nr_evicted: u64,
     nr_recently_evicted: u64,
+}
+
+/// Whether `compio.cached_splice_read` can take effect on the files in `dir`:
+/// writes a small file there and asks about it as a read would.
+pub fn compio_cached_splice_usable(dir: &Path) -> io::Result<bool> {
+    let path = dir.join(format!(".cached_splice_probe.{}", std::process::id()));
+    let usable = std::fs::write(&path, [0])
+        .and_then(|()| File::open(&path))
+        .map(|file| CompioLocalFile::new(file).is_cached(0, 1));
+    let _ = std::fs::remove_file(&path);
+    usable
 }
 
 /// A file read at explicit offsets. Its cursor is neither used nor moved, so
@@ -126,12 +139,21 @@ impl CompioLocalFile {
         compio::runtime::submit(splice).await.0
     }
 
-    /// Whether the page cache holds all of the `len` bytes at `offset`. `false`
-    /// if the kernel cannot tell: before Linux 6.5, and for a file whose pages
-    /// it does not see, such as one on overlayfs.
+    /// Whether the `len` bytes at `offset` can be spliced without waiting for
+    /// the disk: the page cache holds all of them and has loaded the last one.
+    /// `false` if the kernel cannot tell: before Linux 6.5, for a file whose
+    /// pages it does not see, such as one on overlayfs, and for a filesystem
+    /// without non-blocking reads, other than tmpfs.
     ///
-    /// A page that is held may still be loading, and may be dropped at any time.
+    /// Pages mostly load in order, so the last one stands for the range. An
+    /// earlier page may still be loading, and any may be dropped at any time.
     pub(super) fn is_cached(&self, offset: u64, len: usize) -> bool {
+        self.holds_pages(offset, len) && self.is_loaded(offset.saturating_add(len as u64 - 1))
+    }
+
+    /// Whether the page cache has a page for all of the `len` bytes at
+    /// `offset`, loaded or not.
+    pub(super) fn holds_pages(&self, offset: u64, len: usize) -> bool {
         if len == 0 {
             return false;
         }
@@ -154,6 +176,42 @@ impl CompioLocalFile {
         let page = page_size() as u64;
         let pages = offset.saturating_add(len as u64 - 1) / page - offset / page + 1;
         result == 0 && stat.nr_cache == pages
+    }
+
+    /// Whether the byte at `offset` can be read without waiting for the disk.
+    fn is_loaded(&self, offset: u64) -> bool {
+        let Ok(offset) = libc::off_t::try_from(offset) else {
+            return false;
+        };
+        let mut byte = 0_u8;
+        let buffer = libc::iovec {
+            iov_base: std::ptr::addr_of_mut!(byte).cast(),
+            iov_len: 1,
+        };
+        // SAFETY: `buffer` is the one byte of `byte`, which outlives the call.
+        let read = unsafe {
+            libc::preadv2(
+                self.fd.as_fd().as_raw_fd(),
+                &buffer,
+                1,
+                offset,
+                libc::RWF_NOWAIT,
+            )
+        };
+        // tmpfs may refuse to be asked, but has no page before it is loaded.
+        read == 1
+            || (read < 0
+                && io::Error::last_os_error().raw_os_error() == Some(libc::EOPNOTSUPP)
+                && self.is_on_tmpfs())
+    }
+
+    fn is_on_tmpfs(&self) -> bool {
+        let mut stat = MaybeUninit::<libc::statfs>::zeroed();
+        // SAFETY: the kernel writes `stat`, which is valid even when zeroed.
+        unsafe {
+            libc::fstatfs(self.fd.as_fd().as_raw_fd(), stat.as_mut_ptr()) == 0
+                && stat.assume_init().f_type == libc::TMPFS_MAGIC
+        }
     }
 
     /// [`Self::splice_to`] with a direct call on this thread. It waits for the

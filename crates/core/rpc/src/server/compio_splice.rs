@@ -650,7 +650,7 @@ mod tests {
     use crate::server::compio_file::CompioLocalFile;
     use crate::server::compio_frame::SendProgress;
     use crate::server::compio_test_util::{ring_runtime, temp_file};
-    use crate::server::CompioConnectionIo;
+    use crate::server::{compio_cached_splice_usable, CompioConnectionIo};
     use bytes::BytesMut;
     use compio::driver::SharedFd;
     use curvine_io::{DataSlice, IOResult};
@@ -772,6 +772,12 @@ mod tests {
         let seen = file.is_cached(0, len);
         evict(&File::open(&path).unwrap());
         if !seen || file.is_cached(0, len) {
+            let required = std::env::var("CURVINE_REQUIRE_CACHESTAT").as_deref() == Ok("1");
+            assert!(
+                !required,
+                "cachestat is required but says nothing of {}",
+                path.display()
+            );
             eprintln!(
                 "skipped: the page cache of {} cannot be told",
                 path.display()
@@ -806,6 +812,53 @@ mod tests {
         std::os::unix::fs::FileExt::read_exact_at(&handle, &mut [0], 0).unwrap();
         assert!(file.is_cached(0, 1));
         assert!(!file.is_cached(0, 64 * page), "partly cached");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_range_that_is_still_loading_is_not_cached() {
+        let len = 64 * 1024;
+        let Some((path, _)) = evictable_file(len) else {
+            return;
+        };
+        let handle = File::open(&path).unwrap();
+        let file = CompioLocalFile::new(File::open(&path).unwrap());
+
+        // The disk may finish before the range is asked about, so try again.
+        let refused = (0..200).any(|_| {
+            evict(&handle);
+            // Starts loading the range and does not wait for it.
+            // SAFETY: `handle` is open; the call takes no memory.
+            unsafe {
+                libc::posix_fadvise(
+                    handle.as_raw_fd(),
+                    0,
+                    len as libc::off_t,
+                    libc::POSIX_FADV_WILLNEED,
+                )
+            };
+            file.holds_pages(0, len) && !file.is_cached(0, len)
+        });
+        assert!(
+            refused,
+            "a range was taken as cached as soon as it had pages"
+        );
+
+        std::os::unix::fs::FileExt::read_exact_at(&handle, &mut vec![0; len], 0).unwrap();
+        assert!(file.is_cached(0, len));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn cached_splice_is_usable_on_the_test_disk_and_on_tmpfs() {
+        let Some((path, _)) = evictable_file(1) else {
+            return;
+        };
+        for dir in [path.parent().unwrap(), std::path::Path::new("/dev/shm")] {
+            if dir.is_dir() {
+                assert!(compio_cached_splice_usable(dir).unwrap(), "{dir:?}");
+            }
+        }
         std::fs::remove_file(path).unwrap();
     }
 
