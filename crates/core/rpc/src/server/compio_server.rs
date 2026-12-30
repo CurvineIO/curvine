@@ -953,6 +953,10 @@ mod tests {
     const REFUSE_COMPLETION: i8 = 14;
     /// Its response does not fit in the socket buffers.
     const LOCAL_HUGE: i8 = 15;
+    /// Leaves a resource in the connection state.
+    const HOLD: i8 = 16;
+    /// The same, and then never finishes.
+    const HOLD_AND_HANG: i8 = 17;
     /// A request with this payload makes `compio_abort_pending` fail.
     const REFUSE_ABORT: &[u8] = b"refuse abort";
 
@@ -963,10 +967,23 @@ mod tests {
         forwarded: AtomicUsize,
         completed: Mutex<Vec<bool>>,
         aborted: Mutex<Vec<(Option<i64>, String)>>,
+        /// The thread that dropped each `Held`.
+        released: Mutex<Vec<String>>,
+    }
+
+    /// A resource in the connection state, such as an open block.
+    struct Held(Arc<ShardProbe>);
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            let thread = thread::current().name().unwrap_or_default().to_string();
+            self.0.released.lock().unwrap().push(thread);
+        }
     }
 
     #[derive(Default)]
     struct ShardState {
+        _held: Option<Held>,
         requests: usize,
         pending: Option<i64>,
         refuse_completion: bool,
@@ -1018,6 +1035,14 @@ mod tests {
                     REFUSE_COMPLETION => {
                         state.refuse_completion = true;
                         msg.success()
+                    }
+                    HOLD => {
+                        state._held = Some(Held(self.0.clone()));
+                        msg.success()
+                    }
+                    HOLD_AND_HANG => {
+                        state._held = Some(Held(self.0.clone()));
+                        std::future::pending().await
                     }
                     _ => return Ok(CompioDispatch::Forward(msg)),
                 };
@@ -1266,5 +1291,88 @@ mod tests {
             assert_closed(&mut client);
         }
         assert_eq!(server.probe.aborted.lock().unwrap().len(), 2);
+    }
+
+    /// Wait until `probe` has seen one resource released, on its shard.
+    fn assert_released_once(probe: &ShardProbe) {
+        let deadline = Instant::now() + WAIT;
+        while probe.released.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "the state was not dropped");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let released = probe.released.lock().unwrap();
+        assert_eq!(released.len(), 1);
+        assert!(released[0].starts_with("orpc-compio-"), "{released:?}");
+    }
+
+    #[test]
+    fn connection_state_is_dropped_when_the_peer_closes() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let server = ShardServer::start(compio_conf());
+        let mut client = server.connect();
+
+        // Kept between requests, and dropped only with the connection.
+        assert!(call(&mut client, &request(HOLD, 1, b"")).is_success());
+        assert!(call(&mut client, &request(LOCAL, 2, b"")).is_success());
+        assert!(server.probe.released.lock().unwrap().is_empty());
+        drop(client);
+
+        assert_released_once(&server.probe);
+    }
+
+    #[test]
+    fn connection_state_is_dropped_when_a_receive_times_out() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        // An idle connection, and one that stalls inside a frame.
+        for close_idle in [true, false] {
+            let mut conf = compio_conf();
+            conf.close_idle = close_idle;
+            conf.timeout_ms = SHORT_TIMEOUT.as_millis() as u64;
+            let server = ShardServer::start(conf);
+            let mut client = server.connect();
+            assert!(call(&mut client, &request(HOLD, 1, b"")).is_success());
+            if !close_idle {
+                client.write_all(&[0; 2]).unwrap();
+            }
+
+            assert_closed(&mut client);
+
+            assert_released_once(&server.probe);
+        }
+    }
+
+    /// Takes as long as the grace period of a stopping shard.
+    #[test]
+    fn connection_state_is_dropped_by_a_forced_stop() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let probe = Arc::new(ShardProbe::default());
+        let conf = compio_conf();
+        let addr = format!("127.0.0.1:{}", conf.port);
+        let server = RpcServer::new(conf, ShardService(probe.clone()));
+        let rt = server.clone_rt();
+        let stop = server.stop_handle();
+        let mut listener = server.start();
+        rt.block_on(listener.wait_startup()).unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        send(&mut client, &request(HOLD_AND_HANG, 1, b""));
+        let deadline = Instant::now() + WAIT;
+        while probe.offered.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the request never started");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        stop.notify_one();
+        rt.block_on(listener.wait_stop()).unwrap();
+
+        // The drop is all the handler gets for the request that was running.
+        assert_released_once(&probe);
+        assert!(probe.completed.lock().unwrap().is_empty());
+        assert!(probe.aborted.lock().unwrap().is_empty());
     }
 }
