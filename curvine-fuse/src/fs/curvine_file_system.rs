@@ -2391,10 +2391,10 @@ impl fs::FileSystem for CurvineFileSystem {
 
     async fn unlink(&self, op: Unlink<'_>) -> FuseResult<()> {
         let name = try_option!(op.name.to_str());
-        // Linux VFS may_delete requires MAY_WRITE|MAY_EXEC on the parent directory
-        // (LTP unlink08: unwritable 0555 and unsearchable 0666 parents must EACCES).
-        self.check_permissions(op.header, (libc::W_OK | libc::X_OK) as u32)
-            .await?;
+        // With check_permission enabled, FuseConf forces the kernel
+        // default_permissions mount option, so VFS may_delete validates
+        // MAY_WRITE|MAY_EXEC on this parent (LTP unlink08) before issuing UNLINK.
+        // Re-checking it here would add a duplicate parent fs_stat/RPC.
         let path = self.state.get_path_common(op.header.nodeid, Some(name))?;
         self.ensure_writable_path(&path)?;
         // Unlink can be served from the dcache: the last link of a file that still has
@@ -2415,9 +2415,10 @@ impl fs::FileSystem for CurvineFileSystem {
         let parent_ino = op.header.nodeid;
         let caller = CallerCredentials::new(op.header, self.conf.check_permission);
 
-        // Linux vfs_link requires MAY_WRITE|MAY_EXEC on the destination parent.
-        self.check_permissions_with_caller(op.header, (libc::W_OK | libc::X_OK) as u32, &caller)
-            .await?;
+        // With check_permission enabled, FuseConf forces the kernel
+        // default_permissions mount option, so vfs_link validates
+        // MAY_WRITE|MAY_EXEC on the destination parent before issuing LINK.
+        // Re-checking it here would add a duplicate parent fs_stat/RPC.
 
         // Sticky may_link checks use dcache only. Missing dcache entries must not
         // abort the link: the kernel may still hold oldnodeid after FORGET, and
@@ -2507,10 +2508,10 @@ impl fs::FileSystem for CurvineFileSystem {
 
     async fn rm_dir(&self, op: RmDir<'_>) -> FuseResult<()> {
         let name = try_option!(op.name.to_str());
-        // Linux VFS may_delete / vfs_rmdir require MAY_WRITE|MAY_EXEC on the parent
-        // (same class as unlink: unwritable 0555 and unsearchable 0666 parents must EACCES).
-        self.check_permissions(op.header, (libc::W_OK | libc::X_OK) as u32)
-            .await?;
+        // With check_permission enabled, FuseConf forces the kernel
+        // default_permissions mount option, so VFS may_delete validates
+        // MAY_WRITE|MAY_EXEC on this parent (LTP unlink08 class) before
+        // issuing RMDIR. Re-checking it here would add a duplicate parent fs_stat/RPC.
         let path = self.state.get_path_common(op.header.nodeid, Some(name))?;
         self.ensure_writable_path(&path)?;
         self.state.fs_rmdir(op.header.nodeid, name).await?;
@@ -2561,12 +2562,10 @@ impl fs::FileSystem for CurvineFileSystem {
             return err_fuse!(libc::EIO, "not support name {}", linkname);
         }
 
-        // Linux vfs_symlink requires MAY_WRITE|MAY_EXEC on the parent directory
-        // (LTP link01: symlink into an unwritable/unsearchable parent must fail).
-        // Check parent ACL before mount read-only so denial prefers EACCES,
-        // matching link/unlink/rmdir ordering.
-        self.check_permissions(op.header, (libc::W_OK | libc::X_OK) as u32)
-            .await?;
+        // With check_permission enabled, FuseConf forces the kernel
+        // default_permissions mount option, so vfs_symlink validates
+        // MAY_WRITE|MAY_EXEC on this parent (LTP link01) before issuing SYMLINK.
+        // Re-checking it here would add a duplicate parent fs_stat/RPC.
         let link_path = self.state.get_path_common(id, Some(linkname))?;
         self.ensure_writable_path(&link_path)?;
         let owner = self.resolve_username_async(op.header.uid).await;
@@ -3411,6 +3410,81 @@ mod tests {
         };
         let entry = rt.block_on(fs.lookup(op)).unwrap();
         assert_eq!(entry.nodeid, FUSE_ROOT_ID);
+    }
+
+    #[test]
+    fn namespace_mutations_defer_parent_checks_to_kernel_default_permissions() {
+        use super::CurvineFileSystem;
+        use crate::fs::operator::{Link, RmDir, Symlink, Unlink};
+        use crate::fs::FileSystem;
+        use crate::raw::fuse_abi::fuse_link_in;
+        use crate::FUSE_ROOT_ID;
+        use curvine_config::ClusterConf;
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use std::ffi::OsStr;
+        use std::sync::Arc;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        let mut conf = ClusterConf::default();
+        conf.fuse.check_permission = true;
+        conf.fuse.readonly = true;
+        conf.fuse.metrics_enabled = false;
+        let fs = CurvineFileSystem::new(conf, rt.clone()).unwrap();
+
+        let mut root = FileStatus::with_name(1, String::new(), true);
+        root.mode = 0o000;
+        root.owner = "0".to_string();
+        root.group = "0".to_string();
+        let _ = fs.state.update_status(FUSE_ROOT_ID, None, &root);
+
+        let header = fuse_in_header {
+            nodeid: FUSE_ROOT_ID,
+            uid: 1000,
+            gid: 1000,
+            pid: 1,
+            ..Default::default()
+        };
+
+        // A userspace parent W|X check on the mode-000 root would return EACCES
+        // before the read-only gate. Deferring to kernel default_permissions lets
+        // the operation reach the mount read-only check and report EROFS.
+        let err = rt
+            .block_on(fs.unlink(Unlink {
+                header: &header,
+                name: OsStr::new("child"),
+            }))
+            .unwrap_err();
+        assert_eq!(err.errno(), libc::EROFS);
+
+        let err = rt
+            .block_on(fs.rm_dir(RmDir {
+                header: &header,
+                name: OsStr::new("dir"),
+            }))
+            .unwrap_err();
+        assert_eq!(err.errno(), libc::EROFS);
+
+        let link_arg = fuse_link_in {
+            oldnodeid: FUSE_ROOT_ID,
+            ..Default::default()
+        };
+        let err = rt
+            .block_on(fs.link(Link {
+                header: &header,
+                arg: &link_arg,
+                name: OsStr::new("hard"),
+            }))
+            .unwrap_err();
+        assert_eq!(err.errno(), libc::EROFS);
+
+        let err = rt
+            .block_on(fs.symlink(Symlink {
+                header: &header,
+                linkname: OsStr::new("soft"),
+                target: OsStr::new("target"),
+            }))
+            .unwrap_err();
+        assert_eq!(err.errno(), libc::EROFS);
     }
 
     #[test]
