@@ -86,7 +86,10 @@ impl CurvineFileSystem {
         } else {
             Some(header.gid)
         };
-        let caller_status = FuseUtils::caller_process_status_cached(header.pid).await;
+        // Creation authorization needs the live effective capability set; a
+        // process can regain or drop CAP_FSETID in place without a PID change
+        // (LTP creat08/open10 switch nobody -> root in the same process).
+        let caller_status = FuseUtils::caller_process_status(header.pid).await;
         let caller_in_created_group =
             created_gid.is_some_and(|gid| caller_status.in_group(header.gid, gid));
 

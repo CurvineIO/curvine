@@ -74,6 +74,8 @@ const CALLER_STATUS_CACHE_MAX_ENTRIES: usize = 4096;
 #[derive(Clone)]
 struct CachedCallerStatus {
     start_time: u64,
+    uid: u32,
+    gid: u32,
     status: CallerProcessStatus,
     fetched_at: Instant,
 }
@@ -93,16 +95,33 @@ impl CallerStatusCache {
         }
     }
 
-    fn get(&self, pid: u32, start_time: u64, now: Instant) -> Option<CallerProcessStatus> {
+    fn get(
+        &self,
+        pid: u32,
+        start_time: u64,
+        uid: u32,
+        gid: u32,
+        now: Instant,
+    ) -> Option<CallerProcessStatus> {
         let entries = self.entries.read().unwrap_or_else(|e| e.into_inner());
         entries.get(&pid).and_then(|entry| {
             (entry.start_time == start_time
+                && entry.uid == uid
+                && entry.gid == gid
                 && now.saturating_duration_since(entry.fetched_at) < self.ttl)
                 .then(|| entry.status.clone())
         })
     }
 
-    fn insert(&self, pid: u32, start_time: u64, status: CallerProcessStatus, now: Instant) {
+    fn insert(
+        &self,
+        pid: u32,
+        start_time: u64,
+        uid: u32,
+        gid: u32,
+        status: CallerProcessStatus,
+        now: Instant,
+    ) {
         let mut entries = self.entries.write().unwrap_or_else(|e| e.into_inner());
         if entries.len() >= self.max_entries && !entries.contains_key(&pid) {
             entries.retain(|_, e| now.saturating_duration_since(e.fetched_at) < self.ttl);
@@ -114,6 +133,8 @@ impl CallerStatusCache {
             pid,
             CachedCallerStatus {
                 start_time,
+                uid,
+                gid,
                 status,
                 fetched_at: now,
             },
@@ -172,7 +193,12 @@ impl CallerCredentials {
     async fn process_status(&self) -> &CallerProcessStatus {
         self.process_status
             .get_or_init(|| async {
-                FuseUtils::caller_process_status_cached(self.pid).await
+                FuseUtils::caller_process_status_cached(
+                    self.pid,
+                    self.effective_uid,
+                    self.effective_gid,
+                )
+                .await
             })
             .await
     }
@@ -864,8 +890,14 @@ impl FuseUtils {
 
     /// Cache caller credentials for a short TTL while verifying the process
     /// start time from `/proc/<pid>/stat` so a reused PID cannot inherit the
-    /// previous process's supplementary groups.
-    pub(crate) async fn caller_process_status_cached(pid: u32) -> CallerProcessStatus {
+    /// previous process's supplementary groups. The request uid/gid are part
+    /// of the cache identity because a process can change credentials without
+    /// changing its PID or start time.
+    pub(crate) async fn caller_process_status_cached(
+        pid: u32,
+        uid: u32,
+        gid: u32,
+    ) -> CallerProcessStatus {
         if pid == 0 {
             return CallerProcessStatus::default();
         }
@@ -874,13 +906,22 @@ impl FuseUtils {
             CALLER_STATUS_CACHE.invalidate(pid);
             return Self::caller_process_status(pid).await;
         };
-        if let Some(status) = CALLER_STATUS_CACHE.get(pid, start_time, Instant::now()) {
+        if let Some(status) =
+            CALLER_STATUS_CACHE.get(pid, start_time, uid, gid, Instant::now())
+        {
             return status;
         }
 
         match Self::try_caller_process_status(pid).await {
             Some(status) => {
-                CALLER_STATUS_CACHE.insert(pid, start_time, status.clone(), Instant::now());
+                CALLER_STATUS_CACHE.insert(
+                    pid,
+                    start_time,
+                    uid,
+                    gid,
+                    status.clone(),
+                    Instant::now(),
+                );
                 status
             }
             None => {
@@ -1282,27 +1323,31 @@ mod tests {
             supplementary_groups: vec![42],
             effective_capabilities: 0,
         };
-        cache.insert(123, 100, status.clone(), t0);
+        cache.insert(123, 100, 65534, 65534, status.clone(), t0);
 
         assert_eq!(
-            cache.get(123, 100, t0 + Duration::from_millis(999)),
+            cache.get(123, 100, 65534, 65534, t0 + Duration::from_millis(999)),
             Some(status.clone())
         );
-        assert_eq!(cache.get(123, 100, t0 + Duration::from_secs(1)), None);
+        assert_eq!(
+            cache.get(123, 100, 65534, 65534, t0 + Duration::from_secs(1)),
+            None
+        );
 
         let reused_pid_start = 200;
-        assert_eq!(cache.get(123, reused_pid_start, t0), None);
+        assert_eq!(cache.get(123, reused_pid_start, 65534, 65534, t0), None);
 
         let replacement = CallerProcessStatus {
             supplementary_groups: vec![7],
             effective_capabilities: 0,
         };
-        cache.insert(123, reused_pid_start, replacement.clone(), t0);
+        cache.insert(123, reused_pid_start, 0, 0, replacement.clone(), t0);
         assert_eq!(
-            cache.get(123, reused_pid_start, t0),
+            cache.get(123, reused_pid_start, 0, 0, t0),
             Some(replacement.clone())
         );
-        assert_eq!(cache.get(123, 100, t0), None);
+        assert_eq!(cache.get(123, 100, 0, 0, t0), None);
+        assert_eq!(cache.get(123, reused_pid_start, 65534, 65534, t0), None);
     }
 
     #[test]
@@ -1314,11 +1359,11 @@ mod tests {
         rt.block_on(async {
             FuseUtils::clear_caller_status_cache();
             assert_eq!(
-                FuseUtils::caller_process_status_cached(0).await,
+                FuseUtils::caller_process_status_cached(0, 0, 0).await,
                 CallerProcessStatus::default()
             );
             assert_eq!(
-                FuseUtils::caller_process_status_cached(u32::MAX).await,
+                FuseUtils::caller_process_status_cached(u32::MAX, 0, 0).await,
                 CallerProcessStatus::default()
             );
         });
