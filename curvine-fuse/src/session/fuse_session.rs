@@ -386,6 +386,7 @@ fn log_quit_during_reload(signal_result: &sys::SysResult<SignalKind>, phase: &st
 /// persist. A termination that arrives while the old process is draining or
 /// persisting must not be queued behind a successor spawn, otherwise SIGTERM
 /// would leave an orphan mount process behind (T-HR-06).
+#[allow(clippy::too_many_arguments)]
 async fn persist_session_with_quit<Q, P>(
     run_all: &mut tokio::task::JoinHandle<CommonResult<()>>,
     force_tx: &watch::Sender<bool>,
