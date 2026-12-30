@@ -13,9 +13,7 @@
 //  limitations under the License.
 
 use crate::fs::dcache::{DirEntry, Lifecycle};
-use crate::raw::fuse_abi::fuse_attr;
-use crate::{err_fuse, FuseResult, FuseUtils, FUSE_PATH_SEPARATOR, FUSE_ROOT_ID};
-use curvine_config::FuseConf;
+use crate::{err_fuse, FuseResult, FUSE_PATH_SEPARATOR, FUSE_ROOT_ID};
 use curvine_core_error::try_option_mut;
 use curvine_model::{
     FileStatus, LocatedBlock, SetAttrOpts, SetAttrOptsBuilder, INTERNAL_CTIME_XATTR,
@@ -513,10 +511,6 @@ impl Inode {
         self.x_attr.retain(|k, _| !opts.remove_x_attr.contains(k));
 
         Ok(self.status.clone())
-    }
-
-    pub fn to_attr(&self, conf: &FuseConf) -> FuseResult<fuse_attr> {
-        FuseUtils::status_to_attr(conf, &self.status)
     }
 
     pub fn to_set_opts(&self) -> SetAttrOpts {

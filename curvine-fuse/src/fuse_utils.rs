@@ -652,7 +652,136 @@ impl FuseUtils {
         (left.0 as i64, left.1) > (right.0 as i64, right.1)
     }
 
+    fn resolve_status_uid(conf: &FuseConf, owner: &str) -> u32 {
+        if owner.is_empty() {
+            conf.uid
+        } else if let Ok(numeric_uid) = owner.parse::<u32>() {
+            numeric_uid
+        } else {
+            sys::get_uid_by_name(owner).unwrap_or(conf.uid)
+        }
+    }
+
+    fn resolve_status_gid(conf: &FuseConf, group: &str) -> u32 {
+        if group.is_empty() {
+            conf.gid
+        } else if let Ok(numeric_gid) = group.parse::<u32>() {
+            numeric_gid
+        } else {
+            sys::get_gid_by_name(group).unwrap_or(conf.gid)
+        }
+    }
+
+    async fn resolve_status_uid_async(conf_uid: u32, owner: &str) -> u32 {
+        if owner.is_empty() {
+            return conf_uid;
+        }
+        if let Ok(numeric_uid) = owner.parse::<u32>() {
+            return numeric_uid;
+        }
+        if let Some(cached) = sys::peek_uid_by_name(owner) {
+            return cached.unwrap_or(conf_uid);
+        }
+        let lookup_name = owner.to_string();
+        tokio::task::spawn_blocking(move || sys::get_uid_by_name(&lookup_name))
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(conf_uid)
+    }
+
+    async fn resolve_status_gid_async(conf_gid: u32, group: &str) -> u32 {
+        if group.is_empty() {
+            return conf_gid;
+        }
+        if let Ok(numeric_gid) = group.parse::<u32>() {
+            return numeric_gid;
+        }
+        if let Some(cached) = sys::peek_gid_by_name(group) {
+            return cached.unwrap_or(conf_gid);
+        }
+        let lookup_name = group.to_string();
+        tokio::task::spawn_blocking(move || sys::get_gid_by_name(&lookup_name))
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(conf_gid)
+    }
+
+    fn cached_status_uid(conf_uid: u32, owner: &str) -> Option<u32> {
+        if owner.is_empty() {
+            Some(conf_uid)
+        } else if let Ok(numeric_uid) = owner.parse::<u32>() {
+            Some(numeric_uid)
+        } else {
+            #[cfg(target_os = "linux")]
+            {
+                sys::peek_uid_by_name(owner).map(|uid| uid.unwrap_or(conf_uid))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Some(conf_uid)
+            }
+        }
+    }
+
+    fn cached_status_gid(conf_gid: u32, group: &str) -> Option<u32> {
+        if group.is_empty() {
+            Some(conf_gid)
+        } else if let Ok(numeric_gid) = group.parse::<u32>() {
+            Some(numeric_gid)
+        } else {
+            #[cfg(target_os = "linux")]
+            {
+                sys::peek_gid_by_name(group).map(|gid| gid.unwrap_or(conf_gid))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Some(conf_gid)
+            }
+        }
+    }
+
+    pub(crate) fn cached_status_identities(
+        conf: &FuseConf,
+        status: &FileStatus,
+    ) -> Option<(u32, u32)> {
+        Some((
+            Self::cached_status_uid(conf.uid, &status.owner)?,
+            Self::cached_status_gid(conf.gid, &status.group)?,
+        ))
+    }
+
+    pub(crate) async fn resolve_status_identities_async(
+        conf: &FuseConf,
+        status: &FileStatus,
+    ) -> (u32, u32) {
+        tokio::join!(
+            Self::resolve_status_uid_async(conf.uid, &status.owner),
+            Self::resolve_status_gid_async(conf.gid, &status.group)
+        )
+    }
+
+    pub(crate) async fn status_to_attr_async(
+        conf: &FuseConf,
+        status: &FileStatus,
+    ) -> FuseResult<fuse_attr> {
+        let (uid, gid) = Self::resolve_status_identities_async(conf, status).await;
+        Self::status_to_attr_with_identities(conf, status, uid, gid)
+    }
+
     pub fn status_to_attr(conf: &FuseConf, status: &FileStatus) -> FuseResult<fuse_attr> {
+        let uid = Self::resolve_status_uid(conf, &status.owner);
+        let gid = Self::resolve_status_gid(conf, &status.group);
+        Self::status_to_attr_with_identities(conf, status, uid, gid)
+    }
+
+    pub(crate) fn status_to_attr_with_identities(
+        conf: &FuseConf,
+        status: &FileStatus,
+        uid: u32,
+        gid: u32,
+    ) -> FuseResult<fuse_attr> {
         // Derive blocks from reported size so size and blocks stay consistent.
         let size = FuseUtils::fuse_st_size(status)?;
         let blocks = size.div_ceil(512);
@@ -663,28 +792,6 @@ impl FuseUtils {
         // Legacy/object-store statuses may not provide ctime yet. Falling back to mtime
         // preserves the previous behavior without hiding a real independent ctime.
         let (ctime_sec, ctime_nsec) = Self::millis_to_fuse_timestamp(status.ctime());
-
-        let uid = if status.owner.is_empty() {
-            conf.uid
-        } else if let Ok(numeric_uid) = status.owner.parse::<u32>() {
-            numeric_uid
-        } else {
-            match sys::get_uid_by_name(&status.owner) {
-                Some(uid) => uid,
-                None => conf.uid,
-            }
-        };
-
-        let gid = if status.group.is_empty() {
-            conf.gid
-        } else if let Ok(numeric_gid) = status.group.parse::<u32>() {
-            numeric_gid
-        } else {
-            match sys::get_gid_by_name(&status.group) {
-                Some(gid) => gid,
-                None => conf.gid,
-            }
-        };
 
         let perm = FuseUtils::effective_perm(status, conf.umask);
         let mode = FuseUtils::get_mode(perm, status.file_type);
@@ -1608,6 +1715,43 @@ mod tests {
         let mut link = file_status(FileType::Link, -1, 0);
         link.target = Some("x".to_string());
         assert!(FuseUtils::status_to_attr(&conf, &link).is_ok());
+    }
+
+    #[test]
+    fn status_to_attr_async_resolves_named_identities_with_fallback() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut conf = FuseConf::default();
+        conf.uid = 4242;
+        conf.gid = 4343;
+
+        let mut status = file_status(FileType::File, 12, 0o644);
+        status.owner = format!("curvine-missing-owner-{}", std::process::id());
+        status.group = format!("curvine-missing-group-{}", std::process::id());
+
+        let async_attr = rt
+            .block_on(FuseUtils::status_to_attr_async(&conf, &status))
+            .unwrap();
+        assert_eq!((async_attr.uid, async_attr.gid), (conf.uid, conf.gid));
+        assert_eq!(
+            FuseUtils::cached_status_identities(&conf, &status),
+            Some((conf.uid, conf.gid))
+        );
+
+        let sync_attr = FuseUtils::status_to_attr(&conf, &status).unwrap();
+        assert_eq!(
+            (async_attr.uid, async_attr.gid),
+            (sync_attr.uid, sync_attr.gid)
+        );
+
+        status.owner = "1234".to_string();
+        status.group = "2345".to_string();
+        let attr = rt
+            .block_on(FuseUtils::status_to_attr_async(&conf, &status))
+            .unwrap();
+        assert_eq!((attr.uid, attr.gid), (1234, 2345));
     }
 
     #[test]
