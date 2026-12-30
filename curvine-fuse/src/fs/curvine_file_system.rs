@@ -82,7 +82,7 @@ impl CurvineFileSystem {
 
         let parent = self.state.fs_stat(header.nodeid, None).await?;
         let created_gid = if parent.mode & libc::S_ISGID as u32 != 0 {
-            FuseUtils::resolve_group_gid(&parent.group)
+            self.resolve_optional_gid_async(&parent.group).await
         } else {
             Some(header.gid)
         };
@@ -729,8 +729,19 @@ impl CurvineFileSystem {
         header: &fuse_in_header,
         caller: &CallerCredentials,
     ) -> FuseResult<()> {
+        self.check_traverse_permissions_with_caller_and_parent(ino, header, caller)
+            .await
+            .map(|_| ())
+    }
+
+    async fn check_traverse_permissions_with_caller_and_parent(
+        &self,
+        ino: u64,
+        header: &fuse_in_header,
+        caller: &CallerCredentials,
+    ) -> FuseResult<Option<FileStatus>> {
         if header.uid == 0 || !self.conf.check_permission {
-            return Ok(());
+            return Ok(None);
         }
 
         let meta_ttl = self.conf.effective_meta_cache_ttl().as_millis() as u64;
@@ -746,7 +757,7 @@ impl CurvineFileSystem {
                         ino
                     );
                 }
-                Some(inode) if inode.is_root() => return Ok(()),
+                Some(inode) if inode.is_root() => return Ok(None),
                 Some(inode) => inode.parent,
             };
 
@@ -776,7 +787,8 @@ impl CurvineFileSystem {
             (ancestors, missing, cached_inos)
         };
 
-        for (dir_ino, cached_status) in ancestors {
+        let mut direct_parent_status = None;
+        for (index, (dir_ino, cached_status)) in ancestors.into_iter().enumerate() {
             let check_header = fuse_in_header {
                 uid: header.uid,
                 gid: header.gid,
@@ -795,6 +807,9 @@ impl CurvineFileSystem {
                 caller,
             )
             .await?;
+            if index == 0 {
+                direct_parent_status = Some(status);
+            }
         }
 
         if let Some(dir_ino) = missing {
@@ -807,7 +822,7 @@ impl CurvineFileSystem {
                 let _ = inode.refresh_cache_access(meta_ttl);
             }
         }
-        Ok(())
+        Ok(direct_parent_status)
     }
 
     async fn check_access_permissions_for_caller(
@@ -992,6 +1007,20 @@ impl CurvineFileSystem {
                 self.conf.gid
             }
         }
+    }
+
+    async fn resolve_optional_gid_async(&self, group: &str) -> Option<u32> {
+        if let Ok(gid) = group.parse::<u32>() {
+            return Some(gid);
+        }
+        if let Some(cached) = sys::peek_gid_by_name(group) {
+            return cached;
+        }
+        let lookup_name = group.to_string();
+        tokio::task::spawn_blocking(move || sys::get_gid_by_name(&lookup_name))
+            .await
+            .ok()
+            .flatten()
     }
 
     async fn resolve_username_async(&self, uid: u32) -> String {
@@ -2558,7 +2587,13 @@ impl fs::FileSystem for CurvineFileSystem {
     async fn readlink(&self, op: Readlink<'_>) -> FuseResult<BytesMut> {
         // Path-based readlink(2) requires search permission on every directory in
         // the path prefix (LTP readlink03 EACCES).
-        self.check_traverse_permissions(op.header.nodeid, op.header)
+        let caller = CallerCredentials::new(op.header, self.conf.check_permission);
+        let traversed_parent = self
+            .check_traverse_permissions_with_caller_and_parent(
+                op.header.nodeid,
+                op.header,
+                &caller,
+            )
             .await?;
 
         // Get file status to read the symlink target
@@ -2574,9 +2609,18 @@ impl fs::FileSystem for CurvineFileSystem {
         // when the kernel issues READLINK to follow a symlink. Root is not exempt.
         if self.conf.check_permission {
             let symlink_uid = self.resolve_file_uid_async(&status.owner).await;
-            let parent_ino = self.state.get_parent_ino(op.header.nodeid)?;
-            if parent_ino != 0 {
-                let parent_status = self.state.fs_stat(parent_ino, None).await?;
+            let parent_status = match traversed_parent {
+                Some(status) => Some(status),
+                None => {
+                    let parent_ino = self.state.get_parent_ino(op.header.nodeid)?;
+                    if parent_ino != 0 {
+                        Some(self.state.fs_stat(parent_ino, None).await?)
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(parent_status) = parent_status {
                 let parent_uid = self.resolve_file_uid_async(&parent_status.owner).await;
                 Self::check_protected_symlink_follow(
                     true,
