@@ -41,6 +41,7 @@ use log::{debug, error, info, warn};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{oneshot, watch};
@@ -582,6 +583,7 @@ impl<T: FileSystem> FuseSession<T> {
         // `shutdown_rx` asks workers to stop accepting work; `force_rx` is the
         // persistent "cancel now" state set once the graceful window expires.
         let (force_tx, force_rx) = watch::channel(false);
+        let handoff_committed = Arc::new(AtomicBool::new(false));
         let mut run_all_handle = tokio::spawn(Self::run_all(
             channels,
             self.shutdown_tx.subscribe(),
@@ -654,12 +656,21 @@ impl<T: FileSystem> FuseSession<T> {
                     }
                 }
 
+                let committed = handoff_committed.clone();
+                let fs_persist = self.persist(mnts);
+                let persist = async move {
+                    let result = fs_persist.await;
+                    if result.is_ok() {
+                        committed.store(true, Ordering::SeqCst);
+                    }
+                    result
+                };
                 persist_session(
                     &mut run_all_handle,
                     &force_tx,
                     &self.shutdown_tx,
                     &shutdown_once,
-                    self.persist(mnts),
+                    persist,
                     TEARDOWN_GRACE,
                     FORCE_WARN_INTERVAL,
                 )
@@ -717,6 +728,19 @@ impl<T: FileSystem> FuseSession<T> {
             "fuse session shutting down, cause = {:?}",
             shutdown_once.cause()
         );
+        // A committed hot reload hands writers to the successor; every other
+        // exit finalizes them before unmounting, even if that best effort fails
+        // or times out (#1080).
+        if !handoff_committed.load(Ordering::SeqCst) {
+            match tokio::time::timeout(TEARDOWN_GRACE, self.fs.shutdown()).await {
+                Ok(Ok(())) => debug!("fs shutdown completed"),
+                Ok(Err(err)) => warn!("fs shutdown failed: {:?}", err),
+                Err(_) => warn!(
+                    "fs shutdown did not complete within {:?}; continuing to unmount",
+                    TEARDOWN_GRACE
+                ),
+            }
+        }
         info!("calling fs.unmount() and finishing fuse session");
         self.fs.unmount();
         run_result

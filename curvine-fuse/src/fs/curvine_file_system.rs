@@ -2635,6 +2635,10 @@ impl fs::FileSystem for CurvineFileSystem {
         }
     }
 
+    async fn shutdown(&self) -> FuseResult<()> {
+        self.state.complete_writers().await
+    }
+
     async fn persist(&self, writer: &mut StateWriter) -> FuseResult<()> {
         self.state.persist(writer).await
     }

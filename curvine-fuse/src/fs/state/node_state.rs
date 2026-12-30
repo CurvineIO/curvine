@@ -527,6 +527,32 @@ impl NodeState {
         Ok(())
     }
 
+    /// Best-effort completion of every writer still active at session shutdown.
+    ///
+    /// One failing writer must not prevent the remaining writers from being
+    /// finalized, so the first error is returned only after all keys are tried.
+    pub async fn complete_writers(&self) -> FuseResult<()> {
+        let mut first_error: Option<FuseError> = None;
+        for ino in self.writers.keys() {
+            let result = self
+                .writers
+                .with_resource_result(&ino, |writer| async move {
+                    writer.complete(None).await?;
+                    Ok::<(), FsError>(())
+                })
+                .await;
+            if let Err(err) = result {
+                if first_error.is_none() {
+                    first_error = Some(err.into());
+                }
+            }
+        }
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
     pub async fn new_handle(
         &self,
         ino: Option<u64>,
@@ -3244,6 +3270,71 @@ mod test {
             assert!(!released.has_writer());
             assert!(state.find_handle(1, handle.fh()).is_err());
             assert!(!state.has_open_handles(1));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn complete_writers_finalizes_active_writers() {
+        let mut conf = ClusterConf::default();
+        conf.fuse.metrics_enabled = false;
+        let rt = Arc::new(AsyncRuntime::single());
+        let task_rt = rt.clone();
+        rt.block_on(async move {
+            let state =
+                NodeState::new(UnifiedFileSystem::with_rt(conf, task_rt.clone()).unwrap()).unwrap();
+            let path =
+                std::env::temp_dir().join(format!("fuse-complete-writers-{}", Utils::rand_id()));
+            let local =
+                LocalWriter::new(&Path::from_str(path.to_str().unwrap()).unwrap(), 1).unwrap();
+            let status = local.status().clone();
+            let writer = Arc::new(FuseWriter::new(
+                &state.conf,
+                task_rt.clone(),
+                UnifiedWriter::Local(local),
+            ));
+            state.insert_shared_writer_for_test(1, writer.clone()).await;
+            state
+                .insert_handle_with_writer(1, None, Some(writer.clone()), status)
+                .await;
+            writer
+                .write(0, Bytes::from_static(b"abc"), None)
+                .await
+                .unwrap();
+
+            state.complete_writers().await.unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"abc");
+            std::fs::remove_file(path).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn complete_writers_surfaces_writer_failure() {
+        let mut conf = ClusterConf::default();
+        conf.fuse.metrics_enabled = false;
+        let rt = Arc::new(AsyncRuntime::single());
+        let task_rt = rt.clone();
+        rt.block_on(async move {
+            let state =
+                NodeState::new(UnifiedFileSystem::with_rt(conf, task_rt.clone()).unwrap()).unwrap();
+            let local = LocalWriter::new(&Path::from_str("/dev/full").unwrap(), 1).unwrap();
+            let writer = Arc::new(FuseWriter::new(
+                &state.conf,
+                task_rt,
+                UnifiedWriter::Local(local),
+            ));
+            state.insert_shared_writer_for_test(1, writer.clone()).await;
+            writer
+                .write(0, Bytes::from_static(b"x"), None)
+                .await
+                .unwrap();
+
+            let err = state
+                .complete_writers()
+                .await
+                .expect_err("a writer with a failed backend write must report completion failure");
+            assert!(!err.to_string().is_empty());
         });
     }
 
