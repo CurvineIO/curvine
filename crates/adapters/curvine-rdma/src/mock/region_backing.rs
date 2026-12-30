@@ -46,6 +46,10 @@ impl RegionBacking {
         self.ptr as u64
     }
 
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
     pub(super) fn offset_of(&self, addr: u64) -> RdmaResult<usize> {
         addr.checked_sub(self.base())
             .map(|offset| offset as usize)
