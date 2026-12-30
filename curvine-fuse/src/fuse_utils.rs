@@ -16,7 +16,8 @@
 
 use crate::fs::operator::{Create, MkDir, MkNod};
 use crate::raw::fuse_abi::{
-    fuse_attr, fuse_entry_out, fuse_ioctl_iovec, fuse_ioctl_out, fuse_setattr_in, FUSE_IOCTL_RETRY,
+    fuse_attr, fuse_entry_out, fuse_in_header, fuse_ioctl_iovec, fuse_ioctl_out, fuse_setattr_in,
+    FUSE_IOCTL_RETRY,
 };
 use crate::*;
 use bytes::BytesMut;
@@ -34,6 +35,8 @@ use curvine_sys::{FFIUtils, RawIO};
 use std::collections::HashMap;
 use std::process::Command;
 use std::slice;
+use std::sync::{LazyLock, RwLock};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum XattrOp {
@@ -44,7 +47,12 @@ pub enum XattrOp {
 
 pub struct FuseUtils;
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[cfg(test)]
+thread_local! {
+    static PROC_STATUS_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CallerProcessStatus {
     supplementary_groups: Vec<u32>,
     effective_capabilities: u64,
@@ -57,6 +65,143 @@ impl CallerProcessStatus {
 
     pub(crate) fn has_effective_capability(&self, capability: u32) -> bool {
         capability < u64::BITS && self.effective_capabilities & (1_u64 << capability) != 0
+    }
+}
+
+const CALLER_STATUS_CACHE_TTL: Duration = Duration::from_secs(1);
+const CALLER_STATUS_CACHE_MAX_ENTRIES: usize = 4096;
+
+#[derive(Clone)]
+struct CachedCallerStatus {
+    start_time: u64,
+    status: CallerProcessStatus,
+    fetched_at: Instant,
+}
+
+struct CallerStatusCache {
+    entries: RwLock<HashMap<u32, CachedCallerStatus>>,
+    ttl: Duration,
+    max_entries: usize,
+}
+
+impl CallerStatusCache {
+    fn new(ttl: Duration, max_entries: usize) -> Self {
+        Self {
+            entries: RwLock::new(HashMap::new()),
+            ttl,
+            max_entries,
+        }
+    }
+
+    fn get(&self, pid: u32, start_time: u64, now: Instant) -> Option<CallerProcessStatus> {
+        let entries = self.entries.read().unwrap_or_else(|e| e.into_inner());
+        entries.get(&pid).and_then(|entry| {
+            (entry.start_time == start_time
+                && now.saturating_duration_since(entry.fetched_at) < self.ttl)
+                .then(|| entry.status.clone())
+        })
+    }
+
+    fn insert(&self, pid: u32, start_time: u64, status: CallerProcessStatus, now: Instant) {
+        let mut entries = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        if entries.len() >= self.max_entries && !entries.contains_key(&pid) {
+            entries.retain(|_, e| now.saturating_duration_since(e.fetched_at) < self.ttl);
+            if entries.len() >= self.max_entries {
+                entries.clear();
+            }
+        }
+        entries.insert(
+            pid,
+            CachedCallerStatus {
+                start_time,
+                status,
+                fetched_at: now,
+            },
+        );
+    }
+
+    fn invalidate(&self, pid: u32) {
+        self.entries
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pid);
+    }
+
+    #[cfg(test)]
+    fn clear(&self) {
+        self.entries
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+}
+
+static CALLER_STATUS_CACHE: LazyLock<CallerStatusCache> = LazyLock::new(|| {
+    CallerStatusCache::new(CALLER_STATUS_CACHE_TTL, CALLER_STATUS_CACHE_MAX_ENTRIES)
+});
+
+static EMPTY_CALLER_PROCESS_STATUS: LazyLock<CallerProcessStatus> =
+    LazyLock::new(CallerProcessStatus::default);
+
+/// Per-request caller credential snapshot. The `/proc` lookup is delayed until a
+/// permission check actually needs supplementary groups, and initialized at most
+/// once for the whole request.
+pub(crate) struct CallerCredentials {
+    effective_uid: u32,
+    effective_gid: u32,
+    pid: u32,
+    enabled: bool,
+    process_status: tokio::sync::OnceCell<CallerProcessStatus>,
+}
+
+impl CallerCredentials {
+    pub(crate) fn new(header: &fuse_in_header, check_permission: bool) -> Self {
+        Self {
+            effective_uid: header.uid,
+            effective_gid: header.gid,
+            pid: header.pid,
+            enabled: check_permission,
+            process_status: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    fn can_resolve(&self) -> bool {
+        self.enabled && self.effective_uid != 0 && self.pid != 0
+    }
+
+    async fn process_status(&self) -> &CallerProcessStatus {
+        self.process_status
+            .get_or_init(|| async {
+                FuseUtils::caller_process_status_cached(self.pid).await
+            })
+            .await
+    }
+
+    pub(crate) async fn access_status(
+        &self,
+        file_uid: u32,
+        file_gid: u32,
+    ) -> &CallerProcessStatus {
+        if !self.can_resolve()
+            || self.effective_uid == file_uid
+            || self.effective_gid == file_gid
+        {
+            &EMPTY_CALLER_PROCESS_STATUS
+        } else {
+            self.process_status().await
+        }
+    }
+
+    pub(crate) async fn in_group(&self, effective_gid: u32, target_gid: u32) -> bool {
+        if effective_gid == target_gid {
+            return true;
+        }
+        if !self.can_resolve() {
+            return false;
+        }
+        self.process_status()
+            .await
+            .in_group(effective_gid, target_gid)
     }
 }
 
@@ -619,11 +764,27 @@ impl FuseUtils {
     ///
     /// `fuse_in_header` exposes only the effective gid; chmod(2) setgid handling and
     /// chown gid changes must also consider supplementary groups of the caller pid.
+    #[cfg(test)]
+    pub(crate) fn reset_proc_status_reads() {
+        PROC_STATUS_READS.with(|reads| reads.set(0));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn proc_status_reads() -> usize {
+        PROC_STATUS_READS.with(|reads| reads.get())
+    }
+
+    fn record_proc_status_read() {
+        #[cfg(test)]
+        PROC_STATUS_READS.with(|reads| reads.set(reads.get() + 1));
+    }
+
     pub fn caller_supplementary_groups(pid: u32) -> Vec<u32> {
         if pid == 0 {
             return Vec::new();
         }
 
+        Self::record_proc_status_read();
         let status_path = format!("/proc/{pid}/status");
         let Ok(content) = std::fs::read_to_string(status_path) else {
             return Vec::new();
@@ -666,18 +827,72 @@ impl FuseUtils {
         status
     }
 
+    fn parse_proc_stat_start_time(content: &str) -> Option<u64> {
+        let close_paren = content.rfind(')')?;
+        content[close_paren + 1..]
+            .split_whitespace()
+            .nth(19)?
+            .parse()
+            .ok()
+    }
+
+    async fn read_proc_start_time(pid: u32) -> Option<u64> {
+        let content = tokio::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .await
+            .ok()?;
+        Self::parse_proc_stat_start_time(&content)
+    }
+
+    async fn try_caller_process_status(pid: u32) -> Option<CallerProcessStatus> {
+        if pid == 0 {
+            return Some(CallerProcessStatus::default());
+        }
+
+        Self::record_proc_status_read();
+        let status_path = format!("/proc/{pid}/status");
+        let content = tokio::fs::read_to_string(status_path).await.ok()?;
+        Some(Self::parse_caller_process_status(&content))
+    }
+
     /// Read all process credentials needed by create authorization without blocking
     /// an async FUSE executor thread. Missing or malformed fields fail closed.
     pub(crate) async fn caller_process_status(pid: u32) -> CallerProcessStatus {
+        Self::try_caller_process_status(pid)
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Cache caller credentials for a short TTL while verifying the process
+    /// start time from `/proc/<pid>/stat` so a reused PID cannot inherit the
+    /// previous process's supplementary groups.
+    pub(crate) async fn caller_process_status_cached(pid: u32) -> CallerProcessStatus {
         if pid == 0 {
             return CallerProcessStatus::default();
         }
 
-        let status_path = format!("/proc/{pid}/status");
-        match tokio::fs::read_to_string(status_path).await {
-            Ok(content) => Self::parse_caller_process_status(&content),
-            Err(_) => CallerProcessStatus::default(),
+        let Some(start_time) = Self::read_proc_start_time(pid).await else {
+            CALLER_STATUS_CACHE.invalidate(pid);
+            return Self::caller_process_status(pid).await;
+        };
+        if let Some(status) = CALLER_STATUS_CACHE.get(pid, start_time, Instant::now()) {
+            return status;
         }
+
+        match Self::try_caller_process_status(pid).await {
+            Some(status) => {
+                CALLER_STATUS_CACHE.insert(pid, start_time, status.clone(), Instant::now());
+                status
+            }
+            None => {
+                CALLER_STATUS_CACHE.invalidate(pid);
+                CallerProcessStatus::default()
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_caller_status_cache() {
+        CALLER_STATUS_CACHE.clear();
     }
 
     /// Resolve a stored numeric GID or group name without a configuration fallback.
@@ -1021,6 +1236,129 @@ mod tests {
 
         assert!(!status.in_group(1, 20));
         assert!(!FuseUtils::caller_has_cap_fsetid(&status));
+    }
+
+    #[test]
+    fn parse_proc_stat_start_time_handles_comm_with_spaces_and_parens() {
+        let stat = format!(
+            "1234 (worker ) (name)) {}",
+            (0..20)
+                .map(|i| if i == 19 { "987654".to_string() } else { i.to_string() })
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        assert_eq!(FuseUtils::parse_proc_stat_start_time(&stat), Some(987654));
+        assert_eq!(FuseUtils::parse_proc_stat_start_time("no close paren"), None);
+        assert_eq!(
+            FuseUtils::parse_proc_stat_start_time("1 (short) S 1 2 3"),
+            None
+        );
+    }
+
+    #[test]
+    fn caller_status_cache_expires_and_rejects_reused_pid() {
+        let cache = CallerStatusCache::new(Duration::from_secs(1), 4);
+        let t0 = Instant::now();
+        let status = CallerProcessStatus {
+            supplementary_groups: vec![42],
+            effective_capabilities: 0,
+        };
+        cache.insert(123, 100, status.clone(), t0);
+
+        assert_eq!(
+            cache.get(123, 100, t0 + Duration::from_millis(999)),
+            Some(status.clone())
+        );
+        assert_eq!(cache.get(123, 100, t0 + Duration::from_secs(1)), None);
+
+        let reused_pid_start = 200;
+        assert_eq!(cache.get(123, reused_pid_start, t0), None);
+
+        let replacement = CallerProcessStatus {
+            supplementary_groups: vec![7],
+            effective_capabilities: 0,
+        };
+        cache.insert(123, reused_pid_start, replacement.clone(), t0);
+        assert_eq!(
+            cache.get(123, reused_pid_start, t0),
+            Some(replacement.clone())
+        );
+        assert_eq!(cache.get(123, 100, t0), None);
+    }
+
+    #[test]
+    fn cached_caller_status_fails_closed_for_pid_zero_and_missing_process() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            FuseUtils::clear_caller_status_cache();
+            assert_eq!(
+                FuseUtils::caller_process_status_cached(0).await,
+                CallerProcessStatus::default()
+            );
+            assert_eq!(
+                FuseUtils::caller_process_status_cached(u32::MAX).await,
+                CallerProcessStatus::default()
+            );
+        });
+    }
+
+    #[test]
+    fn caller_credentials_skip_proc_for_owner_and_effective_gid_fast_paths() {
+        use crate::raw::fuse_abi::fuse_in_header;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let header = fuse_in_header {
+            uid: 1000,
+            gid: 2000,
+            pid: std::process::id(),
+            ..Default::default()
+        };
+        let creds = CallerCredentials::new(&header, true);
+        FuseUtils::clear_caller_status_cache();
+        FuseUtils::reset_proc_status_reads();
+        rt.block_on(async {
+            assert_eq!(
+                *creds.access_status(1000, 9999).await,
+                CallerProcessStatus::default()
+            );
+            assert_eq!(
+                *creds.access_status(9999, 2000).await,
+                CallerProcessStatus::default()
+            );
+            assert!(creds.in_group(2000, 2000).await);
+        });
+        assert_eq!(FuseUtils::proc_status_reads(), 0);
+    }
+
+    #[test]
+    fn caller_credentials_resolve_supplementary_groups_once_per_request() {
+        use crate::raw::fuse_abi::fuse_in_header;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let header = fuse_in_header {
+            uid: 1000,
+            gid: 1000,
+            pid: std::process::id(),
+            ..Default::default()
+        };
+        let creds = CallerCredentials::new(&header, true);
+        FuseUtils::clear_caller_status_cache();
+        FuseUtils::reset_proc_status_reads();
+        rt.block_on(async {
+            let _ = creds.access_status(1, 2).await;
+            let _ = creds.access_status(1, 3).await;
+            let _ = creds.in_group(1000, 424242).await;
+        });
+        assert_eq!(FuseUtils::proc_status_reads(), 1);
     }
 
     #[test]

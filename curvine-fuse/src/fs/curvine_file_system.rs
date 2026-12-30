@@ -18,6 +18,7 @@ use crate::fs::plock_wait_registry::{
     LockOwner, LockWaitInfo, PlockWaitDecision, PlockWaitGuard, PlockWaitRegistry,
 };
 use crate::fs::state::{FileHandle, NodeState};
+use crate::fuse_utils::{CallerCredentials, CallerProcessStatus};
 use crate::fuse_metrics::{
     ReaddirTimer, INVAL_REASON_CREATE, INVAL_REASON_FLUSH, INVAL_REASON_FSYNC, INVAL_REASON_LINK,
     INVAL_REASON_MKDIR, INVAL_REASON_RELEASE, INVAL_REASON_RENAME, INVAL_REASON_RESIZE,
@@ -85,7 +86,7 @@ impl CurvineFileSystem {
         } else {
             Some(header.gid)
         };
-        let caller_status = FuseUtils::caller_process_status(header.pid).await;
+        let caller_status = FuseUtils::caller_process_status_cached(header.pid).await;
         let caller_in_created_group =
             created_gid.is_some_and(|gid| caller_status.in_group(header.gid, gid));
 
@@ -593,19 +594,6 @@ impl CurvineFileSystem {
         uid != 0 || (mask & libc::X_OK as u32) != 0
     }
 
-    async fn check_permissions_on_node(
-        &self,
-        header: &fuse_in_header,
-        nodeid: u64,
-        mask: u32,
-    ) -> FuseResult<()> {
-        if header.uid == 0 || !self.conf.check_permission {
-            return Ok(());
-        }
-        let status = self.state.fs_stat(nodeid, None).await?;
-        self.check_access_permissions(&status, header, mask)
-    }
-
     async fn check_rename_permissions(
         &self,
         header: &fuse_in_header,
@@ -619,20 +607,18 @@ impl CurvineFileSystem {
             return Ok(());
         }
 
+        let caller = CallerCredentials::new(header, self.conf.check_permission);
         let dir_mask = (libc::W_OK | libc::X_OK) as u32;
-        self.check_permissions_on_node(header, old_parent, dir_mask)
+        let old_parent_status = self.state.fs_stat(old_parent, None).await?;
+        self.check_access_permissions_for_caller(&old_parent_status, header, dir_mask, &caller)
             .await?;
         let new_parent_status = if new_parent != old_parent {
-            self.check_permissions_on_node(header, new_parent, dir_mask)
+            let status = self.state.fs_stat(new_parent, None).await?;
+            self.check_access_permissions_for_caller(&status, header, dir_mask, &caller)
                 .await?;
-            self.state.fs_stat(new_parent, None).await?
+            status
         } else {
-            self.state.fs_stat(old_parent, None).await?
-        };
-        let old_parent_status = if new_parent == old_parent {
-            new_parent_status.clone()
-        } else {
-            self.state.fs_stat(old_parent, None).await?
+            old_parent_status.clone()
         };
 
         if old_parent_status.mode & libc::S_ISVTX as u32 != 0 {
@@ -668,8 +654,23 @@ impl CurvineFileSystem {
         if header.uid == 0 || !self.conf.check_permission {
             return Ok(());
         }
+        let caller = CallerCredentials::new(header, self.conf.check_permission);
+        self.check_permissions_with_caller(header, mask, &caller)
+            .await
+    }
+
+    async fn check_permissions_with_caller(
+        &self,
+        header: &fuse_in_header,
+        mask: u32,
+        caller: &CallerCredentials,
+    ) -> FuseResult<()> {
+        if header.uid == 0 || !self.conf.check_permission {
+            return Ok(());
+        }
         let status = self.state.fs_stat(header.nodeid, None).await?;
-        self.check_access_permissions(&status, header, mask)
+        self.check_access_permissions_for_caller(&status, header, mask, caller)
+            .await
     }
 
     /// Read-only FUSE opens cannot distinguish an executable load from a normal
@@ -706,6 +707,17 @@ impl CurvineFileSystem {
         &self,
         ino: u64,
         header: &fuse_in_header,
+    ) -> FuseResult<()> {
+        let caller = CallerCredentials::new(header, self.conf.check_permission);
+        self.check_traverse_permissions_with_caller(ino, header, &caller)
+            .await
+    }
+
+    async fn check_traverse_permissions_with_caller(
+        &self,
+        ino: u64,
+        header: &fuse_in_header,
+        caller: &CallerCredentials,
     ) -> FuseResult<()> {
         if header.uid == 0 || !self.conf.check_permission {
             return Ok(());
@@ -757,12 +769,17 @@ impl CurvineFileSystem {
                 nodeid: dir_ino,
                 ..Default::default()
             };
-            if let Some(status) = cached_status {
-                self.check_access_permissions(&status, &check_header, libc::X_OK as u32)?;
-            } else {
-                self.check_permissions(&check_header, libc::X_OK as u32)
-                    .await?;
-            }
+            let status = match cached_status {
+                Some(status) => status,
+                None => self.state.fs_stat(dir_ino, None).await?,
+            };
+            self.check_access_permissions_for_caller(
+                &status,
+                &check_header,
+                libc::X_OK as u32,
+                caller,
+            )
+            .await?;
         }
 
         match missing {
@@ -771,22 +788,63 @@ impl CurvineFileSystem {
         }
     }
 
+    async fn check_access_permissions_for_caller(
+        &self,
+        status: &FileStatus,
+        header: &fuse_in_header,
+        mask: u32,
+        caller: &CallerCredentials,
+    ) -> FuseResult<()> {
+        let file_uid = self.resolve_file_uid(&status.owner);
+        let file_gid = self.resolve_file_gid(&status.group);
+        let caller_status = caller.access_status(file_uid, file_gid).await;
+        self.check_access_permissions_resolved(
+            status,
+            file_uid,
+            file_gid,
+            header,
+            mask,
+            caller_status,
+        )
+    }
+
     /// Check if the current user has the requested access permissions
+    #[cfg(test)]
     fn check_access_permissions(
         &self,
         status: &FileStatus,
         header: &fuse_in_header,
         mask: u32,
+        caller_status: &CallerProcessStatus,
     ) -> FuseResult<()> {
         let file_uid = self.resolve_file_uid(&status.owner);
         let file_gid = self.resolve_file_gid(&status.group);
+        self.check_access_permissions_resolved(
+            status,
+            file_uid,
+            file_gid,
+            header,
+            mask,
+            caller_status,
+        )
+    }
+
+    fn check_access_permissions_resolved(
+        &self,
+        status: &FileStatus,
+        file_uid: u32,
+        file_gid: u32,
+        header: &fuse_in_header,
+        mask: u32,
+        caller_status: &CallerProcessStatus,
+    ) -> FuseResult<()> {
         let permission_bits = self.get_effective_permission_bits(
             status.mode,
             header.uid,
             header.gid,
-            header.pid,
             file_uid,
             file_gid,
+            caller_status,
         );
 
         debug!(
@@ -861,13 +919,13 @@ impl CurvineFileSystem {
         mode: u32,
         current_uid: u32,
         current_gid: u32,
-        caller_pid: u32,
         file_uid: u32,
         file_gid: u32,
+        caller_status: &CallerProcessStatus,
     ) -> u32 {
         if current_uid == file_uid {
             (mode >> 6) & 0o7
-        } else if FuseUtils::caller_in_file_group(current_gid, file_gid, caller_pid) {
+        } else if caller_status.in_group(current_gid, file_gid) {
             // Group permissions (bits 5-7)
             (mode >> 3) & 0o7
         } else {
@@ -993,6 +1051,7 @@ impl CurvineFileSystem {
     /// bit is set and the value is not the (uid_t/gid_t)-1 sentinel; it may still equal the
     /// current id and be a no-op ownership change (see `chown_effectively_changes`).
     /// Setuid/setgid clearing uses `chown_should_clear_setid_bits` on raw `valid`.
+    #[cfg(test)]
     fn check_setattr_permission(
         check_permission: bool,
         header: &fuse_in_header,
@@ -1002,9 +1061,33 @@ impl CurvineFileSystem {
         target_uid: Option<u32>,
         target_gid: Option<u32>,
     ) -> FuseResult<()> {
+        let target_gid_in_group = target_gid.is_none_or(|gid| {
+            gid == file_gid || FuseUtils::caller_in_file_group(header.gid, gid, header.pid)
+        });
+        Self::check_setattr_permission_with_membership(
+            check_permission,
+            header,
+            file_uid,
+            file_gid,
+            valid,
+            target_uid,
+            target_gid,
+            target_gid_in_group,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_setattr_permission_with_membership(
+        check_permission: bool,
+        header: &fuse_in_header,
+        file_uid: u32,
+        file_gid: u32,
+        valid: u32,
+        target_uid: Option<u32>,
+        target_gid: Option<u32>,
+        target_gid_in_group: bool,
+    ) -> FuseResult<()> {
         let caller_uid = header.uid;
-        let caller_gid = header.gid;
-        let caller_pid = header.pid;
         if !check_permission || caller_uid == 0 {
             return Ok(());
         }
@@ -1035,7 +1118,7 @@ impl CurvineFileSystem {
                     file_uid
                 );
             }
-            if gid != file_gid && !FuseUtils::caller_in_file_group(caller_gid, gid, caller_pid) {
+            if gid != file_gid && !target_gid_in_group {
                 return err_fuse!(
                     libc::EPERM,
                     "setattr gid change denied for gid {} not in caller groups",
@@ -1140,6 +1223,7 @@ impl CurvineFileSystem {
     }
 
     /// Linux utime(2): owner/root may always set times; NULL/`*_NOW` also allow W_OK.
+    #[cfg(test)]
     fn check_utime_setattr_permission(
         check_permission: bool,
         valid: u32,
@@ -1148,21 +1232,37 @@ impl CurvineFileSystem {
         file_gid: u32,
         mode: u32,
     ) -> FuseResult<()> {
+        let in_file_group = FuseUtils::caller_in_file_group(header.gid, file_gid, header.pid);
+        Self::check_utime_setattr_permission_with_membership(
+            check_permission,
+            valid,
+            header,
+            file_uid,
+            mode,
+            in_file_group,
+        )
+    }
+
+    fn check_utime_setattr_permission_with_membership(
+        check_permission: bool,
+        valid: u32,
+        header: &fuse_in_header,
+        file_uid: u32,
+        mode: u32,
+        in_file_group: bool,
+    ) -> FuseResult<()> {
         let caller_uid = header.uid;
-        let caller_gid = header.gid;
-        let caller_pid = header.pid;
         if !check_permission || caller_uid == 0 || caller_uid == file_uid {
             return Ok(());
         }
 
         let setting_now = (valid & (FATTR_ATIME_NOW | FATTR_MTIME_NOW)) != 0;
         if setting_now {
-            let permission_bits =
-                if FuseUtils::caller_in_file_group(caller_gid, file_gid, caller_pid) {
-                    (mode >> 3) & 0o7
-                } else {
-                    mode & 0o7
-                };
+            let permission_bits = if in_file_group {
+                (mode >> 3) & 0o7
+            } else {
+                mode & 0o7
+            };
             if Self::permission_mask_allows(permission_bits, libc::W_OK as u32) {
                 return Ok(());
             }
@@ -1566,6 +1666,7 @@ impl fs::FileSystem for CurvineFileSystem {
         let cur_status = self.state.fs_stat(op.header.nodeid, None).await?;
         let file_uid = self.resolve_file_uid(&cur_status.owner);
         let file_gid = self.resolve_file_gid(&cur_status.group);
+        let caller = CallerCredentials::new(op.header, self.conf.check_permission);
         // Normalize the (uid_t)-1 sentinel from chown(2)/fchown/lchown here so downstream
         // permission checks and SetAttrOpts persistence both see "attribute not present"
         // rather than the literal 4294967295.
@@ -1587,21 +1688,39 @@ impl fs::FileSystem for CurvineFileSystem {
         let skip_traverse = (op.arg.valid & FATTR_FH) != 0;
 
         if !skip_traverse {
-            self.check_traverse_permissions(op.header.nodeid, op.header)
+            self.check_traverse_permissions_with_caller(op.header.nodeid, op.header, &caller)
                 .await?;
         }
 
         if Self::is_time_only_setattr(op.arg.valid) {
-            Self::check_utime_setattr_permission(
+            let in_file_group = if op.header.uid != 0
+                && op.header.uid != file_uid
+                && op.header.gid != file_gid
+            {
+                caller.in_group(op.header.gid, file_gid).await
+            } else {
+                op.header.gid == file_gid
+            };
+            Self::check_utime_setattr_permission_with_membership(
                 self.conf.check_permission,
                 op.arg.valid,
                 op.header,
                 file_uid,
-                file_gid,
                 cur_status.mode,
+                in_file_group,
             )?;
         } else {
-            Self::check_setattr_permission(
+            let target_gid_in_group = match target_gid {
+                Some(gid)
+                    if gid != file_gid
+                        && op.header.uid == file_uid
+                        && op.header.gid != gid =>
+                {
+                    caller.in_group(op.header.gid, gid).await
+                }
+                _ => true,
+            };
+            Self::check_setattr_permission_with_membership(
                 self.conf.check_permission,
                 op.header,
                 file_uid,
@@ -1609,6 +1728,7 @@ impl fs::FileSystem for CurvineFileSystem {
                 op.arg.valid,
                 target_uid,
                 target_gid,
+                target_gid_in_group,
             )?;
         }
 
@@ -1622,7 +1742,13 @@ impl fs::FileSystem for CurvineFileSystem {
             self.conf.check_permission,
             op.header.uid,
         ) {
-            self.check_access_permissions(&cur_status, op.header, libc::W_OK as u32)?;
+            self.check_access_permissions_for_caller(
+                &cur_status,
+                op.header,
+                libc::W_OK as u32,
+                &caller,
+            )
+            .await?;
         }
 
         // Convert setattr to opts with UID/GID numeric fallback
@@ -1630,8 +1756,11 @@ impl fs::FileSystem for CurvineFileSystem {
 
         if (op.arg.valid & FATTR_MODE) != 0 {
             if let Some(mode) = opts.mode {
-                let in_file_group =
-                    FuseUtils::caller_in_file_group(op.header.gid, file_gid, op.header.pid);
+                let in_file_group = if op.header.uid != 0 && op.header.gid != file_gid {
+                    caller.in_group(op.header.gid, file_gid).await
+                } else {
+                    op.header.gid == file_gid
+                };
                 opts.mode = Some(FuseUtils::normalize_chmod_mode(
                     mode,
                     op.header.uid,
@@ -1692,7 +1821,9 @@ impl fs::FileSystem for CurvineFileSystem {
         if op.header.uid == 0 {
             Self::check_root_access_permissions(&status)
         } else {
-            self.check_access_permissions(&status, op.header, op.arg.mask)
+            let caller = CallerCredentials::new(op.header, self.conf.check_permission);
+            self.check_access_permissions_for_caller(&status, op.header, op.arg.mask, &caller)
+                .await
         }
     }
 
@@ -2135,9 +2266,10 @@ impl fs::FileSystem for CurvineFileSystem {
         let name = try_option!(op.name.to_str());
         let oldnodeid = op.arg.oldnodeid;
         let parent_ino = op.header.nodeid;
+        let caller = CallerCredentials::new(op.header, self.conf.check_permission);
 
         // Linux vfs_link requires MAY_WRITE|MAY_EXEC on the destination parent.
-        self.check_permissions(op.header, (libc::W_OK | libc::X_OK) as u32)
+        self.check_permissions_with_caller(op.header, (libc::W_OK | libc::X_OK) as u32, &caller)
             .await?;
 
         // Sticky may_link checks use dcache only. Missing dcache entries must not
@@ -2183,7 +2315,13 @@ impl fs::FileSystem for CurvineFileSystem {
             };
             let file_uid = self.resolve_file_uid(&src_status.owner);
             let has_read_write = self
-                .check_access_permissions(&src_status, op.header, (libc::R_OK | libc::W_OK) as u32)
+                .check_access_permissions_for_caller(
+                    &src_status,
+                    op.header,
+                    (libc::R_OK | libc::W_OK) as u32,
+                    &caller,
+                )
+                .await
                 .is_ok();
             Self::check_protected_hardlink(
                 true,
@@ -2808,17 +2946,24 @@ mod tests {
             assert_eq!((attr.uid, attr.gid), (id, id));
             for action in [OpenAction::WriteOnly, OpenAction::ReadWrite] {
                 let mask = CurvineFileSystem::open_userspace_acl_mask(action).unwrap();
-                fs.check_access_permissions(&status, &caller, mask).unwrap();
+                let no_groups = crate::fuse_utils::CallerProcessStatus::default();
+                fs.check_access_permissions(&status, &caller, mask, &no_groups)
+                    .unwrap();
                 // Non-Linux builds bypass permission bits entirely.
                 #[cfg(target_os = "linux")]
                 {
                     let denied = fs
-                        .check_access_permissions(&status, &hdr(id + 1, id + 1, 0), mask)
+                        .check_access_permissions(
+                            &status,
+                            &hdr(id + 1, id + 1, 0),
+                            mask,
+                            &no_groups,
+                        )
                         .unwrap_err();
                     assert_eq!(denied.errno(), libc::EACCES);
                 }
                 if mode == 0o660 {
-                    fs.check_access_permissions(&status, &hdr(id + 1, id, 0), mask)
+                    fs.check_access_permissions(&status, &hdr(id + 1, id, 0), mask, &no_groups)
                         .unwrap();
                 }
             }
@@ -2943,6 +3088,62 @@ mod tests {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = b_ino;
+    }
+
+    #[test]
+    fn traverse_permissions_resolve_caller_credentials_once_across_ancestors() {
+        use super::CurvineFileSystem;
+        use crate::FUSE_ROOT_ID;
+        use curvine_config::ClusterConf;
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use std::sync::Arc;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        let mut conf = ClusterConf::default();
+        conf.fuse.check_permission = true;
+        conf.fuse.enable_meta_cache = Some(true);
+        conf.fuse.metrics_enabled = false;
+        let fs = CurvineFileSystem::new(conf, rt.clone()).unwrap();
+
+        let dir_status = |id: i64, name: &str| {
+            let mut status = FileStatus::with_name(id, name.to_string(), true);
+            status.mode = 0o001;
+            status.owner = "0".to_string();
+            status.group = "4242".to_string();
+            status
+        };
+        #[cfg(target_os = "linux")]
+        {
+            let _ = fs
+                .state
+                .update_status(FUSE_ROOT_ID, None, &dir_status(1, ""));
+            let f_ino = {
+                let mut dir = fs.state.dir_write();
+                let a = dir
+                    .lookup(FUSE_ROOT_ID, "a", dir_status(2, "a"), true)
+                    .unwrap()
+                    .ino;
+                let b = dir
+                    .lookup(a, "b", dir_status(3, "b"), true)
+                    .unwrap()
+                    .ino;
+                dir.lookup(
+                    b,
+                    "f",
+                    FileStatus::with_name(4, "f".to_string(), false),
+                    true,
+                )
+                .unwrap()
+                .ino
+            };
+
+            let header = hdr(1000, 1000, std::process::id());
+            crate::FuseUtils::clear_caller_status_cache();
+            crate::FuseUtils::reset_proc_status_reads();
+            rt.block_on(fs.check_traverse_permissions(f_ino, &header))
+                .unwrap();
+            assert_eq!(crate::FuseUtils::proc_status_reads(), 1);
+        }
     }
 
     #[test]
