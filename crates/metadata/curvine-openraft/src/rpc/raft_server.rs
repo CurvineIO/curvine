@@ -126,6 +126,19 @@ impl<SM: SnapshotReportHandler> RaftHandler<SM> {
         }
 
         let snapshot = req.snapshot;
+        let mut data = SnapshotFetcher::new(
+            self.node_id,
+            &self.conf,
+            self.factory.clone(),
+            snapshot.data,
+        )?
+        .fetch()
+        .await?;
+        data.node_id = self.node_id;
+        let snapshot = crate::StoredSnapshot {
+            meta: snapshot.meta,
+            data,
+        };
         let accepted = self
             .raft
             .with_state_machine(move |sm| {

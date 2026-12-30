@@ -27,6 +27,7 @@ pub mod codec;
 pub mod log;
 pub mod rpc;
 pub mod snapshot;
+pub mod state_machine;
 
 mod lab_error;
 pub use lab_error::LabError;
