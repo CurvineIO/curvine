@@ -350,7 +350,8 @@ impl ConnectionRegistry {
     }
 }
 
-/// Unlists a connection and frees its slot when its task ends, also by panic.
+/// Unlists a connection and frees its slot when its task ends. That includes a
+/// panic where panics unwind; release builds abort the process instead.
 struct ConnectionGuard {
     registry: Rc<ConnectionRegistry>,
     id: u64,
@@ -590,18 +591,20 @@ mod tests {
         );
         assert!(rejection(&shards, ()).contains("limit"));
 
-        // Only shard 1 gets room, so shard 0's turn must overflow to it.
+        // Only shard 1 gets room. Every attempt takes a turn, so there are no
+        // retries here: one of the next two turns is shard 0's and must overflow.
+        drop(clients.remove(3));
         drop(clients.remove(1));
         let deadline = Instant::now() + WAIT;
-        let mut next = loop {
-            let (client, server) = pair();
-            if shards.try_attach(server, ()).is_ok() {
-                break client;
-            }
-            assert!(Instant::now() < deadline, "the slot was not released");
+        while shards.shards[1].connections.available_permits() < 2 {
+            assert!(Instant::now() < deadline, "the slots were not released");
             thread::sleep(Duration::from_millis(10));
-        };
-        assert_eq!(shard_of(&mut next), "orpc-compio-1");
+        }
+        let mut overflowed = [attach(&shards, ()), attach(&shards, ())];
+        assert_eq!(
+            overflowed.each_mut().map(shard_of),
+            ["orpc-compio-1", "orpc-compio-1"]
+        );
     }
 
     #[test]
