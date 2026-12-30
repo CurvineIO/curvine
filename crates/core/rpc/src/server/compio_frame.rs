@@ -391,6 +391,17 @@ mod tests {
             BufResult(Ok(len), buf)
         }
 
+        // The default passes one segment to `write`, so no call would span two.
+        async fn write_vectored<T: IoVectoredBuf>(&mut self, buf: T) -> BufResult<usize, T> {
+            let mut remaining = self.limit;
+            for segment in buf.iter_slice() {
+                let len = segment.len().min(remaining);
+                self.written.extend_from_slice(&segment[..len]);
+                remaining -= len;
+            }
+            BufResult(Ok(self.limit - remaining), buf)
+        }
+
         async fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
@@ -489,6 +500,24 @@ mod tests {
         let progress = CompioReadProgress::new();
 
         block_on(frame.read(&mut reader, &progress, Duration::from_millis(200), true))
+            .unwrap()
+            .unwrap();
+
+        assert!(progress.is_expired());
+    }
+
+    #[test]
+    fn slow_drip_does_not_restart_the_partial_frame_deadline() {
+        let frame = CompioRpcFrame::new(1024).unwrap();
+        let bytes = encode(&request(6, b"header", b"payload"));
+        // Every gap is inside the timeout, but together they exceed it.
+        let mut reader = ScriptedReader::default();
+        for chunk in bytes.chunks(bytes.len().div_ceil(4)) {
+            reader = reader.then_after(Duration::from_millis(200), chunk.to_vec());
+        }
+        let progress = CompioReadProgress::new();
+
+        block_on(frame.read(&mut reader, &progress, Duration::from_millis(500), false))
             .unwrap()
             .unwrap();
 
