@@ -15,7 +15,6 @@
 use curvine_io::{IOError, IOResult};
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::str::FromStr;
 
 /// RPC network transport selected by server configuration.
 ///
@@ -65,32 +64,26 @@ impl fmt::Display for NetworkBackend {
     }
 }
 
-impl FromStr for NetworkBackend {
-    type Err = IOError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "tokio" => Ok(Self::Tokio),
-            "compio" => Ok(Self::Compio),
-            _ => Err(IOError::create(format!(
-                "unknown network backend {value:?}; expected tokio or compio"
-            ))),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::NetworkBackend;
+    use serde::de::value::{Error, StrDeserializer};
+    use serde::de::IntoDeserializer;
+    use serde::Deserialize;
+
+    fn parse(name: &str) -> Result<NetworkBackend, Error> {
+        let name: StrDeserializer<'_, Error> = name.into_deserializer();
+        NetworkBackend::deserialize(name)
+    }
 
     #[test]
-    fn names_round_trip_and_unknown_names_are_rejected() {
+    fn names_match_the_configuration_and_unknown_names_are_rejected() {
         for backend in [NetworkBackend::Tokio, NetworkBackend::Compio] {
-            assert_eq!(backend.as_str().parse::<NetworkBackend>().unwrap(), backend);
+            assert_eq!(parse(backend.as_str()).unwrap(), backend);
             assert_eq!(backend.to_string(), backend.as_str());
         }
-        assert!("reactor".parse::<NetworkBackend>().is_err());
-        assert!("Tokio".parse::<NetworkBackend>().is_err());
+        assert!(parse("reactor").is_err());
+        assert!(parse("Tokio").is_err());
     }
 
     #[test]

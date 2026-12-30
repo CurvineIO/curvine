@@ -99,7 +99,9 @@ impl ServerConf {
     fn validate_compio(&self) -> IOResult<()> {
         // Compio bounds every receive with this timeout; zero would disable the bound.
         if self.timeout_ms == 0 {
-            return err_box!("timeout_ms must be greater than zero for the compio backend");
+            return err_box!(
+                "timeout_ms (worker.io_timeout) must be greater than zero for the compio backend"
+            );
         }
         self.compio.validate()
     }
@@ -177,7 +179,7 @@ mod tests {
         let mut conf = conf();
         conf.timeout_ms = 0;
         let error = conf.validate_compio().unwrap_err().to_string();
-        assert!(error.contains("timeout_ms"), "{error}");
+        assert!(error.contains("worker.io_timeout"), "{error}");
     }
 
     #[test]
