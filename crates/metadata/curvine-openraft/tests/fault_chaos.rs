@@ -14,6 +14,7 @@
 
 #![cfg(feature = "fault-injection")]
 
+use std::ops::Deref;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -26,12 +27,41 @@ use curvine_openraft::state_machine::{KVStateMachine, KvCommand};
 use curvine_openraft::{LabGroup, LabNode, LabResponse, RaftNode};
 use curvine_rocksdb::{DBConf, DBEngine};
 use curvine_rpc::handler::LimitConf;
+use curvine_rpc::server::ServerStateListener;
 use curvine_runtime::common::{FastHashMap, Utils};
 use curvine_runtime::runtime::Runtime;
 use openraft_core::type_config::async_runtime::WatchReceiver;
 use openraft_core::ReadPolicy;
 
-type TestNode = RaftNode<RocksLogStorage, KVStateMachine>;
+type RawTestNode = RaftNode<RocksLogStorage, KVStateMachine>;
+
+struct TestNode {
+    node: RawTestNode,
+    listener: ServerStateListener,
+    stop: Arc<tokio::sync::Notify>,
+}
+
+impl Deref for TestNode {
+    type Target = RawTestNode;
+
+    fn deref(&self) -> &Self::Target {
+        &self.node
+    }
+}
+
+impl TestNode {
+    async fn shutdown(mut self) {
+        self.node.shutdown().await.unwrap();
+        self.stop.notify_one();
+        self.listener.wait_shutdown().await.unwrap();
+    }
+}
+
+impl Drop for TestNode {
+    fn drop(&mut self) {
+        self.stop.notify_one();
+    }
+}
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -96,17 +126,21 @@ async fn start_node(peer: &RaftPeer, peers: &[RaftPeer], rt: Arc<Runtime>) -> Te
         .await
         .unwrap();
 
-    let mut listener = RaftServer::new(
+    let (mut listener, stop) = RaftServer::new(
         node.id(),
         node.raft().clone(),
         factory,
         conf,
         LimitConf::new(64, 1024),
     )
-    .start();
+    .start_with_stop();
     listener.wait_startup().await.unwrap();
 
-    node
+    TestNode {
+        node,
+        listener,
+        stop,
+    }
 }
 
 async fn read(node: &TestNode, key: &str) -> Option<Vec<u8>> {
@@ -138,6 +172,26 @@ async fn follower_read(leader: &TestNode, follower: &TestNode, key: &str) -> Opt
         .unwrap();
     follower.wait_read_ready(auth, TIMEOUT).await.unwrap();
     read(follower, key).await
+}
+
+async fn wait_rule_executed(faults: &FaultRuntime, rule_id: &str, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let executed = faults
+            .status()
+            .rules
+            .into_iter()
+            .find(|rule| rule.id == rule_id)
+            .is_some_and(|rule| rule.executions > 0);
+        if executed {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "fault rule {rule_id} was never executed"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 fn drop_link(faults: &FaultRuntime, source: u64, target: u64, message: &str) {
@@ -239,16 +293,31 @@ async fn openraft_network_faults_keep_quorum_and_fail_over() {
         "openraft.network.after_send was never executed"
     );
 
-    // One-way loss from a follower to the leader: the leader still commits
-    // through the other follower, and the follower keeps applying entries it
-    // receives from the leader even though its replies are dropped.
+    // One-way loss of AppendEntries responses from a follower to the leader:
+    // the leader still commits through the other follower, and the follower
+    // keeps applying entries it receives from the leader even though its
+    // replies never reach the leader.
     let follower_id = nodes
         .iter()
         .find(|node| node.id() != leader_id)
         .unwrap()
         .id();
-    drop_link(faults, follower_id, leader_id, "follower reply lost");
+    let response_loss_id = format!(
+        "drop-response-{leader_id}-{follower_id}-{}",
+        Utils::rand_id()
+    );
+    let response_loss = FaultRuleBuilder::named("openraft.network.after_send")
+        .matches("source", leader_id as i64)
+        .unwrap()
+        .matches("target", follower_id as i64)
+        .unwrap()
+        .matches("code", RaftCode::AppendEntries as i8 as i64)
+        .unwrap()
+        .return_error("follower reply lost")
+        .unwrap();
+    faults.configure(&response_loss_id, response_loss).unwrap();
     write(leader, KvCommand::set("k2", "v2")).await;
+    wait_rule_executed(faults, &response_loss_id, TIMEOUT).await;
     assert_eq!(leader_read(leader, "k2").await, Some(b"v2".to_vec()));
     for follower in nodes.iter().filter(|node| node.id() != leader_id) {
         assert_eq!(
@@ -302,7 +371,7 @@ async fn openraft_network_faults_keep_quorum_and_fail_over() {
 
     faults.clear().unwrap();
     for node in nodes {
-        node.shutdown().await.unwrap();
+        node.shutdown().await;
     }
 }
 
@@ -311,12 +380,6 @@ async fn pre_vote_keeps_an_isolated_follower_from_disrupting_the_leader() {
     let _guard = lock_fault_tests();
     let faults = FaultRuntime::process();
     faults.clear().unwrap();
-    let pre_vote_rule = FaultRuleBuilder::named("openraft.network.before_send")
-        .matches("code", RaftCode::PreVote as i8 as i64)
-        .unwrap()
-        .record()
-        .unwrap();
-    faults.configure("a-record-prevote", pre_vote_rule).unwrap();
 
     let peers = test_peers();
     let rt = Arc::new(Runtime::new("openraft-fault-chaos", 2, 2));
@@ -360,24 +423,15 @@ async fn pre_vote_keeps_an_isolated_follower_from_disrupting_the_leader() {
             "isolated follower hears nothing",
         );
     }
-
-    let deadline = Instant::now() + TIMEOUT;
-    loop {
-        let executed = faults
-            .status()
-            .rules
-            .into_iter()
-            .find(|rule| rule.id == "a-record-prevote")
-            .is_some_and(|rule| rule.executions > 0);
-        if executed {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "isolated follower never attempted a pre-vote"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    let prevote_rule = FaultRuleBuilder::named("openraft.network.before_send")
+        .matches("source", isolated_id as i64)
+        .unwrap()
+        .matches("code", RaftCode::PreVote as i8 as i64)
+        .unwrap()
+        .record()
+        .unwrap();
+    faults.configure("a-record-prevote", prevote_rule).unwrap();
+    wait_rule_executed(faults, "a-record-prevote", TIMEOUT).await;
 
     assert_eq!(
         isolated.raft().metrics().borrow_watched().current_term,
@@ -404,6 +458,6 @@ async fn pre_vote_keeps_an_isolated_follower_from_disrupting_the_leader() {
 
     faults.clear().unwrap();
     for node in nodes {
-        node.shutdown().await.unwrap();
+        node.shutdown().await;
     }
 }

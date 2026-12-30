@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::ops::Deref;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,13 +24,42 @@ use curvine_openraft::state_machine::{KVStateMachine, KvCommand};
 use curvine_openraft::{LabError, LabGroup, LabNode, LabResponse, RaftNode, StoredSnapshot};
 use curvine_rocksdb::{DBConf, DBEngine};
 use curvine_rpc::handler::LimitConf;
+use curvine_rpc::server::ServerStateListener;
 use curvine_runtime::common::{FastHashMap, FileUtils, Utils};
 use curvine_runtime::runtime::Runtime;
 use openraft_core::storage::RaftLogStorage;
 use openraft_core::type_config::async_runtime::WatchReceiver;
 use openraft_core::ReadPolicy;
 
-type TestNode = RaftNode<RocksLogStorage, KVStateMachine>;
+type RawTestNode = RaftNode<RocksLogStorage, KVStateMachine>;
+
+struct TestNode {
+    node: RawTestNode,
+    listener: ServerStateListener,
+    stop: Arc<tokio::sync::Notify>,
+}
+
+impl Deref for TestNode {
+    type Target = RawTestNode;
+
+    fn deref(&self) -> &Self::Target {
+        &self.node
+    }
+}
+
+impl TestNode {
+    async fn shutdown(mut self) {
+        self.node.shutdown().await.unwrap();
+        self.stop.notify_one();
+        self.listener.wait_shutdown().await.unwrap();
+    }
+}
+
+impl Drop for TestNode {
+    fn drop(&mut self) {
+        self.stop.notify_one();
+    }
+}
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -103,17 +133,21 @@ async fn start_node_with(
         .await
         .unwrap();
 
-    let mut listener = RaftServer::new(
+    let (mut listener, stop) = RaftServer::new(
         node.id(),
         node.raft().clone(),
         factory,
         conf,
         LimitConf::new(64, 1024),
     )
-    .start();
+    .start_with_stop();
     listener.wait_startup().await.unwrap();
 
-    node
+    TestNode {
+        node,
+        listener,
+        stop,
+    }
 }
 
 async fn start_node(peer: &RaftPeer, peers: &[RaftPeer], rt: Arc<Runtime>) -> TestNode {
@@ -264,7 +298,7 @@ async fn late_follower_downloads_and_installs_the_leaders_snapshot() {
 
     nodes.push(late);
     for node in nodes {
-        node.shutdown().await.unwrap();
+        node.shutdown().await;
     }
 }
 
@@ -357,19 +391,29 @@ async fn follower_rejects_snapshot_report_and_leader_accepts_it() {
     );
 
     write(leader, KvCommand::set("k2", "v2")).await;
-    let mut newer = snapshot.clone();
-    newer.meta.last_log_id.as_mut().unwrap().index += 1;
+    let follower = nodes.iter().find(|node| node.id() == follower_id).unwrap();
+    assert_eq!(
+        follower_read(leader, follower, "k2").await,
+        Some(b"v2".to_vec())
+    );
+    follower.trigger_snapshot().await.unwrap();
+    let follower_snapshot = wait_for_snapshot(follower, snapshot.index() + 1, TIMEOUT).await;
+    assert_eq!(follower_snapshot.index(), snapshot.index() + 1);
+    assert_ne!(
+        follower_snapshot.data.files_data.dir, snapshot.data.files_data.dir,
+        "the reported snapshot must be created by the follower after k2"
+    );
     assert!(
         factory
             .client(leader_id)
-            .report_snapshot(&newer)
+            .report_snapshot(&follower_snapshot)
             .await
             .unwrap(),
         "the leader must accept a newer snapshot report"
     );
 
     for node in nodes {
-        node.shutdown().await.unwrap();
+        node.shutdown().await;
     }
 }
 
@@ -432,7 +476,7 @@ async fn leader_transfer_moves_leadership_and_keeps_data() {
     }
 
     for node in nodes {
-        node.shutdown().await.unwrap();
+        node.shutdown().await;
     }
 }
 
@@ -477,6 +521,6 @@ async fn three_nodes_elect_one_leader_and_replicate_writes() {
     }
 
     for node in nodes {
-        node.shutdown().await.unwrap();
+        node.shutdown().await;
     }
 }
