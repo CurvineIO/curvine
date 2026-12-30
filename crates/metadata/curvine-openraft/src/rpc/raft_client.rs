@@ -89,6 +89,7 @@ impl RaftClient {
                 "code" => code_value,
                 "ok" => result.is_ok(),
             },
+            return_error: |fault| async move { Err(LabError::other(fault.message)) },
         }
         let response = result.map_err(|(_, e)| e)?;
         response.check_error_ext::<LabError>()?;
