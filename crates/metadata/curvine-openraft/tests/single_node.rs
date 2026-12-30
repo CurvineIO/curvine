@@ -150,7 +150,21 @@ async fn restarted_node_recovers_committed_state_and_accepts_writes() {
     };
 
     {
-        let mut reopened = RocksLogStorage::new(conf.db_conf(), false).unwrap();
+        // The state machine worker can briefly retain a log-reader clone after
+        // RaftCore exits, so wait for the RocksDB lock before reopening it.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut reopened = loop {
+            match RocksLogStorage::new(conf.db_conf(), false) {
+                Ok(store) => break store,
+                Err(err)
+                    if err.to_string().contains("lock hold")
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(err) => panic!("failed to reopen journal: {err}"),
+            }
+        };
         let state = reopened.get_log_state().await.unwrap();
         assert_eq!(
             state.last_log_id,
