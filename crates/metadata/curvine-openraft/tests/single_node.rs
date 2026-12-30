@@ -23,6 +23,7 @@ use curvine_openraft::{LabGroup, LabNode, LabResponse, RaftNode};
 use curvine_rocksdb::{DBConf, DBEngine};
 use curvine_runtime::common::{FastHashMap, Utils};
 use curvine_runtime::runtime::Runtime;
+use openraft_core::storage::{RaftLogReader, RaftLogStorage};
 use openraft_core::ReadPolicy;
 
 /// A group of one: the factory is never asked for a client.
@@ -124,14 +125,57 @@ async fn submit_write_reports_commit_before_completion() {
 async fn restarted_node_recovers_committed_state_and_accepts_writes() {
     let conf = test_conf();
     let kv_dir = Utils::test_sub_dir(format!("openraft-single-kv-{}", Utils::rand_id()));
-    {
+    let (original_vote, original_committed, original_tail, original_index) = {
         let node = start_node_with(conf.clone(), kv_dir.clone(), true).await;
         let response = node
             .client_write(KvCommand::set("k1", "v1").encode())
             .await
             .unwrap();
         assert_eq!(response, LabResponse::Applied);
+        let mut log_storage = node.log_storage().clone();
+        let state = log_storage.get_log_state().await.unwrap();
+        let vote = log_storage.read_vote().await.unwrap();
+        let committed = log_storage.read_committed().await.unwrap();
+        let tail = state
+            .last_log_id
+            .expect("the applied write must leave a log tail");
+        assert!(vote.is_some(), "the elected leader must persist its vote");
+        assert_eq!(
+            committed,
+            Some(tail),
+            "the committed log id must reach the log tail"
+        );
         node.shutdown().await.unwrap();
+        (vote, committed, tail, tail.index)
+    };
+
+    {
+        let mut reopened = RocksLogStorage::new(conf.db_conf(), false).unwrap();
+        let state = reopened.get_log_state().await.unwrap();
+        assert_eq!(
+            state.last_log_id,
+            Some(original_tail),
+            "reopened journal must keep its log tail"
+        );
+        assert_eq!(
+            reopened.read_vote().await.unwrap(),
+            original_vote,
+            "reopened journal must keep its vote"
+        );
+        assert_eq!(
+            reopened.read_committed().await.unwrap(),
+            original_committed,
+            "reopened journal must keep its committed position"
+        );
+        let entries = reopened
+            .try_get_log_entries(1..=original_index)
+            .await
+            .unwrap();
+        assert_eq!(
+            entries.len() as u64,
+            original_index,
+            "reopened journal must retain every committed entry"
+        );
     }
 
     let node = start_node_with(conf, kv_dir, false).await;
@@ -142,6 +186,15 @@ async fn restarted_node_recovers_committed_state_and_accepts_writes() {
         .unwrap();
     assert_eq!(response, LabResponse::Applied);
     assert_eq!(linearizable_read(&node, "k2").await, Some(b"v2".to_vec()));
+    let mut log_storage = node.log_storage().clone();
+    let state = log_storage.get_log_state().await.unwrap();
+    assert!(
+        state
+            .last_log_id
+            .is_some_and(|tail| tail.index > original_index),
+        "next write must advance beyond original log index {original_index}: {:?}",
+        state.last_log_id
+    );
 
     node.shutdown().await.unwrap();
 }

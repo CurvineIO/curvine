@@ -348,6 +348,30 @@ async fn openraft_network_faults_keep_quorum_and_fail_over() {
 
     write(new_leader, KvCommand::set("k3", "v3")).await;
     assert_eq!(leader_read(new_leader, "k3").await, Some(b"v3".to_vec()));
+    assert_eq!(leader_read(new_leader, "k1").await, Some(b"v1".to_vec()));
+    assert_eq!(leader_read(new_leader, "k2").await, Some(b"v2".to_vec()));
+
+    // The isolated old leader cannot establish a read quorum or commit writes.
+    let isolated_read = tokio::time::timeout(
+        Duration::from_secs(2),
+        leader.authorize_read(ReadPolicy::ReadIndex, Duration::from_millis(500)),
+    )
+    .await;
+    match isolated_read {
+        Err(_) | Ok(Err(_)) => {}
+        Ok(Ok(_)) => panic!("isolated old leader must not authorize a read"),
+    }
+    let isolated_write = tokio::time::timeout(
+        Duration::from_secs(2),
+        leader
+            .raft()
+            .client_write(KvCommand::set("minority", "lost").encode()),
+    )
+    .await;
+    match isolated_write {
+        Err(_) | Ok(Err(_)) => {}
+        Ok(Ok(_)) => panic!("isolated old leader must not commit a write"),
+    }
 
     // Heal the partition. The old leader steps down and catches up onto the
     // new leader's log; all three members then serve the same linearizable view.
@@ -362,6 +386,14 @@ async fn openraft_network_faults_keep_quorum_and_fail_over() {
         assert_eq!(
             follower_read(new_leader, follower, "k1").await,
             Some(b"v1".to_vec())
+        );
+        assert_eq!(
+            follower_read(new_leader, follower, "k2").await,
+            Some(b"v2".to_vec())
+        );
+        assert_eq!(
+            follower_read(new_leader, follower, "k3").await,
+            Some(b"v3".to_vec())
         );
         assert_eq!(
             follower_read(new_leader, follower, "k4").await,
