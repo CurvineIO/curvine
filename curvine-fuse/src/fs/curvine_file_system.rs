@@ -633,10 +633,20 @@ impl CurvineFileSystem {
             }
         }
 
-        let dest_exists =
-            flags.exchange_mode() || self.state.fs_stat(new_parent, Some(new_name)).await.is_ok();
+        let mut dest_status = if flags.exchange_mode() {
+            None
+        } else {
+            self.state
+                .fs_stat(new_parent, Some(new_name))
+                .await
+                .ok()
+        };
+        let dest_exists = flags.exchange_mode() || dest_status.is_some();
         if dest_exists && new_parent_status.mode & libc::S_ISVTX as u32 != 0 {
-            let dest_status = self.state.fs_stat(new_parent, Some(new_name)).await?;
+            if dest_status.is_none() {
+                dest_status = Some(self.state.fs_stat(new_parent, Some(new_name)).await?);
+            }
+            let dest_status = dest_status.as_ref().expect("destination status resolved");
             let parent_uid = self.resolve_file_uid_async(&new_parent_status.owner).await;
             let dest_uid = self.resolve_file_uid_async(&dest_status.owner).await;
             if header.uid != parent_uid && header.uid != dest_uid {
@@ -726,7 +736,7 @@ impl CurvineFileSystem {
         let meta_ttl = self.conf.effective_meta_cache_ttl().as_millis() as u64;
         // Snapshot the whole ancestor chain under one read guard so traversal cost
         // does not grow lock acquisitions with path depth.
-        let (ancestors, missing) = {
+        let (ancestors, missing, cached_inos) = {
             let dir = self.state.dir_read();
             let mut dir_ino = match dir.get_inode(ino, None) {
                 None => {
@@ -741,11 +751,16 @@ impl CurvineFileSystem {
             };
 
             let mut ancestors = Vec::new();
+            let mut cached_inos = Vec::new();
             let mut missing = None;
             while dir_ino != 0 {
                 match dir.get_inode(dir_ino, None) {
                     Some(inode) => {
-                        ancestors.push((dir_ino, Self::traversal_cached_status(inode, meta_ttl)));
+                        let cached = Self::traversal_cached_status(inode, meta_ttl);
+                        if cached.is_some() {
+                            cached_inos.push(dir_ino);
+                        }
+                        ancestors.push((dir_ino, cached));
                         if inode.is_root() {
                             break;
                         }
@@ -758,7 +773,7 @@ impl CurvineFileSystem {
                     }
                 }
             }
-            (ancestors, missing)
+            (ancestors, missing, cached_inos)
         };
 
         for (dir_ino, cached_status) in ancestors {
@@ -782,10 +797,17 @@ impl CurvineFileSystem {
             .await?;
         }
 
-        match missing {
-            Some(dir_ino) => err_fuse!(libc::ENOENT, "inode {} not exists", dir_ino),
-            None => Ok(()),
+        if let Some(dir_ino) = missing {
+            return err_fuse!(libc::ENOENT, "inode {} not exists", dir_ino);
         }
+
+        let dir = self.state.dir_read();
+        for dir_ino in cached_inos {
+            if let Some(inode) = dir.get_inode(dir_ino, None) {
+                let _ = inode.refresh_cache_access(meta_ttl);
+            }
+        }
+        Ok(())
     }
 
     async fn check_access_permissions_for_caller(
@@ -969,6 +991,26 @@ impl CurvineFileSystem {
                 );
                 self.conf.gid
             }
+        }
+    }
+
+    async fn resolve_username_async(&self, uid: u32) -> String {
+        if let Some(cached) = sys::peek_username_by_uid(uid) {
+            return cached.unwrap_or_else(|| uid.to_string());
+        }
+        match tokio::task::spawn_blocking(move || sys::get_username_by_uid(uid)).await {
+            Ok(Some(name)) => name,
+            _ => uid.to_string(),
+        }
+    }
+
+    async fn resolve_groupname_async(&self, gid: u32) -> String {
+        if let Some(cached) = sys::peek_groupname_by_gid(gid) {
+            return cached.unwrap_or_else(|| gid.to_string());
+        }
+        match tokio::task::spawn_blocking(move || sys::get_groupname_by_gid(gid)).await {
+            Ok(Some(name)) => name,
+            _ => gid.to_string(),
         }
     }
 
@@ -1815,8 +1857,19 @@ impl fs::FileSystem for CurvineFileSystem {
             .await?;
         }
 
+        let owner = if (op.arg.valid & FATTR_UID) != 0 && op.arg.uid != u32::MAX {
+            Some(self.resolve_username_async(op.arg.uid).await)
+        } else {
+            None
+        };
+        let group = if (op.arg.valid & FATTR_GID) != 0 && op.arg.gid != u32::MAX {
+            Some(self.resolve_groupname_async(op.arg.gid).await)
+        } else {
+            None
+        };
         // Convert setattr to opts with UID/GID numeric fallback
-        let mut opts = FuseUtils::fuse_setattr_to_opts(op.arg)?;
+        let mut opts =
+            FuseUtils::fuse_setattr_to_opts_with_identities(op.arg, owner, group)?;
 
         if (op.arg.valid & FATTR_MODE) != 0 {
             if let Some(mode) = opts.mode {
@@ -2490,8 +2543,8 @@ impl fs::FileSystem for CurvineFileSystem {
             .await?;
         let link_path = self.state.get_path_common(id, Some(linkname))?;
         self.ensure_writable_path(&link_path)?;
-        let owner = sys::get_username_by_uid(op.header.uid).unwrap_or(op.header.uid.to_string());
-        let group = sys::get_groupname_by_gid(op.header.gid).unwrap_or(op.header.gid.to_string());
+        let owner = self.resolve_username_async(op.header.uid).await;
+        let group = self.resolve_groupname_async(op.header.gid).await;
         self.fs
             .symlink_with_owner_group(target, &link_path, false, Some(owner), Some(group))
             .await?;
@@ -3217,6 +3270,77 @@ mod tests {
             rt.block_on(fs.check_traverse_permissions(f_ino, &header))
                 .unwrap();
             assert_eq!(crate::FuseUtils::proc_status_reads(), 1);
+        }
+    }
+
+    #[test]
+    fn traverse_permissions_refreshes_cached_ancestor_freshness() {
+        use super::CurvineFileSystem;
+        use crate::FUSE_ROOT_ID;
+        use curvine_config::ClusterConf;
+        use curvine_runtime::common::LocalTime;
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use std::sync::Arc;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        let mut conf = ClusterConf::default();
+        conf.fuse.check_permission = true;
+        conf.fuse.enable_meta_cache = Some(true);
+        conf.fuse.metrics_enabled = false;
+        let fs = CurvineFileSystem::new(conf, rt.clone()).unwrap();
+        let meta_ttl = fs.conf.effective_meta_cache_ttl().as_millis() as u64;
+
+        let dir_status = |id: i64, name: &str| {
+            let mut status = FileStatus::with_name(id, name.to_string(), true);
+            status.mode = 0o755;
+            status.owner = "0".to_string();
+            status.group = "0".to_string();
+            status
+        };
+        let _ = fs
+            .state
+            .update_status(FUSE_ROOT_ID, None, &dir_status(1, ""));
+        let (a_ino, b_ino, f_ino) = {
+            let mut dir = fs.state.dir_write();
+            let a = dir
+                .lookup(FUSE_ROOT_ID, "a", dir_status(2, "a"), true)
+                .unwrap()
+                .ino;
+            let b = dir
+                .lookup(a, "b", dir_status(3, "b"), true)
+                .unwrap()
+                .ino;
+            let f = dir
+                .lookup(
+                    b,
+                    "f",
+                    FileStatus::with_name(4, "f".to_string(), false),
+                    true,
+                )
+                .unwrap()
+                .ino;
+            (a, b, f)
+        };
+        let old = LocalTime::mills().saturating_sub(meta_ttl / 2);
+        for ino in [FUSE_ROOT_ID, a_ino, b_ino] {
+            fs.state
+                .dir_read()
+                .get_inode(ino, None)
+                .unwrap()
+                .last_access
+                .set(old);
+        }
+
+        let header = hdr(1000, 1000, 1);
+        rt.block_on(fs.check_traverse_permissions(f_ino, &header))
+            .unwrap();
+
+        let dir = fs.state.dir_read();
+        for ino in [FUSE_ROOT_ID, a_ino, b_ino] {
+            assert!(
+                dir.get_inode(ino, None).unwrap().last_access.get() > old,
+                "ancestor ino {ino} should have refreshed freshness"
+            );
         }
     }
 
@@ -4669,7 +4793,7 @@ mod tests {
                     .unwrap()
                     .ino;
                 tree.forget(ino, 1).unwrap();
-                tree.get_inode_mut(ino, None).unwrap().last_access = 0;
+                tree.get_inode_mut(ino, None).unwrap().last_access.set(0);
                 ino
             };
             fs.state.clear().unwrap();
@@ -4805,7 +4929,7 @@ mod tests {
                     .dir_write()
                     .get_inode_mut(dir_ino, None)
                     .unwrap()
-                    .last_access = 0;
+                    .last_access.set(0);
                 fs.state.clear().unwrap();
                 assert!(fs.state.get_path(ino).is_err(), "ancestor must be evicted");
                 assert!(
@@ -4912,7 +5036,7 @@ mod tests {
                     .dir_write()
                     .get_inode_mut(dir_b, None)
                     .unwrap()
-                    .last_access = 0;
+                    .last_access.set(0);
                 fs.state.clear().unwrap();
                 assert!(fs.state.get_path(a_ino).is_err());
 
@@ -4992,7 +5116,7 @@ mod tests {
                     .dir_write()
                     .get_inode_mut(dir_ino, None)
                     .unwrap()
-                    .last_access = 0;
+                    .last_access.set(0);
                 fs.state.clear().unwrap();
                 assert!(fs.state.get_path(ino).is_err());
 
@@ -5064,7 +5188,7 @@ mod tests {
                     .dir_write()
                     .get_inode_mut(dir_a, None)
                     .unwrap()
-                    .last_access = 0;
+                    .last_access.set(0);
                 fs.state.clear().unwrap();
                 assert!(
                     fs.state.get_path(ino).is_err(),

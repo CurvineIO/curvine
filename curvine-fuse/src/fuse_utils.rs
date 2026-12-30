@@ -969,6 +969,25 @@ impl FuseUtils {
             None
         };
 
+        Self::fuse_setattr_to_opts_with_identities(setattr, owner, group)
+    }
+
+    pub fn fuse_setattr_to_opts_with_identities(
+        setattr: &fuse_setattr_in,
+        owner: Option<String>,
+        group: Option<String>,
+    ) -> FuseResult<SetAttrOpts> {
+        let owner = if (setattr.valid & FATTR_UID) != 0 && setattr.uid != u32::MAX {
+            Some(owner.unwrap_or_else(|| setattr.uid.to_string()))
+        } else {
+            None
+        };
+        let group = if (setattr.valid & FATTR_GID) != 0 && setattr.gid != u32::MAX {
+            Some(group.unwrap_or_else(|| setattr.gid.to_string()))
+        } else {
+            None
+        };
+
         // Strip file type bits; keep only permission and special bits
         let mode = if (setattr.valid & FATTR_MODE) != 0 {
             Some(setattr.mode & 0o7777)

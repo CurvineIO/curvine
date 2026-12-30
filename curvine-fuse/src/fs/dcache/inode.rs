@@ -21,9 +21,47 @@ use curvine_model::{
     FileStatus, LocatedBlock, SetAttrOpts, SetAttrOptsBuilder, INTERNAL_CTIME_XATTR,
 };
 use curvine_runtime::common::LocalTime;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Dcache freshness timestamp. Atomic so ancestor permission traversal can
+/// refresh a valid cached status under the read lock instead of taking the
+/// write lock on every path-depth check.
+#[derive(Debug, Default)]
+pub struct LastAccess(AtomicU64);
+
+impl LastAccess {
+    pub fn new(v: u64) -> Self {
+        Self(AtomicU64::new(v))
+    }
+
+    pub fn get(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    pub fn set(&self, v: u64) {
+        self.0.store(v, Ordering::Relaxed);
+    }
+}
+
+impl Clone for LastAccess {
+    fn clone(&self) -> Self {
+        Self::new(self.get())
+    }
+}
+
+impl Serialize for LastAccess {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u64(self.get())
+    }
+}
+
+impl<'de> Deserialize<'de> for LastAccess {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self::new(u64::deserialize(deserializer)?))
+    }
+}
 
 /// Kernel lookup count. Atomic so a dcache-hit LOOKUP can bump it under the read lock.
 /// Relaxed suffices: read-lock readers (e.g. `DirTree::evict_candidates`) only pre-filter,
@@ -77,7 +115,7 @@ pub struct Inode {
 
     n_lookup: LookupCount,
     pub ref_ctr: u64,
-    pub last_access: u64,
+    pub last_access: LastAccess,
 
     pub dir: Option<Box<DirEntry>>,
 
@@ -146,7 +184,7 @@ impl Inode {
             lifecycle: Lifecycle::Invalid,
             n_lookup: LookupCount::new(0),
             ref_ctr: 0,
-            last_access: LocalTime::mills(),
+            last_access: LastAccess::new(LocalTime::mills()),
             dir,
             ..Default::default()
         }
@@ -180,7 +218,7 @@ impl Inode {
             lifecycle: Lifecycle::Cached,
             n_lookup: LookupCount::new(n_lookup),
             ref_ctr: 1,
-            last_access: LocalTime::mills(),
+            last_access: LastAccess::new(LocalTime::mills()),
             dir,
             master_id: (master_id > 0).then_some(master_id),
             ..Default::default()
@@ -313,7 +351,7 @@ impl Inode {
         }
 
         self.lifecycle = Lifecycle::Cached;
-        self.last_access = LocalTime::mills();
+        self.last_access.set(LocalTime::mills());
     }
 
     pub fn invalid_cache(&mut self) {
@@ -394,7 +432,7 @@ impl Inode {
             // succeeds or reports that the backend entry is already absent.
             && !self.mark_delete
             && self.n_lookup() == 0
-            && self.last_access + ttl < LocalTime::mills()
+            && self.last_access.get() + ttl < LocalTime::mills()
             && self.dir.as_ref().is_none_or(|d| d.children.is_empty())
     }
 
@@ -410,15 +448,30 @@ impl Inode {
 
     pub fn cache_valid(&self, ttl: u64) -> bool {
         match self.lifecycle {
-            Lifecycle::Cached => self.last_access + ttl >= LocalTime::mills(),
+            Lifecycle::Cached => self.last_access.get() + ttl >= LocalTime::mills(),
             Lifecycle::Dirty => true,
             Lifecycle::Invalid => false,
         }
     }
 
+    /// Refresh a still-valid cached status on an ancestor path hit, so hot
+    /// traversals do not all expire and refetch the ancestor chain in a burst.
+    pub fn refresh_cache_access(&self, ttl: u64) -> bool {
+        let now = LocalTime::mills();
+        let valid = match self.lifecycle {
+            Lifecycle::Cached => self.last_access.get() + ttl >= now,
+            Lifecycle::Dirty => true,
+            Lifecycle::Invalid => false,
+        };
+        if valid && matches!(self.lifecycle, Lifecycle::Cached) {
+            self.last_access.set(now);
+        }
+        valid
+    }
+
     pub fn dir_scan_valid(&self, ttl: u64) -> bool {
         let Some(dir) = &self.dir else { return false };
-        dir.scan_complete && self.last_access + ttl >= LocalTime::mills()
+        dir.scan_complete && self.last_access.get() + ttl >= LocalTime::mills()
     }
 
     pub fn mark_dirty(&mut self) -> FuseResult<()> {
@@ -512,6 +565,39 @@ mod tests {
         let restored: Inode = serde_json::from_value(json).unwrap();
         assert_eq!(restored.n_lookup(), 5);
         assert_eq!(restored.clone().n_lookup(), 5);
+    }
+
+    #[test]
+    fn last_access_serializes_as_plain_number_and_roundtrips() {
+        let inode = Inode::with_status(7, 1, "f", FileStatus::default(), 1);
+        inode.last_access.set(12345);
+
+        let json = serde_json::to_value(&inode).unwrap();
+        assert_eq!(json["last_access"], serde_json::json!(12345));
+
+        let restored: Inode = serde_json::from_value(json).unwrap();
+        assert_eq!(restored.last_access.get(), 12345);
+        assert_eq!(restored.clone().last_access.get(), 12345);
+    }
+
+    #[test]
+    fn refresh_cache_access_touches_only_within_ttl() {
+        use curvine_runtime::common::LocalTime;
+
+        let mut inode = Inode::with_status(7, 1, "f", FileStatus::default(), 1);
+        let ttl = 10_000;
+        let old = LocalTime::mills().saturating_sub(1_000);
+        inode.last_access.set(old);
+        assert!(inode.refresh_cache_access(ttl));
+        assert!(inode.last_access.get() > old);
+
+        let expired = LocalTime::mills().saturating_sub(ttl + 1_000);
+        inode.last_access.set(expired);
+        assert!(!inode.refresh_cache_access(ttl));
+        assert_eq!(inode.last_access.get(), expired);
+
+        inode.invalid_cache();
+        assert!(!inode.refresh_cache_access(ttl));
     }
 
     fn status_with_nlink(nlink: u32) -> FileStatus {

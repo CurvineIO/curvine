@@ -1994,7 +1994,7 @@ mod test {
                 .unwrap()
                 .ino;
             tree.forget(ino, 1).unwrap();
-            tree.get_inode_mut(ino, None).unwrap().last_access = 0;
+            tree.get_inode_mut(ino, None).unwrap().last_access.set(0);
             ino
         };
 
@@ -2031,7 +2031,7 @@ mod test {
                 let status = FileStatus::with_name(0, name.clone(), false);
                 let ino = tree.lookup(FUSE_ROOT_ID, &name, status, true).unwrap().ino;
                 tree.forget(ino, 1).unwrap();
-                tree.get_inode_mut(ino, None).unwrap().last_access = 0;
+                tree.get_inode_mut(ino, None).unwrap().last_access.set(0);
             }
         }
         let before = state.dir_read().inode_lens();
@@ -3318,7 +3318,7 @@ mod test {
                 .ino;
             // Simulate kernel FORGET; `clear()` then evicts the expired inode.
             tree.forget(ino, 1).unwrap();
-            tree.get_inode_mut(ino, None).unwrap().last_access = 0;
+            tree.get_inode_mut(ino, None).unwrap().last_access.set(0);
             ino
         };
         state.clear().unwrap();

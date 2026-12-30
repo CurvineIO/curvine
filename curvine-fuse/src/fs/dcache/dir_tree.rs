@@ -706,7 +706,7 @@ impl DirTree {
         let inode = self.get_inode_mut(ino, None)?;
 
         if matches!(inode.lifecycle, Lifecycle::Dirty) {
-            inode.last_access = LocalTime::mills();
+            inode.last_access.set(LocalTime::mills());
             inode.lifecycle = Lifecycle::Cached;
             Some(inode.to_set_opts())
         } else {
@@ -1622,7 +1622,7 @@ mod test {
         t.unlink(FUSE_ROOT_ID, "f1", false).unwrap();
         assert_eq!(t.get_inode_check(f1, None).unwrap().ref_ctr, 0);
         assert_eq!(t.get_inode_check(f1, None).unwrap().n_lookup(), 1);
-        t.get_inode_mut(f1, None).unwrap().last_access = 0; // force past TTL
+        t.get_inode_mut(f1, None).unwrap().last_access.set(0); // force past TTL
 
         // Case 2: still linked, fresh last_access → not evicted (per-inode TTL not expired)
         let f2 = t
@@ -1637,7 +1637,7 @@ mod test {
             .unwrap()
             .ino;
         t.forget(f3, 1).unwrap();
-        t.get_inode_mut(f3, None).unwrap().last_access = 0;
+        t.get_inode_mut(f3, None).unwrap().last_access.set(0);
 
         // Case 4: ref_ctr=0 but not expired → not evicted
         let f4 = t
@@ -1653,7 +1653,7 @@ mod test {
             .unwrap()
             .ino;
         t.unlink(FUSE_ROOT_ID, "d1", false).unwrap(); // like rmdir; DirEntry.children empty
-        t.get_inode_mut(d1, None).unwrap().last_access = 0;
+        t.get_inode_mut(d1, None).unwrap().last_access.set(0);
 
         // Case 6: expired dir with n_lookup=0 but cached children → not evicted
         // Evicting would orphan cached children and break path reconstruction.
@@ -1663,7 +1663,7 @@ mod test {
             .ino;
         t.lookup(d2, "child", file_st("child", 0), true).unwrap(); // d2.children has "child"
         t.forget(d2, 1).unwrap();
-        t.get_inode_mut(d2, None).unwrap().last_access = 0;
+        t.get_inode_mut(d2, None).unwrap().last_access.set(0);
 
         // Case 7: expired file after FORGET → evicted
         let f5 = t
@@ -1671,7 +1671,7 @@ mod test {
             .unwrap()
             .ino;
         t.forget(f5, 1).unwrap();
-        t.get_inode_mut(f5, None).unwrap().last_access = 0;
+        t.get_inode_mut(f5, None).unwrap().last_access.set(0);
 
         // Case 8: expired empty directory after FORGET → evicted
         let d3 = t
@@ -1679,7 +1679,7 @@ mod test {
             .unwrap()
             .ino;
         t.forget(d3, 1).unwrap();
-        t.get_inode_mut(d3, None).unwrap().last_access = 0;
+        t.get_inode_mut(d3, None).unwrap().last_access.set(0);
 
         // Run clear; treat f3 as having an open handle
         evict_all(&mut t, |ino| ino == f3);
@@ -1728,7 +1728,7 @@ mod test {
             .unwrap()
             .ino;
         t0.forget(fx, 1).unwrap();
-        t0.get_inode_mut(fx, None).unwrap().last_access = 0;
+        t0.get_inode_mut(fx, None).unwrap().last_access.set(0);
         evict_all(&mut t0, |_| false);
         assert!(
             t0.get_inode(fx, None::<&str>).is_none(),
@@ -1747,7 +1747,7 @@ mod test {
                 .unwrap()
                 .ino;
             tree.forget(ino, 1).unwrap();
-            tree.get_inode_mut(ino, None).unwrap().last_access = 0;
+            tree.get_inode_mut(ino, None).unwrap().last_access.set(0);
             ino
         };
         let relooked = expired(&mut tree, "relooked");
@@ -1779,7 +1779,7 @@ mod test {
             .lookup(FUSE_ROOT_ID, "held", dir_st("held", 700), true)
             .unwrap()
             .ino;
-        tree.get_inode_mut(ino, None).unwrap().last_access = 0;
+        tree.get_inode_mut(ino, None).unwrap().last_access.set(0);
 
         evict_all(&mut tree, |_| false);
 
@@ -1800,7 +1800,7 @@ mod test {
             .ino;
         tree.forget(ino, 1).unwrap();
         tree.unlink(FUSE_ROOT_ID, "pending", true).unwrap();
-        tree.get_inode_mut(ino, None).unwrap().last_access = 0;
+        tree.get_inode_mut(ino, None).unwrap().last_access.set(0);
 
         evict_all(&mut tree, |_| false);
 
