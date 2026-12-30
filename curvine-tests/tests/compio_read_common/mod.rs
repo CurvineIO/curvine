@@ -211,29 +211,18 @@ async fn read_in_chunks(
     })
 }
 
-/// Whether the kernel tells what of a file under `data_dir` is cached: not
-/// before Linux 6.5, and not on overlayfs.
-fn page_cache_visible(data_dir: &str) -> bool {
+/// Whether the Worker can splice cached files under `data_dir` directly.
+/// Fails where `CURVINE_REQUIRE_CACHESTAT` says that it must.
+fn cached_splice_usable(data_dir: &str) -> bool {
     let dir = std::path::Path::new(data_dir.rsplit(']').next().unwrap());
     std::fs::create_dir_all(dir).unwrap();
-    let path = dir.join("page_cache_probe");
-    std::fs::write(&path, [1; 16]).unwrap();
-    let file = std::fs::File::open(&path).unwrap();
-    // `struct cachestat_range`, and `struct cachestat` of five counters.
-    let range = [0_u64, 16];
-    let mut counts = [0_u64; 5];
-    // SAFETY: `cachestat` reads `range` and writes `counts`, of these sizes.
-    let result = unsafe {
-        libc::syscall(
-            451,
-            std::os::fd::AsRawFd::as_raw_fd(&file),
-            range.as_ptr(),
-            counts.as_mut_ptr(),
-            0,
-        )
-    };
-    std::fs::remove_file(path).unwrap();
-    result == 0 && counts[0] == 1
+    let usable = curvine_rpc::server::compio_cached_splice_usable(dir).unwrap();
+    let required = std::env::var("CURVINE_REQUIRE_CACHESTAT").as_deref() == Ok("1");
+    assert!(
+        usable || !required,
+        "cachestat is required but says nothing of {dir:?}"
+    );
+    usable
 }
 
 /// The read features a run turns on.
@@ -345,7 +334,7 @@ pub fn run(features: Run) -> CommonResult<()> {
         assert_eq!(plain.spliced - before.spliced, spliced);
         assert_eq!(plain.splice_fallbacks, before.splice_fallbacks);
         // Just written, so the blocks are cached, where the kernel can tell.
-        let direct = cached && page_cache_visible(data_dir);
+        let direct = cached && cached_splice_usable(data_dir);
         let direct_reads = if direct { spliced } else { 0 };
         assert_eq!(plain.cached - before.cached, direct_reads);
         let linked_reads = if linked { spliced - direct_reads } else { 0 };
