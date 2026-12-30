@@ -75,19 +75,11 @@ impl ServerStateListener {
     }
 
     pub async fn wait_shutdown(&mut self) -> CommonResult<()> {
-        let shutdown: i8 = ServerState::Shutdown.into();
-        if self.0.current() >= shutdown {
-            return Ok(());
-        }
-        match self.0.wait_progress(shutdown).await {
-            Ok(()) => Ok(()),
-            Err(_) if self.0.current() >= shutdown => Ok(()),
-            Err(e) => Err(e),
-        }
+        self.0.wait_progress(ServerState::Shutdown).await
     }
 
     pub async fn wait_stop(&mut self) -> CommonResult<()> {
-        self.0.wait_state(ServerState::Stop).await
+        self.0.wait_progress(ServerState::Stop).await
     }
 
     /// Wait until the server reaches Running, or fail fast if it shuts down before binding.
@@ -158,6 +150,9 @@ mod tests {
 
         rt.block_on(async {
             monitor.advance_running();
+            listener.wait_startup().await.unwrap();
+            // Simulate fast shutdown where Shutdown is immediately overwritten by Stop
+            // in the capacity-1 broadcast channel and the server task drops ServerMonitor.
             monitor.advance_shutdown();
             monitor.advance_stop();
             drop(monitor);
