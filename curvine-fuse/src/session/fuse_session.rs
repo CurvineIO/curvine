@@ -402,6 +402,16 @@ where
     }
 }
 
+async fn run_fs_shutdown_and_unmount<T: FileSystem>(
+    fs: &T,
+    handoff_committed: bool,
+    grace: Duration,
+) {
+    run_fs_shutdown(handoff_committed, || fs.shutdown(), grace).await;
+    info!("calling fs.unmount() and finishing fuse session");
+    fs.unmount();
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Debug, PartialEq, Eq)]
 enum FdWatcherPollResult {
@@ -756,14 +766,13 @@ impl<T: FileSystem> FuseSession<T> {
         // A committed hot reload hands writers to the successor; every other
         // exit finalizes them before unmounting, even if that best effort fails
         // or times out (#1080).
-        run_fs_shutdown(
+        run_fs_shutdown_and_unmount(
+            self.fs.as_ref(),
             handoff_committed.load(Ordering::SeqCst),
-            || self.fs.shutdown(),
             TEARDOWN_GRACE,
         )
         .await;
-        info!("calling fs.unmount() and finishing fuse session");
-        self.fs.unmount();
+        info!("finished fs shutdown and unmount");
         run_result
     }
 
@@ -1451,15 +1460,24 @@ mod device_lost_tests {
 #[cfg(all(test, target_os = "linux"))]
 mod teardown_orchestration_tests {
     use super::{
-        drain_run_all, persist_session, run_fs_shutdown, supervise_workers, terminate_session,
-        DrainOutcome, RunCleanupGuard,
+        drain_run_all, persist_session, run_fs_shutdown, run_fs_shutdown_and_unmount,
+        supervise_workers, terminate_session, DrainOutcome, RunCleanupGuard,
     };
+    use crate::fs::operator::{
+        BatchForget, FSync, Flush, Forget, GetAttr, Init, Lookup, Open, Read, Release, StatFs,
+        Write,
+    };
+    use crate::fs::FileSystem;
     use crate::fuse_metrics::{ShutdownCause, ShutdownOnce};
+    use crate::raw::fuse_abi::{
+        fuse_attr_out, fuse_entry_out, fuse_init_out, fuse_kstatfs, fuse_open_out,
+    };
+    use crate::session::FuseResponse;
     use crate::{FuseError, FuseResult};
     use curvine_core_error::CommonError;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::Arc;
-    use std::time::Duration;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
     use tokio::sync::watch;
     use tokio::task::{JoinHandle, JoinSet};
 
@@ -1863,6 +1881,140 @@ mod teardown_orchestration_tests {
             shutdown_calls.load(Ordering::SeqCst),
             0,
             "a committed reload handoff must leave writers to the successor"
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    enum ShutdownOutcome {
+        Ok,
+        Err,
+        Pending,
+    }
+
+    struct RecordingFs {
+        calls: Arc<Mutex<Vec<&'static str>>>,
+        outcome: ShutdownOutcome,
+    }
+
+    impl FileSystem for RecordingFs {
+        async fn init(&self, _op: Init<'_>) -> FuseResult<fuse_init_out> {
+            unreachable!("shutdown test does not handle fuse init")
+        }
+
+        async fn lookup(&self, _op: Lookup<'_>) -> FuseResult<fuse_entry_out> {
+            unreachable!("shutdown test does not handle lookup")
+        }
+
+        async fn get_attr(&self, _op: GetAttr<'_>) -> FuseResult<fuse_attr_out> {
+            unreachable!("shutdown test does not handle get_attr")
+        }
+
+        async fn stat_fs(&self, _op: StatFs<'_>) -> FuseResult<fuse_kstatfs> {
+            unreachable!("shutdown test does not handle stat_fs")
+        }
+
+        async fn open(&self, _op: Open<'_>) -> FuseResult<fuse_open_out> {
+            unreachable!("shutdown test does not handle open")
+        }
+
+        async fn forget(&self, _op: Forget<'_>) -> FuseResult<()> {
+            unreachable!("shutdown test does not handle forget")
+        }
+
+        async fn batch_forget(&self, _op: BatchForget<'_>) -> FuseResult<()> {
+            unreachable!("shutdown test does not handle batch_forget")
+        }
+
+        async fn read(&self, _op: Read<'_>, _reply: FuseResponse) -> FuseResult<()> {
+            unreachable!("shutdown test does not handle read")
+        }
+
+        async fn write(&self, _op: Write<'_>, _reply: FuseResponse) -> FuseResult<()> {
+            unreachable!("shutdown test does not handle write")
+        }
+
+        async fn flush(&self, _op: Flush<'_>, _reply: FuseResponse) -> FuseResult<()> {
+            unreachable!("shutdown test does not handle flush")
+        }
+
+        async fn release(&self, _op: Release<'_>, _reply: FuseResponse) -> FuseResult<()> {
+            unreachable!("shutdown test does not handle release")
+        }
+
+        async fn fsync(&self, _op: FSync<'_>, _reply: FuseResponse) -> FuseResult<()> {
+            unreachable!("shutdown test does not handle fsync")
+        }
+
+        async fn shutdown(&self) -> FuseResult<()> {
+            self.calls.lock().unwrap().push("shutdown_start");
+            match self.outcome {
+                ShutdownOutcome::Ok => {
+                    self.calls.lock().unwrap().push("shutdown_done");
+                    Ok(())
+                }
+                ShutdownOutcome::Err => {
+                    self.calls.lock().unwrap().push("shutdown_failed");
+                    Err(worker_error("cleanup failed"))
+                }
+                ShutdownOutcome::Pending => {
+                    std::future::pending::<()>().await;
+                    Ok(())
+                }
+            }
+        }
+
+        fn unmount(&self) {
+            self.calls.lock().unwrap().push("unmount");
+        }
+    }
+
+    async fn run_and_record(
+        outcome: ShutdownOutcome,
+        handoff_committed: bool,
+        grace: Duration,
+    ) -> (Vec<&'static str>, Duration) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let fs = RecordingFs {
+            calls: calls.clone(),
+            outcome,
+        };
+        let started = Instant::now();
+        run_fs_shutdown_and_unmount(&fs, handoff_committed, grace).await;
+        let elapsed = started.elapsed();
+        let calls = calls.lock().unwrap().clone();
+        (calls, elapsed)
+    }
+
+    #[tokio::test]
+    async fn shutdown_and_unmount_preserve_order_for_success_and_failure() {
+        let (calls, _) =
+            run_and_record(ShutdownOutcome::Ok, false, Duration::from_millis(50)).await;
+        assert_eq!(calls, ["shutdown_start", "shutdown_done", "unmount"]);
+
+        let (calls, _) =
+            run_and_record(ShutdownOutcome::Err, false, Duration::from_millis(50)).await;
+        assert_eq!(calls, ["shutdown_start", "shutdown_failed", "unmount"]);
+    }
+
+    #[tokio::test]
+    async fn stalled_shutdown_and_unmount_are_bounded_and_unmount_still_runs() {
+        let (calls, elapsed) =
+            run_and_record(ShutdownOutcome::Pending, false, Duration::from_millis(30)).await;
+        assert_eq!(calls, ["shutdown_start", "unmount"]);
+        assert!(
+            elapsed >= Duration::from_millis(20) && elapsed < Duration::from_secs(2),
+            "shutdown must be bounded before unmount, got {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn committed_handoff_skips_shutdown_but_still_unmounts() {
+        let (calls, elapsed) =
+            run_and_record(ShutdownOutcome::Pending, true, Duration::from_secs(1)).await;
+        assert_eq!(calls, ["unmount"]);
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "a committed handoff must not wait for writer shutdown, got {elapsed:?}"
         );
     }
 
