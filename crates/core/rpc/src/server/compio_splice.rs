@@ -18,10 +18,9 @@
 //! A staged response has the file's bytes in the pipe before it is sent. A
 //! linked response has only its prefix there: the file splice and the socket
 //! splice are submitted as one `IOSQE_IO_LINK` pair when it is sent, with one
-//! completion for both. What that
-//! first socket splice does not take follows as a staged response does. If the
-//! file splice does not move its whole range, nothing has been sent, and the
-//! range is read into a buffer and sent from it.
+//! completion for both. What that first socket splice does not take follows as a
+//! staged response does. If the file splice does not move its whole range,
+//! nothing has been sent, and the range is read into a buffer and sent from it.
 
 use super::compio_dispatch::InFlight;
 use super::compio_file::CompioLocalFile;
@@ -340,8 +339,8 @@ impl CompioSpliceResponse {
     /// frame at most, is sent after it, without reading the file again.
     ///
     /// The file splice posts no completion when it moves its whole range, so
-    /// the shard is woken once, when both are done. The fork reports it as
-    /// moved in full then.
+    /// only one completion is posted for the pair. The fork reports the file
+    /// splice as moved in full then.
     ///
     /// The kernel cancels the second splice if the first does not move all of
     /// its range. Nothing has been sent then, and the response is sent from a
