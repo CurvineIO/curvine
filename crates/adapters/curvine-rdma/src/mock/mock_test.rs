@@ -24,6 +24,7 @@ use crate::RdmaEndpoint;
 use crate::RdmaError;
 use crate::RegisteredSlice;
 use crate::RemoteRegion;
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -447,6 +448,63 @@ fn cancelled_connect_cleans_pending_state() {
 }
 
 #[test]
+fn cancelled_connect_after_accept_rolls_back_both_endpoints() {
+    let domain = MockDomain::new();
+    let mut buf = AlignedBuffer::new(16).unwrap();
+    let region = register(&domain, buf.as_mut_slice(), Access::data_plane());
+    runtime().block_on(async {
+        let mut server = domain.create_endpoint(8, 8).unwrap();
+        let mut client = domain.create_endpoint(8, 8).unwrap();
+        let addr = server.local_addr().unwrap();
+        let client_addr = client.local_addr().unwrap();
+        let recv = RegisteredSlice::new(&region, 0, 8).unwrap();
+        client.post_recv(recv, 41).unwrap();
+
+        let mut connecting = client.connect(&addr, 1000);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(connecting.as_mut().poll(&mut cx), Poll::Pending));
+        assert_eq!(server.accept(1000).await.unwrap(), client_addr);
+        drop(connecting);
+
+        assert!(server.remote_addr().is_none());
+        assert!(client.remote_addr().is_none());
+        let mut cq = Vec::new();
+        assert_eq!(client.poll_completions(&mut cq).unwrap(), 1);
+        assert_eq!(cq[0].ctx, 41);
+        assert!(matches!(&cq[0].result, Err(RdmaError::NotConnected)));
+
+        let (connected, accepted) = tokio::join!(client.connect(&addr, 1000), server.accept(1000));
+        connected.unwrap();
+        accepted.unwrap();
+        server.shutdown().unwrap();
+        client.shutdown().unwrap();
+    });
+    domain.deregister(&region).unwrap();
+}
+
+#[test]
+fn large_timeouts_do_not_panic() {
+    let domain = MockDomain::new();
+    runtime().block_on(async {
+        let mut server = domain.create_endpoint(8, 8).unwrap();
+        let mut client = domain.create_endpoint(8, 8).unwrap();
+        let addr = server.local_addr().unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), client.connect(&addr, u64::MAX))
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), server.accept(u64::MAX))
+                .await
+                .is_err()
+        );
+        server.shutdown().unwrap();
+        client.shutdown().unwrap();
+    });
+}
+
+#[test]
 fn connect_validates_target_when_polled() {
     let domain = MockDomain::new();
     runtime().block_on(async {
@@ -522,65 +580,44 @@ fn descriptors_are_validated_before_allocation() {
     let dst_region = register(&domain, dst.as_mut_slice(), Access::data_plane());
     let (mut server, mut ep) = connect_pair(&domain);
 
-    let forged_local = RegisteredSlice {
-        region: &src_region,
-        offset: 0,
-        len: usize::MAX,
-    };
     assert!(matches!(
-        ep.post_send(forged_local, 1),
+        RegisteredSlice::new(&src_region, 0, usize::MAX),
         Err(RdmaError::InvalidConfig(_))
     ));
     assert!(matches!(
-        ep.post_recv(forged_local, 2),
-        Err(RdmaError::InvalidConfig(_))
-    ));
-    let overflow_local = RegisteredSlice {
-        region: &src_region,
-        offset: usize::MAX,
-        len: 1,
-    };
-    assert!(matches!(
-        ep.post_send(overflow_local, 3),
+        RegisteredSlice::new(&src_region, usize::MAX, 1),
         Err(RdmaError::InvalidConfig(_))
     ));
     assert!(matches!(
-        ep.post_recv(overflow_local, 4),
+        MemoryRegion::new(1, u64::MAX, 2, 1),
+        Err(RdmaError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        RemoteRegion::new(u64::MAX, 2, 1),
         Err(RdmaError::InvalidConfig(_))
     ));
 
     let local = RegisteredSlice::new(&src_region, 0, 8).unwrap();
-    let forged_remote = RemoteRegion {
-        addr: dst_region.addr,
-        len: usize::MAX,
-        key: dst_region.key,
-    };
+    let out_of_range = RemoteRegion::new(dst_region.addr() + 12, 8, dst_region.key()).unwrap();
     assert!(matches!(
-        ep.post_write(local, forged_remote, 5),
+        ep.post_write(local, out_of_range, 5),
         Err(RdmaError::InvalidConfig(_))
     ));
     assert!(matches!(
-        ep.post_read(local, forged_remote, 6),
+        ep.post_read(local, out_of_range, 6),
         Err(RdmaError::InvalidConfig(_))
     ));
     assert!(matches!(
-        ep.post_inject_write(b"x", forged_remote),
+        ep.post_inject_write(b"x", out_of_range),
         Err(RdmaError::InvalidConfig(_))
     ));
-    let bad_addr = RemoteRegion {
-        addr: dst_region.addr.saturating_sub(1),
-        len: 8,
-        key: dst_region.key,
-    };
+    let bad_addr =
+        RemoteRegion::new(dst_region.addr().saturating_sub(1), 8, dst_region.key()).unwrap();
     assert!(matches!(
         ep.post_write(local, bad_addr, 7),
         Err(RdmaError::InvalidConfig(_))
     ));
-    let unknown_region = RemoteRegion {
-        addr: dst_region.addr,
-        len: 8,
-        key: u64::MAX,
-    };
+    let unknown_region = RemoteRegion::new(dst_region.addr(), 8, u64::MAX).unwrap();
     assert!(matches!(
         ep.post_write(local, unknown_region, 8),
         Err(RdmaError::InvalidConfig(_))

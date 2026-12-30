@@ -23,13 +23,26 @@ use std::pin::Pin;
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// A single-owner RDMA endpoint; registered buffers must stay valid until their completions are polled.
+///
+/// Implementations must verify that local slices refer to registered memory
+/// and that remote descriptors refer to a local registration with sufficient
+/// access; descriptor fields are only range-checked when constructed and must
+/// not be trusted as proof of registration.
 pub trait RdmaEndpoint: Send {
     fn local_addr(&self) -> RdmaResult<EndpointAddr>;
 
     fn remote_addr(&self) -> Option<EndpointAddr>;
 
+    /// Wait up to `timeout_ms` milliseconds for the peer to accept.
+    ///
+    /// A timeout of 0 fails immediately when the peer is not ready; values
+    /// above `u32::MAX` milliseconds are clamped to that bound.
     fn connect(&mut self, remote: &EndpointAddr, timeout_ms: u64) -> BoxFuture<'_, RdmaResult<()>>;
 
+    /// Wait up to `timeout_ms` milliseconds for an incoming connect.
+    ///
+    /// A timeout of 0 fails immediately when no peer is waiting; values
+    /// above `u32::MAX` milliseconds are clamped to that bound.
     fn accept(&mut self, timeout_ms: u64) -> BoxFuture<'_, RdmaResult<EndpointAddr>>;
 
     fn poll_completions(&mut self, out: &mut Vec<Completion>) -> RdmaResult<usize>;
