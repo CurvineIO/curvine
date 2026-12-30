@@ -581,6 +581,12 @@ impl WorkerManager {
         }
     }
 
+    /// Cancels a pending `DeleteBlock` command without settling scheduled-byte
+    /// credit (the replica still occupies space on the worker).
+    pub(crate) fn cancel_remove_block(&mut self, worker_id: u32, block_id: i64) -> bool {
+        self.block_map.cancel_remove_block(worker_id, block_id)
+    }
+
     pub fn quarantine_block(&mut self, worker_id: u32, block_id: i64) -> bool {
         self.block_map.quarantine_block(worker_id, block_id)
     }

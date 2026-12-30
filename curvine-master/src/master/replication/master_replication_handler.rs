@@ -35,6 +35,10 @@ impl MasterReplicationHandler {
         Self { manager }
     }
 
+    pub(crate) fn is_active_target(&self, block_id: i64, worker_id: u32) -> bool {
+        self.manager.is_active_target(block_id, worker_id)
+    }
+
     pub fn report_under_replicated_blocks(
         &self,
         worker_id: u32,

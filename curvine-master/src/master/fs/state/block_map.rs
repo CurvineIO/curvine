@@ -82,9 +82,7 @@ impl BlockMap {
         cmds
     }
 
-    /// Acknowledges only a deletion requested for this replica. Unsolicited
-    /// and repeated reports must not settle a different reservation.
-    pub fn deleted_block(&mut self, worker_id: u32, block_id: i64) -> bool {
+    fn remove_pending_delete(&mut self, worker_id: u32, block_id: i64) -> bool {
         let Some(blocks) = self.remove_blocks.get_mut(&worker_id) else {
             return false;
         };
@@ -95,6 +93,19 @@ impl BlockMap {
             self.remove_blocks.remove(&worker_id);
         }
         removed
+    }
+
+    /// Acknowledges only a deletion requested for this replica. Unsolicited
+    /// and repeated reports must not settle a different reservation.
+    pub fn deleted_block(&mut self, worker_id: u32, block_id: i64) -> bool {
+        self.remove_pending_delete(worker_id, block_id)
+    }
+
+    /// Cancels a pending `DeleteBlock` command when a live replica is published
+    /// or finalized. Unlike `deleted_block`, this does not settle scheduled-byte
+    /// credit because the replica still occupies space on the worker.
+    pub fn cancel_remove_block(&mut self, worker_id: u32, block_id: i64) -> bool {
+        self.remove_pending_delete(worker_id, block_id)
     }
 
     /// Mark the replica quarantined and drop its pending delete (the worker
