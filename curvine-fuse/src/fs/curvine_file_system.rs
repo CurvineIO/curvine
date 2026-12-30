@@ -3519,7 +3519,6 @@ mod tests {
 
         let link_arg = fuse_link_in {
             oldnodeid: FUSE_ROOT_ID,
-            ..Default::default()
         };
         let err = rt
             .block_on(fs.link(Link {

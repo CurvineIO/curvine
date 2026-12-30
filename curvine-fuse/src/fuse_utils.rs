@@ -1723,9 +1723,11 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let mut conf = FuseConf::default();
-        conf.uid = 4242;
-        conf.gid = 4343;
+        let conf = FuseConf {
+            uid: 4242,
+            gid: 4343,
+            ..Default::default()
+        };
 
         let mut status = file_status(FileType::File, 12, 0o644);
         status.owner = format!("curvine-missing-owner-{}", std::process::id());
