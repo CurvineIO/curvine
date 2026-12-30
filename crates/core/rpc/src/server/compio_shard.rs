@@ -463,7 +463,7 @@ fn select_cpus(conf: &CompioConf, allowed: &[usize]) -> IOResult<Vec<usize>> {
 }
 
 /// CPUs the calling thread may run on.
-fn allowed_cpus() -> IOResult<Vec<usize>> {
+pub(super) fn allowed_cpus() -> IOResult<Vec<usize>> {
     // SAFETY: `cpu_set_t` is a plain bit set, and all zeroes is the empty set.
     let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
     // SAFETY: `set` is valid for writes of the size passed.

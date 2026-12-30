@@ -194,15 +194,11 @@ async fn handle<M: MessageHandler>(
     handler: &Arc<M>,
     request: Message,
 ) -> IOResult<Message> {
-    if handler.is_sync(&request) {
-        // `dispatch` only hands the request to the blocking pool.
-        dispatch(rt, handler, request).await
-    } else {
-        // `dispatch` polls async handlers itself, so it has to be on Tokio.
-        let (task_rt, handler) = (rt.clone(), handler.clone());
-        rt.spawn(async move { dispatch(&task_rt, &handler, request).await })
-            .await?
-    }
+    // Not on the shard: async handlers are polled by `dispatch` itself, and a
+    // blocking thread created here would inherit the shard's CPU pin.
+    let (task_rt, handler) = (rt.clone(), handler.clone());
+    rt.spawn(async move { dispatch(&task_rt, &handler, request).await })
+        .await?
 }
 
 /// Resolves when the current idle wait or partial frame has run out of time.
@@ -228,6 +224,7 @@ mod tests {
     use super::{serve_requests, CompioReadProgress, ConnectionSettings};
     use crate::handler::{HandlerService, LimitConf, MessageHandler};
     use crate::message::{Builder, Message, ResponseStatus, PROTOCOL_USIZE};
+    use crate::server::compio_shard::allowed_cpus;
     use crate::server::compio_test_util::ring_runtime;
     use crate::server::{NetworkBackend, RpcServer, ServerConf};
     use bytes::BytesMut;
@@ -248,6 +245,7 @@ mod tests {
     const FAIL: i8 = 3;
     const BIG: i8 = 4;
     const SLOW: i8 = 5;
+    const CPUS: i8 = 6;
 
     const WAIT: Duration = Duration::from_secs(10);
     const SLOW_FOR: Duration = Duration::from_millis(700);
@@ -290,6 +288,11 @@ mod tests {
                 }
                 BIG => {
                     let data = DataSlice::Buffer(BytesMut::zeroed(8 * 1024));
+                    return Ok(msg.success_with_data(None, data));
+                }
+                CPUS => {
+                    let cpus = format!("{:?}", allowed_cpus().unwrap());
+                    let data = DataSlice::Buffer(BytesMut::from(cpus.as_bytes()));
                     return Ok(msg.success_with_data(None, data));
                 }
                 SLOW => {
@@ -452,6 +455,21 @@ mod tests {
         );
         let peers = server.probe.peers.lock().unwrap();
         assert_eq!(*peers, [client.local_addr().unwrap().to_string()]);
+    }
+
+    #[test]
+    fn blocking_threads_do_not_inherit_the_shard_pin() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        // A new runtime has no idle blocking thread, so this request creates one.
+        let server = TestServer::start(compio_conf());
+        let mut client = server.connect();
+
+        let response = call(&mut client, &request(CPUS, 1, b""));
+
+        let expected = format!("{:?}", allowed_cpus().unwrap());
+        assert_eq!(response.data.as_slice(), expected.as_bytes());
     }
 
     #[test]
