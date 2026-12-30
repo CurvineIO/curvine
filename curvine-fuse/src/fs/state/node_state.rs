@@ -40,6 +40,7 @@ use curvine_model::{
 };
 use curvine_runtime::common::{FastHashMap, LocalTime};
 use curvine_runtime::sync::{AsyncMutex, AsyncSharedMap, AtomicCounter, RwLockHashMap};
+use futures::future::join_all;
 use futures::stream::{self, StreamExt};
 use log::{debug, error, info, warn};
 use std::borrow::Cow;
@@ -529,11 +530,12 @@ impl NodeState {
 
     /// Best-effort completion of every writer still active at session shutdown.
     ///
-    /// One failing writer must not prevent the remaining writers from being
-    /// finalized, so the first error is returned only after all keys are tried.
+    /// Completion runs concurrently so one stalled writer does not consume the
+    /// whole shutdown window before the remaining writers are attempted. One
+    /// failing writer is logged and the first error is returned only after all
+    /// writers have been tried.
     pub async fn complete_writers(&self) -> FuseResult<()> {
-        let mut first_error: Option<FuseError> = None;
-        for ino in self.writers.keys() {
+        let results = join_all(self.writers.keys().into_iter().map(|ino| async move {
             let result = self
                 .writers
                 .with_resource_result(&ino, |writer| async move {
@@ -541,7 +543,17 @@ impl NodeState {
                     Ok::<(), FsError>(())
                 })
                 .await;
+            (ino, result)
+        }))
+        .await;
+
+        let mut first_error: Option<FuseError> = None;
+        for (ino, result) in results {
             if let Err(err) = result {
+                warn!(
+                    "failed to complete writer ino={} during shutdown: {}",
+                    ino, err
+                );
                 if first_error.is_none() {
                     first_error = Some(err.into());
                 }
@@ -3335,6 +3347,57 @@ mod test {
                 .await
                 .expect_err("a writer with a failed backend write must report completion failure");
             assert!(!err.to_string().is_empty());
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn complete_writers_continues_after_a_writer_failure() {
+        let mut conf = ClusterConf::default();
+        conf.fuse.metrics_enabled = false;
+        let rt = Arc::new(AsyncRuntime::single());
+        let task_rt = rt.clone();
+        rt.block_on(async move {
+            let state =
+                NodeState::new(UnifiedFileSystem::with_rt(conf, task_rt.clone()).unwrap()).unwrap();
+            let path =
+                std::env::temp_dir().join(format!("fuse-complete-writers-{}", Utils::rand_id()));
+            let good_local =
+                LocalWriter::new(&Path::from_str(path.to_str().unwrap()).unwrap(), 1).unwrap();
+            let good_status = good_local.status().clone();
+            let good = Arc::new(FuseWriter::new(
+                &state.conf,
+                task_rt.clone(),
+                UnifiedWriter::Local(good_local),
+            ));
+            let bad_local = LocalWriter::new(&Path::from_str("/dev/full").unwrap(), 1).unwrap();
+            let bad = Arc::new(FuseWriter::new(
+                &state.conf,
+                task_rt,
+                UnifiedWriter::Local(bad_local),
+            ));
+
+            state.insert_shared_writer_for_test(1, bad.clone()).await;
+            state.insert_shared_writer_for_test(2, good.clone()).await;
+            state
+                .insert_handle_with_writer(2, None, Some(good.clone()), good_status)
+                .await;
+            bad.write(0, Bytes::from_static(b"x"), None).await.unwrap();
+            good.write(0, Bytes::from_static(b"ok"), None)
+                .await
+                .unwrap();
+
+            let err = state
+                .complete_writers()
+                .await
+                .expect_err("the failed writer must still be reported");
+            assert!(!err.to_string().is_empty());
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                b"ok",
+                "another writer must still be finalized after one fails"
+            );
+            std::fs::remove_file(path).unwrap();
         });
     }
 

@@ -377,6 +377,31 @@ where
     }
 }
 
+/// Best-effort filesystem cleanup before unmounting.
+///
+/// A committed hot reload has already handed every open writer and handle to
+/// the successor; finalizing them here would duplicate its work. Every other
+/// exit attempts cleanup within a bounded window, and a cleanup failure or
+/// timeout must never skip the caller's unmount.
+async fn run_fs_shutdown<F, Fut>(handoff_committed: bool, shutdown: F, grace: Duration)
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = FuseResult<()>>,
+{
+    if handoff_committed {
+        debug!("skipping fs shutdown after committed hot reload handoff");
+        return;
+    }
+    match tokio::time::timeout(grace, shutdown()).await {
+        Ok(Ok(())) => debug!("fs shutdown completed"),
+        Ok(Err(err)) => warn!("fs shutdown failed: {:?}", err),
+        Err(_) => warn!(
+            "fs shutdown did not complete within {:?}; continuing to unmount",
+            grace
+        ),
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Debug, PartialEq, Eq)]
 enum FdWatcherPollResult {
@@ -731,16 +756,12 @@ impl<T: FileSystem> FuseSession<T> {
         // A committed hot reload hands writers to the successor; every other
         // exit finalizes them before unmounting, even if that best effort fails
         // or times out (#1080).
-        if !handoff_committed.load(Ordering::SeqCst) {
-            match tokio::time::timeout(TEARDOWN_GRACE, self.fs.shutdown()).await {
-                Ok(Ok(())) => debug!("fs shutdown completed"),
-                Ok(Err(err)) => warn!("fs shutdown failed: {:?}", err),
-                Err(_) => warn!(
-                    "fs shutdown did not complete within {:?}; continuing to unmount",
-                    TEARDOWN_GRACE
-                ),
-            }
-        }
+        run_fs_shutdown(
+            handoff_committed.load(Ordering::SeqCst),
+            || self.fs.shutdown(),
+            TEARDOWN_GRACE,
+        )
+        .await;
         info!("calling fs.unmount() and finishing fuse session");
         self.fs.unmount();
         run_result
@@ -1430,11 +1451,11 @@ mod device_lost_tests {
 #[cfg(all(test, target_os = "linux"))]
 mod teardown_orchestration_tests {
     use super::{
-        drain_run_all, persist_session, supervise_workers, terminate_session, DrainOutcome,
-        RunCleanupGuard,
+        drain_run_all, persist_session, run_fs_shutdown, supervise_workers, terminate_session,
+        DrainOutcome, RunCleanupGuard,
     };
     use crate::fuse_metrics::{ShutdownCause, ShutdownOnce};
-    use crate::FuseError;
+    use crate::{FuseError, FuseResult};
     use curvine_core_error::CommonError;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -1803,6 +1824,73 @@ mod teardown_orchestration_tests {
         guard.stop().await;
 
         assert!(guard.watcher.is_none(), "stop() must take the handle");
+    }
+
+    #[tokio::test]
+    async fn fs_shutdown_runs_for_a_normal_exit() {
+        let shutdown_calls = Arc::new(AtomicUsize::new(0));
+        let calls = shutdown_calls.clone();
+
+        run_fs_shutdown(
+            false,
+            move || async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            Duration::from_millis(50),
+        )
+        .await;
+
+        assert_eq!(shutdown_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn fs_shutdown_is_skipped_after_a_committed_handoff() {
+        let shutdown_calls = Arc::new(AtomicUsize::new(0));
+        let calls = shutdown_calls.clone();
+
+        run_fs_shutdown(
+            true,
+            move || async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            Duration::from_millis(50),
+        )
+        .await;
+
+        assert_eq!(
+            shutdown_calls.load(Ordering::SeqCst),
+            0,
+            "a committed reload handoff must leave writers to the successor"
+        );
+    }
+
+    #[tokio::test]
+    async fn fs_shutdown_failure_does_not_skip_unmount() {
+        run_fs_shutdown(
+            false,
+            || async { Err(worker_error("cleanup failed")) },
+            Duration::from_millis(50),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn stalled_fs_shutdown_is_bounded() {
+        let started = std::time::Instant::now();
+
+        run_fs_shutdown(
+            false,
+            std::future::pending::<FuseResult<()>>,
+            Duration::from_millis(50),
+        )
+        .await;
+
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "shutdown cleanup must not delay unmount indefinitely"
+        );
     }
 }
 
