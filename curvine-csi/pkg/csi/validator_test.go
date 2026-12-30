@@ -80,8 +80,18 @@ func TestValidateStorageClassParamsRejectsFSPathWithAtSign(t *testing.T) {
 }
 
 func TestValidateFSPathRejectsAtSign(t *testing.T) {
-	if err := ValidateFSPath("/data@vol"); err == nil {
+	if _, err := ValidateFSPath("/data@vol"); err == nil {
 		t.Fatal("expected error for fs-path with @")
+	}
+}
+
+func TestValidateFSPathReturnsNormalizedPath(t *testing.T) {
+	got, err := ValidateFSPath("/data//sub/")
+	if err != nil {
+		t.Fatalf("ValidateFSPath() error = %v", err)
+	}
+	if got != "/data/sub" {
+		t.Fatalf("ValidateFSPath() = %q, want %q", got, "/data/sub")
 	}
 }
 
