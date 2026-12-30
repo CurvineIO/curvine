@@ -203,15 +203,8 @@ impl CallerCredentials {
             .await
     }
 
-    pub(crate) async fn access_status(
-        &self,
-        file_uid: u32,
-        file_gid: u32,
-    ) -> &CallerProcessStatus {
-        if !self.can_resolve()
-            || self.effective_uid == file_uid
-            || self.effective_gid == file_gid
-        {
+    pub(crate) async fn access_status(&self, file_uid: u32, file_gid: u32) -> &CallerProcessStatus {
+        if !self.can_resolve() || self.effective_uid == file_uid || self.effective_gid == file_gid {
             &EMPTY_CALLER_PROCESS_STATUS
         } else {
             self.process_status().await
@@ -906,9 +899,7 @@ impl FuseUtils {
             CALLER_STATUS_CACHE.invalidate(pid);
             return Self::caller_process_status(pid).await;
         };
-        if let Some(status) =
-            CALLER_STATUS_CACHE.get(pid, start_time, uid, gid, Instant::now())
-        {
+        if let Some(status) = CALLER_STATUS_CACHE.get(pid, start_time, uid, gid, Instant::now()) {
             return status;
         }
 
@@ -1303,12 +1294,19 @@ mod tests {
         let stat = format!(
             "1234 (worker ) (name)) {}",
             (0..20)
-                .map(|i| if i == 19 { "987654".to_string() } else { i.to_string() })
+                .map(|i| if i == 19 {
+                    "987654".to_string()
+                } else {
+                    i.to_string()
+                })
                 .collect::<Vec<_>>()
                 .join(" ")
         );
         assert_eq!(FuseUtils::parse_proc_stat_start_time(&stat), Some(987654));
-        assert_eq!(FuseUtils::parse_proc_stat_start_time("no close paren"), None);
+        assert_eq!(
+            FuseUtils::parse_proc_stat_start_time("no close paren"),
+            None
+        );
         assert_eq!(
             FuseUtils::parse_proc_stat_start_time("1 (short) S 1 2 3"),
             None

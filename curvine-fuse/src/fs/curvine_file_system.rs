@@ -18,12 +18,12 @@ use crate::fs::plock_wait_registry::{
     LockOwner, LockWaitInfo, PlockWaitDecision, PlockWaitGuard, PlockWaitRegistry,
 };
 use crate::fs::state::{FileHandle, NodeState};
-use crate::fuse_utils::{CallerCredentials, CallerProcessStatus};
 use crate::fuse_metrics::{
     ReaddirTimer, INVAL_REASON_CREATE, INVAL_REASON_FLUSH, INVAL_REASON_FSYNC, INVAL_REASON_LINK,
     INVAL_REASON_MKDIR, INVAL_REASON_RELEASE, INVAL_REASON_RENAME, INVAL_REASON_RESIZE,
     INVAL_REASON_SYMLINK, INVAL_REASON_UNLINK,
 };
+use crate::fuse_utils::{CallerCredentials, CallerProcessStatus};
 use crate::raw::fuse_abi::*;
 use crate::raw::FuseDirentList;
 use crate::session::{FuseBuf, FuseResponse};
@@ -639,10 +639,7 @@ impl CurvineFileSystem {
         let mut dest_status = if flags.exchange_mode() {
             None
         } else {
-            self.state
-                .fs_stat(new_parent, Some(new_name))
-                .await
-                .ok()
+            self.state.fs_stat(new_parent, Some(new_name)).await.ok()
         };
         let dest_exists = flags.exchange_mode() || dest_status.is_some();
         if dest_exists && new_parent_status.mode & libc::S_ISVTX as u32 != 0 {
@@ -1831,14 +1828,12 @@ impl fs::FileSystem for CurvineFileSystem {
         }
 
         if Self::is_time_only_setattr(op.arg.valid) {
-            let in_file_group = if op.header.uid != 0
-                && op.header.uid != file_uid
-                && op.header.gid != file_gid
-            {
-                caller.in_group(op.header.gid, file_gid).await
-            } else {
-                op.header.gid == file_gid
-            };
+            let in_file_group =
+                if op.header.uid != 0 && op.header.uid != file_uid && op.header.gid != file_gid {
+                    caller.in_group(op.header.gid, file_gid).await
+                } else {
+                    op.header.gid == file_gid
+                };
             Self::check_utime_setattr_permission_with_membership(
                 self.conf.check_permission,
                 op.arg.valid,
@@ -1850,9 +1845,7 @@ impl fs::FileSystem for CurvineFileSystem {
         } else {
             let target_gid_in_group = match target_gid {
                 Some(gid)
-                    if gid != file_gid
-                        && op.header.uid == file_uid
-                        && op.header.gid != gid =>
+                    if gid != file_gid && op.header.uid == file_uid && op.header.gid != gid =>
                 {
                     caller.in_group(op.header.gid, gid).await
                 }
@@ -1900,8 +1893,7 @@ impl fs::FileSystem for CurvineFileSystem {
             None
         };
         // Convert setattr to opts with UID/GID numeric fallback
-        let mut opts =
-            FuseUtils::fuse_setattr_to_opts_with_identities(op.arg, owner, group)?;
+        let mut opts = FuseUtils::fuse_setattr_to_opts_with_identities(op.arg, owner, group)?;
 
         if (op.arg.valid & FATTR_MODE) != 0 {
             if let Some(mode) = opts.mode {
@@ -2592,11 +2584,7 @@ impl fs::FileSystem for CurvineFileSystem {
         // the path prefix (LTP readlink03 EACCES).
         let caller = CallerCredentials::new(op.header, self.conf.check_permission);
         let traversed_parent = self
-            .check_traverse_permissions_with_caller_and_parent(
-                op.header.nodeid,
-                op.header,
-                &caller,
-            )
+            .check_traverse_permissions_with_caller_and_parent(op.header.nodeid, op.header, &caller)
             .await?;
 
         // Get file status to read the symlink target
@@ -3297,10 +3285,7 @@ mod tests {
                     .lookup(FUSE_ROOT_ID, "a", dir_status(2, "a"), true)
                     .unwrap()
                     .ino;
-                let b = dir
-                    .lookup(a, "b", dir_status(3, "b"), true)
-                    .unwrap()
-                    .ino;
+                let b = dir.lookup(a, "b", dir_status(3, "b"), true).unwrap().ino;
                 dir.lookup(
                     b,
                     "f",
@@ -3353,10 +3338,7 @@ mod tests {
                 .lookup(FUSE_ROOT_ID, "a", dir_status(2, "a"), true)
                 .unwrap()
                 .ino;
-            let b = dir
-                .lookup(a, "b", dir_status(3, "b"), true)
-                .unwrap()
-                .ino;
+            let b = dir.lookup(a, "b", dir_status(3, "b"), true).unwrap().ino;
             let f = dir
                 .lookup(
                     b,
@@ -4976,7 +4958,8 @@ mod tests {
                     .dir_write()
                     .get_inode_mut(dir_ino, None)
                     .unwrap()
-                    .last_access.set(0);
+                    .last_access
+                    .set(0);
                 fs.state.clear().unwrap();
                 assert!(fs.state.get_path(ino).is_err(), "ancestor must be evicted");
                 assert!(
@@ -5083,7 +5066,8 @@ mod tests {
                     .dir_write()
                     .get_inode_mut(dir_b, None)
                     .unwrap()
-                    .last_access.set(0);
+                    .last_access
+                    .set(0);
                 fs.state.clear().unwrap();
                 assert!(fs.state.get_path(a_ino).is_err());
 
@@ -5163,7 +5147,8 @@ mod tests {
                     .dir_write()
                     .get_inode_mut(dir_ino, None)
                     .unwrap()
-                    .last_access.set(0);
+                    .last_access
+                    .set(0);
                 fs.state.clear().unwrap();
                 assert!(fs.state.get_path(ino).is_err());
 
@@ -5235,7 +5220,8 @@ mod tests {
                     .dir_write()
                     .get_inode_mut(dir_a, None)
                     .unwrap()
-                    .last_access.set(0);
+                    .last_access
+                    .set(0);
                 fs.state.clear().unwrap();
                 assert!(
                     fs.state.get_path(ino).is_err(),
