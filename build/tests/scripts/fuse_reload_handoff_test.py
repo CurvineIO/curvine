@@ -1,0 +1,854 @@
+#!/usr/bin/env python3
+# Copyright 2025 OPPO.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Real-mount hot-reload handoff assertions for T-HR-01..09.
+
+Runs against an isolated private FUSE mount and an isolated config/state_dir
+under a temporary directory. Non-root users re-exec themselves in a private
+user+mount namespace (``unshare -Urm``); CI runs as root in a privileged
+container and mounts directly. The master endpoint defaults to
+``localhost:8995`` and can be overridden with ``CURVINE_FUSE_TEST_MASTER``.
+"""
+
+import ctypes
+import errno
+import fcntl
+import glob
+import json
+import os
+import re
+import resource
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+STATE_FILE_PATTERN = "curvine_fuse_state_*.data"
+MASTER_ADDR = os.environ.get("CURVINE_FUSE_TEST_MASTER", "localhost:8995")
+NS_GUARD_ENV = "CURVINE_FUSE_HANDOFF_NS"
+ROOT_PREFIX = "curvine_fuse_handoff_"
+KB_SIZE = 1024
+
+
+def log(message):
+    print(message, flush=True)
+
+
+def assert_true(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+
+def wait_until(predicate, timeout, interval=0.05, description="condition"):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(interval)
+    raise AssertionError(f"timed out waiting for {description}")
+
+
+def ensure_mount_namespace():
+    if os.environ.get(NS_GUARD_ENV) == "1" or os.geteuid() == 0:
+        return
+    unshare = shutil.which("unshare")
+    if not unshare:
+        raise RuntimeError(
+            "non-root real-mount test requires unshare (util-linux); "
+            "run it as root or in a privileged container"
+        )
+    env = os.environ.copy()
+    env[NS_GUARD_ENV] = "1"
+    os.execvpe(
+        unshare,
+        [unshare, "-Urm", sys.executable, os.path.abspath(__file__), *sys.argv[1:]],
+        env,
+    )
+
+
+def resolve_binary():
+    override = os.environ.get("CURVINE_FUSE_BIN")
+    if override:
+        path = Path(override).expanduser().resolve()
+        if path.is_file() and os.access(path, os.X_OK):
+            return path
+        raise RuntimeError(f"CURVINE_FUSE_BIN is not executable: {override}")
+
+    repo = Path(__file__).resolve().parents[3]
+    candidates = [
+        repo / "target" / "debug" / "curvine-fuse",
+        repo / "target" / "release" / "curvine-fuse",
+        repo / "build" / "dist" / "lib" / "curvine-fuse",
+        Path("/usr/local/bin/curvine-fuse"),
+        Path("/usr/bin/curvine-fuse"),
+    ]
+    found = shutil.which("curvine-fuse")
+    if found:
+        candidates.append(Path(found))
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate.resolve()
+    raise RuntimeError(
+        "curvine-fuse binary not found; set CURVINE_FUSE_BIN or build target/debug/curvine-fuse"
+    )
+
+
+def copy_binary(source, dest):
+    shutil.copyfile(source, dest)
+    os.chmod(dest, 0o755)
+
+
+def generate_data(size):
+    pattern = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" * ((size // 36) + 1)
+    return pattern[:size]
+
+
+def is_mountpoint(path):
+    path = os.path.realpath(str(path))
+    try:
+        with open("/proc/self/mountinfo", "r") as handle:
+            for line in handle:
+                before = line.split(" - ", 1)[0].split()
+                if len(before) >= 5 and before[4] == path:
+                    return True
+    except OSError:
+        pass
+    return os.path.ismount(path)
+
+
+def mount_entries(path):
+    target = os.path.realpath(str(path))
+    entries = []
+    try:
+        with open("/proc/self/mountinfo", "r") as handle:
+            for line in handle:
+                before = line.split(" - ", 1)[0].split()
+                if len(before) >= 5 and before[4] == target:
+                    entries.append(line.strip())
+    except OSError:
+        pass
+    return entries
+
+
+def process_pids_for_mount(mnt):
+    needle = os.path.realpath(str(mnt)).encode()
+    pids = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/cmdline", "rb") as handle:
+                argv = handle.read().split(b"\0")
+        except OSError:
+            continue
+        if needle in argv:
+            pids.append(int(entry))
+    return sorted(pids)
+
+
+def state_files(state_dir):
+    return sorted(
+        glob.glob(os.path.join(glob.escape(str(state_dir)), STATE_FILE_PATTERN))
+    )
+
+
+def wait_no_state_files(state_dir, timeout=10):
+    wait_until(
+        lambda: not state_files(state_dir),
+        timeout,
+        description=f"state files to disappear from {state_dir}",
+    )
+
+
+def contender_flock_succeeds(file_path):
+    result = subprocess.run(
+        ["flock", "-n", str(file_path), "-c", "true"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=10,
+    )
+    return result.returncode == 0
+
+
+def detach_mount(mnt):
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.umount2(str(mnt).encode(), 2)
+    for cmd in (
+        ["fusermount3", "-u", "-z", str(mnt)],
+        ["fusermount", "-u", "-z", str(mnt)],
+        ["umount", "-l", str(mnt)],
+    ):
+        if not shutil.which(cmd[0]):
+            continue
+        try:
+            subprocess.run(
+                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5
+            )
+        except Exception:
+            pass
+        if not is_mountpoint(mnt) and not mount_entries(mnt):
+            break
+
+
+class Scenario:
+    def __init__(self, name):
+        self.name = name
+        self.dir = Path(tempfile.mkdtemp(prefix=f"{ROOT_PREFIX}{name}_"))
+        self.mnt = self.dir / "mnt"
+        self.state_dir = self.dir / "state"
+        self.log_dir = self.dir / "run"
+        self.mnt.mkdir()
+        self.state_dir.mkdir(mode=0o700)
+        os.chmod(self.state_dir, 0o700)
+        self.log_dir.mkdir()
+        self.conf = self.dir / "curvine-cluster.toml"
+        self.proc = None
+        self._lines = []
+        self._lock = threading.Lock()
+        self._reader = None
+        self._write_conf(mnt=self.mnt, state_dir=self.state_dir)
+
+    def _write_conf(self, mnt, state_dir):
+        self.conf.write_text(
+            f"""[fuse]
+mnt_path = "{mnt}"
+state_dir = "{state_dir}"
+web_port = 0
+io_threads = 4
+worker_threads = 4
+list_limit = 1000
+log = {{ level = "info", log_dir = "stdout", file_name = "fuse.log" }}
+"""
+        )
+
+    def start(self, binary, env=None, preexec_fn=None, pass_fds=()):
+        args = [
+            str(binary),
+            "--conf",
+            str(self.conf),
+            "--mnt-path",
+            str(self.mnt),
+            "--master-addrs",
+            MASTER_ADDR,
+            "--web-port",
+            "0",
+            "--io-threads",
+            "4",
+            "--worker-threads",
+            "4",
+        ]
+        self.proc = subprocess.Popen(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=env,
+            preexec_fn=preexec_fn,
+            pass_fds=pass_fds,
+        )
+        self._reader = threading.Thread(target=self._read_output, daemon=True)
+        self._reader.start()
+        return self.proc
+
+    def _read_output(self):
+        stream = self.proc.stdout
+        if stream is None:
+            return
+        for raw in stream:
+            line = raw.decode("utf-8", errors="replace")
+            with self._lock:
+                self._lines.append(line)
+
+    def log_text(self):
+        with self._lock:
+            return "".join(self._lines)
+
+    def log_tail(self, count=40):
+        with self._lock:
+            return "".join(self._lines[-count:])
+
+    def log_mark(self):
+        with self._lock:
+            return len(self._lines)
+
+    def log_since(self, mark):
+        with self._lock:
+            return "".join(self._lines[mark:])
+
+    def wait_log(self, needle, mark=0, timeout=20):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if needle in self.log_since(mark):
+                return
+            if self.proc and self.proc.poll() is not None and mark == 0:
+                break
+            time.sleep(0.05)
+        raise AssertionError(
+            f"[{self.name}] log never contained {needle!r}\n--- log tail ---\n{self.log_tail()}"
+        )
+
+    def wait_mount_ready(self, timeout=30):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                raise AssertionError(
+                    f"[{self.name}] fuse exited before mount ready (rc={self.proc.returncode})\n"
+                    f"--- log tail ---\n{self.log_tail()}"
+                )
+            if is_mountpoint(self.mnt):
+                try:
+                    os.listdir(self.mnt)
+                    self.wait_log("fuse session started running", timeout=5)
+                    return
+                except OSError:
+                    pass
+            time.sleep(0.05)
+        raise AssertionError(
+            f"[{self.name}] mount never became ready\n--- log tail ---\n{self.log_tail()}"
+        )
+
+    def wait_mount_gone(self, timeout=10):
+        wait_until(
+            lambda: not is_mountpoint(self.mnt) and not mount_entries(self.mnt),
+            timeout,
+            description=f"[{self.name}] mount {self.mnt} to be unmounted",
+        )
+
+    def stop_all(self):
+        if self.proc is not None:
+            if self.proc.poll() is None:
+                try:
+                    self.proc.kill()
+                except OSError:
+                    pass
+            try:
+                self.proc.wait(timeout=5)
+            except Exception:
+                pass
+        for pid in process_pids_for_mount(self.mnt):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            wait_until(
+                lambda: not process_pids_for_mount(self.mnt), 5, description="processes to exit"
+            )
+        except AssertionError:
+            pass
+        detach_mount(self.mnt)
+        if self._reader is not None:
+            self._reader.join(timeout=1)
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+def wait_single_process(scenario, excluded=(), timeout=15):
+    def only_one():
+        pids = [p for p in process_pids_for_mount(scenario.mnt) if p not in excluded]
+        if len(pids) > 1:
+            raise AssertionError(
+                f"[{scenario.name}] more than one fuse process for mount: {pids}"
+            )
+        return pids[0] if pids else None
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        pid = only_one()
+        if pid is not None:
+            return pid
+        time.sleep(0.05)
+    raise AssertionError(
+        f"[{scenario.name}] no fuse process found for {scenario.mnt}\n"
+        f"--- log tail ---\n{scenario.log_tail()}"
+    )
+
+
+def test_replace_binary_success(binary):
+    scenario = Scenario("thr01_09_replace_success")
+    file1_f = None
+    file3_f = None
+    try:
+        work_bin = scenario.dir / "curvine-fuse"
+        copy_binary(binary, work_bin)
+        old_inode = os.stat(work_bin).st_ino
+
+        proc = scenario.start(work_bin)
+        scenario.wait_mount_ready()
+        assert_true(len(mount_entries(scenario.mnt)) == 1, "expected one FUSE mount entry")
+        assert_true(
+            process_pids_for_mount(scenario.mnt) == [proc.pid],
+            "expected exactly the launched fuse pid",
+        )
+
+        file1_path = scenario.mnt / "handoff_file1.txt"
+        data = generate_data(KB_SIZE)
+        file1_path.write_bytes(data)
+        file1_f = open(file1_path, "rb")
+        first = file1_f.read(100)
+        assert_true(first == data[:100], "pre-reload file1 read mismatch")
+
+        file3_path = scenario.mnt / "handoff_file3.txt"
+        file3_path.write_bytes(data)
+        file3_f = open(file3_path, "rb")
+        fcntl.flock(file3_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert_true(
+            not contender_flock_succeeds(file3_path),
+            "contender acquired flock while holder held it before reload",
+        )
+
+        # Let the write/close responses settle before triggering shutdown.
+        time.sleep(0.3)
+
+        staged = scenario.dir / "curvine-fuse.new"
+        copy_binary(binary, staged)
+        new_inode = os.stat(staged).st_ino
+        assert_true(new_inode != old_inode, "replacement binary must have a new inode")
+        os.replace(staged, work_bin)
+
+        old_exe = os.readlink(f"/proc/{proc.pid}/exe")
+        assert_true(
+            old_exe.endswith(" (deleted)"),
+            f"old process should run a deleted executable, got {old_exe}",
+        )
+
+        mark = scenario.log_mark()
+        os.kill(proc.pid, signal.SIGUSR1)
+        returncode = proc.wait(timeout=15)
+        assert_true(
+            returncode == 0,
+            f"old process failed successful reload on replaced binary: rc={returncode}\n"
+            f"{scenario.log_since(mark)}",
+        )
+
+        successor = wait_single_process(scenario, excluded=(proc.pid,))
+        scenario.wait_log("fuse session started running", mark=mark, timeout=20)
+        wait_no_state_files(scenario.state_dir, timeout=10)
+        assert_true(len(mount_entries(scenario.mnt)) == 1, "expected one FUSE mount after reload")
+        assert_true(
+            process_pids_for_mount(scenario.mnt) == [successor],
+            "expected exactly one successor fuse process",
+        )
+
+        succ_exe = os.readlink(f"/proc/{successor}/exe")
+        assert_true(
+            succ_exe.endswith(" (deleted)") is False,
+            f"successor executable should be the replacement: {succ_exe}",
+        )
+        assert_true(
+            os.path.realpath(succ_exe) == os.path.realpath(work_bin),
+            f"successor ran {succ_exe}, expected replacement {work_bin}",
+        )
+        assert_true(
+            os.stat(succ_exe).st_ino == new_inode,
+            "successor executable inode does not match replacement binary",
+        )
+
+        logs = scenario.log_since(mark)
+        forwarded = re.findall(r"forwarding reload client name (\S+) to the successor", logs)
+        adopted = re.findall(r"adopting reload client name (\S+)", logs)
+        assert_true(forwarded, "old process did not log the forwarded client name")
+        assert_true(adopted, "successor did not log the adopted client name")
+        assert_true(
+            adopted[-1] == forwarded[-1],
+            f"client name changed across reload: {forwarded[-1]} -> {adopted[-1]}",
+        )
+
+        rest = file1_f.read(KB_SIZE - 100)
+        assert_true(rest == data[100:], "open file descriptor data mismatch after reload")
+        assert_true(
+            not contender_flock_succeeds(file3_path),
+            "contender acquired flock while holder still held it after reload",
+        )
+        fcntl.flock(file3_f, fcntl.LOCK_UN)
+        assert_true(
+            contender_flock_succeeds(file3_path),
+            "contender stayed blocked after holder unlocked post-reload lock",
+        )
+        fcntl.flock(file3_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(file3_f, fcntl.LOCK_UN)
+        wait_no_state_files(scenario.state_dir, timeout=5)
+
+        log(
+            f"PASS T-HR-01/T-HR-09: replacement binary {work_bin} executed as pid {successor}, "
+            f"single mount, open fd/flock/client-name preserved, state file removed"
+        )
+    finally:
+        for handle in (file1_f, file3_f):
+            if handle is not None:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+        scenario.stop_all()
+
+
+def test_failed_handoff_unmount(binary, name, mutate):
+    scenario = Scenario(name)
+    try:
+        work_bin = scenario.dir / "curvine-fuse"
+        copy_binary(binary, work_bin)
+        proc = scenario.start(work_bin)
+        scenario.wait_mount_ready()
+        assert_true(len(mount_entries(scenario.mnt)) == 1, "expected one pre-failure mount entry")
+
+        mutate(work_bin)
+        old_exe = os.readlink(f"/proc/{proc.pid}/exe")
+        assert_true(
+            old_exe.endswith(" (deleted)"),
+            f"old process should reference a deleted executable, got {old_exe}",
+        )
+        time.sleep(0.2)
+
+        mark = scenario.log_mark()
+        os.kill(proc.pid, signal.SIGUSR1)
+        returncode = proc.wait(timeout=15)
+        assert_true(returncode != 0, f"failed handoff must exit nonzero, got rc=0")
+
+        scenario.wait_mount_gone(timeout=10)
+        wait_until(
+            lambda: not process_pids_for_mount(scenario.mnt),
+            5,
+            description="no surviving fuse process",
+        )
+        wait_no_state_files(scenario.state_dir, timeout=5)
+        logs = scenario.log_since(mark)
+        assert_true(
+            "reload: new process spawned successfully" not in logs,
+            f"failed handoff unexpectedly spawned a successor:\n{logs}",
+        )
+        log(
+            f"PASS {name}: old process exited rc={returncode}, mount unmounted, "
+            f"no successor, no state file left"
+        )
+    finally:
+        scenario.stop_all()
+
+
+def mutate_deleted(binary_path):
+    os.unlink(binary_path)
+    assert_true(not os.path.exists(binary_path), "deleted executable path still exists")
+
+
+def mutate_non_executable_replacement(binary_path):
+    staged = binary_path.parent / "curvine-fuse.nonexec"
+    staged.write_bytes(b"#!/bin/sh\nexit 1\n")
+    os.chmod(staged, 0o644)
+    os.replace(staged, binary_path)
+    assert_true(os.path.exists(binary_path), "replacement path should exist")
+    assert_true(
+        not os.access(binary_path, os.X_OK),
+        "replacement path must not be executable",
+    )
+
+
+def test_persist_failure_unmount(binary):
+    scenario = Scenario("thr04_persist_failure")
+
+    def limit_state_file_write():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (1, 1))
+
+    try:
+        proc = scenario.start(binary, preexec_fn=limit_state_file_write)
+        scenario.wait_mount_ready()
+        time.sleep(0.3)
+        assert_true(not state_files(scenario.state_dir), "state_dir should start empty")
+
+        mark = scenario.log_mark()
+        os.kill(proc.pid, signal.SIGUSR1)
+        returncode = proc.wait(timeout=15)
+        assert_true(returncode != 0, "persist failure must exit nonzero")
+
+        scenario.wait_mount_gone(timeout=10)
+        wait_until(
+            lambda: not process_pids_for_mount(scenario.mnt),
+            5,
+            description="no surviving fuse process",
+        )
+        wait_no_state_files(scenario.state_dir, timeout=5)
+        logs = scenario.log_since(mark)
+        assert_true(
+            "reload: new process spawned successfully" not in logs,
+            f"persist failure unexpectedly spawned a successor:\n{logs}",
+        )
+        log(
+            f"PASS T-HR-04: late persist failure exited rc={returncode}, mount unmounted, "
+            f"state file removed, no successor"
+        )
+    finally:
+        scenario.stop_all()
+
+
+def test_sigterm_during_reload_request(binary):
+    scenario = Scenario("thr06_queued_sigterm")
+    try:
+        proc = scenario.start(binary)
+        scenario.wait_mount_ready()
+        time.sleep(0.3)
+        mark = scenario.log_mark()
+
+        os.kill(proc.pid, signal.SIGSTOP)
+        wait_until(
+            lambda: Path(f"/proc/{proc.pid}/stat").read_text().split()[2] == "T",
+            5,
+            description="fuse process to stop",
+        )
+        os.kill(proc.pid, signal.SIGUSR1)
+        os.kill(proc.pid, signal.SIGTERM)
+        time.sleep(0.1)
+        os.kill(proc.pid, signal.SIGCONT)
+
+        returncode = proc.wait(timeout=15)
+        assert_true(returncode == 0, f"termination during reload request must exit 0: {returncode}")
+        scenario.wait_mount_gone(timeout=10)
+        wait_until(
+            lambda: not process_pids_for_mount(scenario.mnt),
+            5,
+            description="no successor after termination",
+        )
+        wait_no_state_files(scenario.state_dir, timeout=5)
+        logs = scenario.log_since(mark)
+        assert_true(
+            "received termination signal" in logs,
+            f"termination intent was not processed:\n{logs}",
+        )
+        assert_true(
+            "persist: task started" not in logs,
+            f"termination should win over SIGUSR1 persist:\n{logs}",
+        )
+        assert_true(
+            "reload: new process spawned successfully" not in logs,
+            f"termination must not spawn a successor:\n{logs}",
+        )
+        log(
+            "PASS T-HR-06: queued SIGTERM outranks SIGUSR1 reload, mount unmounted, "
+            "no orphan successor, no state file"
+        )
+    finally:
+        scenario.stop_all()
+
+
+SYS_GETDENTS64 = {
+    "x86_64": 217,
+    "aarch64": 61,
+}
+
+
+def getdents64(fd, size=96):
+    arch = os.uname().machine
+    number = SYS_GETDENTS64.get(arch)
+    if number is None:
+        raise RuntimeError(f"unsupported architecture for getdents64: {arch}")
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    buf = ctypes.create_string_buffer(size)
+    count = libc.syscall(
+        ctypes.c_long(number),
+        ctypes.c_int(fd),
+        ctypes.cast(buf, ctypes.c_void_p),
+        ctypes.c_size_t(size),
+    )
+    if count < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+    if count == 0:
+        return []
+
+    data = buf.raw[:count]
+    entries = []
+    pos = 0
+    while pos < count:
+        _, _, reclen, _ = struct.unpack_from("<QqHB", data, pos)
+        if reclen == 0:
+            break
+        name = data[pos + 19 : pos + reclen].split(b"\0", 1)[0].decode()
+        entries.append(name)
+        pos += reclen
+    return entries
+
+
+def test_dir_handle_resume(binary):
+    scenario = Scenario("thr07_dir_handle")
+    dir_fd = None
+    try:
+        proc = scenario.start(binary)
+        scenario.wait_mount_ready()
+
+        target_dir = scenario.mnt / "handoff_dir"
+        target_dir.mkdir()
+        originals = [f"f{i:02d}" for i in range(1, 7)]
+        for name in originals:
+            (target_dir / name).write_bytes(b"x")
+        time.sleep(0.3)
+
+        dir_fd = os.open(str(target_dir), os.O_RDONLY | os.O_DIRECTORY)
+        pre = []
+        while len(pre) < 3:
+            batch = getdents64(dir_fd, 96)
+            if not batch:
+                break
+            pre.extend(batch)
+        expected_base = {".", "..", *originals}
+        assert_true(
+            0 < len(pre) < len(expected_base),
+            f"expected a partial directory read before reload, got {pre}",
+        )
+
+        added = ["0_new_a", "0_new_b"]
+        for name in added:
+            (target_dir / name).write_bytes(b"y")
+        time.sleep(0.3)
+
+        mark = scenario.log_mark()
+        os.kill(proc.pid, signal.SIGUSR1)
+        returncode = proc.wait(timeout=15)
+        assert_true(
+            returncode == 0,
+            f"reload failed during directory handle test: rc={returncode}\n"
+            f"{scenario.log_since(mark)}",
+        )
+        wait_single_process(scenario, excluded=(proc.pid,))
+        scenario.wait_log("fuse session started running", mark=mark, timeout=20)
+        wait_no_state_files(scenario.state_dir, timeout=10)
+        assert_true(is_mountpoint(scenario.mnt), "mount disappeared across reload")
+
+        post = []
+        while True:
+            batch = getdents64(dir_fd, 96)
+            if not batch:
+                break
+            post.extend(batch)
+
+        combined = pre + post
+        duplicates = sorted({name for name in combined if combined.count(name) > 1})
+        assert_true(not duplicates, f"duplicate directory entries after reload: {duplicates}")
+        missing = sorted((expected_base | set(added)) - set(combined))
+        assert_true(not missing, f"directory entries skipped after reload: {missing}")
+        log(
+            "PASS T-HR-07: resumed open directory fd after reload with changed directory: "
+            f"no duplicates/skips ({combined})"
+        )
+    finally:
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+        scenario.stop_all()
+
+
+def test_unsupported_state_version_retained(binary):
+    scenario = Scenario("thr08_state_version")
+    fake_fd = None
+    state_path = scenario.state_dir / "unsupported_version.data"
+    try:
+        fake_file = scenario.dir / "inherited_fd"
+        fake_file.write_bytes(b"x")
+        fake_fd = os.open(str(fake_file), os.O_RDWR)
+        os.set_inheritable(fake_fd, True)
+        fake_mnt = scenario.dir / "restored_fake_mnt"
+
+        payload = (
+            json.dumps({str(fake_fd): str(fake_mnt)}).encode()
+            + b"\n"
+            + b"cvfs"
+            + b"2\n"
+        )
+        state_path.write_bytes(payload)
+        os.chmod(state_path, 0o600)
+
+        env = os.environ.copy()
+        env["CURVINE_FUSE_STATE_PATH"] = str(state_path)
+        args = [
+            str(binary),
+            "--conf",
+            str(scenario.conf),
+            "--mnt-path",
+            str(scenario.mnt),
+            "--master-addrs",
+            MASTER_ADDR,
+            "--web-port",
+            "0",
+            "--io-threads",
+            "4",
+            "--worker-threads",
+            "4",
+        ]
+        result = subprocess.run(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env=env,
+            pass_fds=(fake_fd,),
+            timeout=30,
+        )
+        output = result.stdout
+        assert_true(result.returncode != 0, "unsupported state version must fail closed")
+        assert_true(
+            "unsupported version" in output,
+            f"failure did not report unsupported version:\n{output[-3000:]}",
+        )
+        assert_true(
+            state_path.exists() and state_path.read_bytes() == payload,
+            "failed restore must retain the state file unchanged",
+        )
+        assert_true(
+            not is_mountpoint(scenario.mnt),
+            "failed state restore must not mount the target path",
+        )
+        log(
+            f"PASS T-HR-08: unsupported state version rejected fail-closed, "
+            f"state file retained at {state_path}"
+        )
+    finally:
+        if fake_fd is not None:
+            try:
+                os.close(fake_fd)
+            except OSError:
+                pass
+        scenario.stop_all()
+
+
+def main():
+    ensure_mount_namespace()
+    binary = resolve_binary()
+    log(f"curvine-fuse binary: {binary}")
+    log(f"master endpoint: {MASTER_ADDR}")
+
+    test_replace_binary_success(binary)
+    test_failed_handoff_unmount(binary, "thr02_deleted_binary", mutate_deleted)
+    test_failed_handoff_unmount(
+        binary, "thr03_nonexec_replacement", mutate_non_executable_replacement
+    )
+    test_persist_failure_unmount(binary)
+    test_sigterm_during_reload_request(binary)
+    test_dir_handle_resume(binary)
+    test_unsupported_state_version_retained(binary)
+
+    log("All real-mount handoff assertions passed")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr, flush=True)
+        sys.exit(1)

@@ -346,14 +346,91 @@ async fn persist_session<P>(
 where
     P: std::future::Future<Output = CommonResult<()>>,
 {
-    // Record the shutdown intent BEFORE persist: sigusr1_persist denotes intent,
-    // not a completed unmount (persist success/failure is a separate
-    // state_persist_total{status}).
+    persist_session_with_quit(
+        run_all,
+        force_tx,
+        shutdown_tx,
+        shutdown_once,
+        std::future::pending::<sys::SysResult<SignalKind>>(),
+        persist,
+        grace,
+        warn_interval,
+    )
+    .await
+}
+
+enum PersistStartRace {
+    Quit(sys::SysResult<SignalKind>),
+    Drained(DrainOutcome),
+}
+
+enum PersistRace {
+    Quit(sys::SysResult<SignalKind>),
+    Persisted(CommonResult<()>),
+}
+
+fn log_quit_during_reload(signal_result: &sys::SysResult<SignalKind>, phase: &str) {
+    match signal_result {
+        Ok(kind) => warn!(
+            "received termination signal {} during SIGUSR1 {}; aborting the reload handoff",
+            kind, phase
+        ),
+        Err(e) => error!(
+            "quit signal stream failed during SIGUSR1 {}: {:?}; aborting the reload handoff",
+            phase, e
+        ),
+    }
+}
+
+/// SIGUSR1 with a termination signal raced against both the drain and the
+/// persist. A termination that arrives while the old process is draining or
+/// persisting must not be queued behind a successor spawn, otherwise SIGTERM
+/// would leave an orphan mount process behind (T-HR-06).
+async fn persist_session_with_quit<Q, P>(
+    run_all: &mut tokio::task::JoinHandle<CommonResult<()>>,
+    force_tx: &watch::Sender<bool>,
+    shutdown_tx: &watch::Sender<bool>,
+    shutdown_once: &ShutdownOnce,
+    quit: Q,
+    persist: P,
+    grace: Duration,
+    warn_interval: Duration,
+) -> CommonResult<()>
+where
+    Q: std::future::Future<Output = sys::SysResult<SignalKind>>,
+    P: std::future::Future<Output = CommonResult<()>>,
+{
     let _ = shutdown_once.record(ShutdownCause::User1Persist);
     let _ = shutdown_tx.send(true);
 
+    let mut quit = Box::pin(quit);
+    let start = tokio::select! {
+        biased;
+        quit_result = &mut quit => PersistStartRace::Quit(quit_result),
+        outcome = drain_run_all(run_all, force_tx, "the user signal", grace, warn_interval) => {
+            PersistStartRace::Drained(outcome)
+        }
+    };
+
+    let outcome = match start {
+        PersistStartRace::Quit(signal_result) => {
+            log_quit_during_reload(&signal_result, "drain");
+            let _ = shutdown_once.record(ShutdownCause::TermSignal);
+            return terminate_session(
+                run_all,
+                force_tx,
+                shutdown_tx,
+                shutdown_once,
+                grace,
+                warn_interval,
+            )
+            .await;
+        }
+        PersistStartRace::Drained(outcome) => outcome,
+    };
+
     // Same bounded teardown as the device-lost path (#2718).
-    match drain_run_all(run_all, force_tx, "the user signal", grace, warn_interval).await {
+    match outcome {
         DrainOutcome::Completed(Err(err)) => {
             error!(
                 "run_all failed during SIGUSR1 shutdown; refusing to persist state: {:?}",
@@ -363,7 +440,24 @@ where
         }
         // `persist` errors also flow out through `run_result` so the common
         // unmount path below always runs.
-        DrainOutcome::Completed(Ok(())) => persist.await,
+        DrainOutcome::Completed(Ok(())) => {
+            let outcome = tokio::select! {
+                biased;
+                quit_result = &mut quit => PersistRace::Quit(quit_result),
+                result = persist => PersistRace::Persisted(result),
+            };
+
+            match outcome {
+                PersistRace::Quit(signal_result) => {
+                    log_quit_during_reload(&signal_result, "state persist");
+                    let _ = shutdown_once.record(ShutdownCause::TermSignal);
+                    // Dropping the persist future released MountHandoff and the
+                    // state-file cleanup guard; workers already drained cleanly.
+                    Ok(())
+                }
+                PersistRace::Persisted(result) => result,
+            }
+        }
         DrainOutcome::Forced(worker_result) => {
             // `Forced` is only reached after `supervise_workers` aborted and
             // joined every worker, so nothing is mutating state here. What
@@ -654,11 +748,12 @@ impl<T: FileSystem> FuseSession<T> {
                     }
                 }
 
-                persist_session(
+                persist_session_with_quit(
                     &mut run_all_handle,
                     &force_tx,
                     &self.shutdown_tx,
                     &shutdown_once,
+                    quit_signals.wait_quit(),
                     self.persist(mnts),
                     TEARDOWN_GRACE,
                     FORCE_WARN_INTERVAL,
@@ -883,13 +978,17 @@ impl<T: FileSystem> FuseSession<T> {
         let ts = TimeSpent::new();
         info!("persist: task started, path={}", writer.path());
 
+        // Keep the mounts responsible for unmounting until every fallible
+        // persist step has completed AND the successor has been spawned (#1080).
+        // Disabling auto_unmount before the fd/state/flush/spawn steps turned
+        // any failure into a stale mount after the old process exited.
+        let mut handoff = MountHandoff::new(mnts);
+
         {
             let stage = StateStageTimer::start(enabled, true, STATE_STAGE_MOUNT_FDS);
-            // Persist mount fds with auto_unmount disabled and FD_CLOEXEC cleared.
+            // Persist mount fds with FD_CLOEXEC cleared; auto_unmount stays on.
             let mut fds = HashMap::new();
-            for mut mnt in mnts {
-                mnt.auto_unmount(false);
-
+            for mnt in handoff.mounts() {
                 let flags = sys::fcntl_get(mnt.fd).map_err(|error| {
                     describe_fuse_fd_error(
                         "read FUSE fd flags for reload persistence",
@@ -939,20 +1038,15 @@ impl<T: FileSystem> FuseSession<T> {
                 client_name
             );
         }
-        CommonUtils::reload_param(env)?;
+
+        spawn_with_mount_handoff(&mut handoff, env, CommonUtils::reload_param)?;
 
         Ok(())
     }
 
     async fn restore(file: &str, conf: &FuseConf, fs: &T) -> FuseResult<Vec<FuseMnt>> {
         let enabled = conf.metrics_enabled;
-        let result = Self::restore_inner(file, conf, fs, enabled).await;
-        if result.is_ok() {
-            // The successor reads the file once; a successful restore makes it
-            // disposable (issue #2716). A failed restore keeps it: it is the
-            // only record of what the old process persisted.
-            discard_state_file(file, "restored");
-        }
+        let result = finalize_restore(file, Self::restore_inner(file, conf, fs, enabled).await);
         if enabled {
             let status = if result.is_ok() {
                 STATE_STATUS_SUCCESS
@@ -1028,7 +1122,86 @@ impl<T: FileSystem> FuseSession<T> {
     }
 }
 
-/// Writes a reload state file and removes it again if the write fails.
+/// Owns the mounts across the SIGUSR1 handoff and only gives up unmount
+/// responsibility once the successor process has been spawned successfully.
+///
+/// - Before `arm()`: mounts keep `auto_unmount=true`; any persist failure
+///   before the spawn point unmounts normally on drop.
+/// - After `arm()` and before `commit()` (spawn failed/panicked): rolling back
+///   restores `auto_unmount=true`, so dropping the mounts unmounts instead of
+///   leaving a stale mount (#1080).
+/// - After `commit()` (spawn succeeded): the old process must not unmount the
+///   mounts the successor inherited.
+struct MountHandoff {
+    mnts: Vec<FuseMnt>,
+    armed: bool,
+}
+
+impl MountHandoff {
+    fn new(mnts: Vec<FuseMnt>) -> Self {
+        Self { mnts, armed: false }
+    }
+
+    fn mounts(&self) -> &[FuseMnt] {
+        &self.mnts
+    }
+
+    fn arm(&mut self) {
+        for mnt in &mut self.mnts {
+            mnt.auto_unmount(false);
+        }
+        self.armed = true;
+    }
+
+    fn commit(&mut self) {
+        self.armed = false;
+    }
+
+    fn rollback_if_armed(&mut self) {
+        if self.armed {
+            for mnt in &mut self.mnts {
+                mnt.auto_unmount(true);
+            }
+            self.armed = false;
+        }
+    }
+}
+
+impl Drop for MountHandoff {
+    fn drop(&mut self) {
+        self.rollback_if_armed();
+    }
+}
+
+fn spawn_with_mount_handoff<F>(
+    handoff: &mut MountHandoff,
+    env: HashMap<String, String>,
+    spawn: F,
+) -> CommonResult<()>
+where
+    F: FnOnce(HashMap<String, String>) -> CommonResult<()>,
+{
+    handoff.arm();
+    if let Err(e) = spawn(env) {
+        handoff.rollback_if_armed();
+        return Err(e);
+    }
+    handoff.commit();
+    Ok(())
+}
+
+/// A successful restore consumes the state file and makes it disposable
+/// (#2716). A failed restore keeps it: it is the only record of what the old
+/// process persisted and must remain for fail-closed diagnosis (T-HR-08).
+fn finalize_restore(file: &str, result: FuseResult<Vec<FuseMnt>>) -> FuseResult<Vec<FuseMnt>> {
+    if result.is_ok() {
+        discard_state_file(file, "restored");
+    }
+    result
+}
+
+/// Writes a reload state file and removes it if the write fails or the future
+/// is cancelled before the successor owns it.
 ///
 /// Only a file created here may be removed here: a creation error (including
 /// the exclusive create refusing a name that already exists) propagates as-is
@@ -1039,13 +1212,23 @@ where
     F: FnOnce(StateWriter) -> Fut,
     Fut: std::future::Future<Output = CommonResult<()>>,
 {
-    let writer = StateWriter::create_private(file)?;
-    let result = write(writer).await;
-    if result.is_err() {
-        // The successor never started, so the file it would have consumed is
-        // dead weight in a shared (often tmpfs) state_dir: remove it.
-        discard_state_file(file, "failed persist");
+    struct StateFileCleanup<'a> {
+        file: &'a str,
+        keep: bool,
     }
+
+    impl Drop for StateFileCleanup<'_> {
+        fn drop(&mut self) {
+            if !self.keep {
+                discard_state_file(self.file, "failed or aborted persist");
+            }
+        }
+    }
+
+    let writer = StateWriter::create_private(file)?;
+    let mut cleanup = StateFileCleanup { file, keep: false };
+    let result = write(writer).await;
+    cleanup.keep = result.is_ok();
     result
 }
 
@@ -1060,9 +1243,11 @@ fn discard_state_file(file: &str, context: &str) {
 
 #[cfg(test)]
 mod discard_state_file_tests {
-    use super::{discard_state_file, persist_state_file};
+    use super::{discard_state_file, finalize_restore, persist_state_file};
+    use crate::FuseError;
     use std::cell::Cell;
     use std::path::Path;
+    use std::time::Duration;
 
     fn unique_temp_path() -> String {
         let dir = std::env::temp_dir();
@@ -1126,6 +1311,62 @@ mod discard_state_file_tests {
         discard_state_file(&path, "test cleanup");
     }
 
+    #[tokio::test]
+    async fn a_cancelled_persist_removes_the_new_file() {
+        let path = unique_temp_path();
+
+        let result = tokio::time::timeout(
+            Duration::from_millis(20),
+            persist_state_file(&path, |mut writer| async move {
+                writer.write_all(b"partial")?;
+                std::future::pending::<()>().await;
+                Ok(())
+            }),
+        )
+        .await;
+
+        assert!(result.is_err(), "the persist future must be cancelled");
+        assert!(
+            !Path::new(&path).exists(),
+            "dropping a cancelled persist must remove the file it created"
+        );
+    }
+
+    #[test]
+    fn failed_restore_keeps_the_state_file() {
+        let path = unique_temp_path();
+        std::fs::write(&path, b"state").unwrap();
+
+        let result: crate::FuseResult<Vec<super::FuseMnt>> = finalize_restore(
+            &path,
+            Err(FuseError::from_errno_msg(
+                libc::EIO,
+                std::io::Error::other("restore failed").into(),
+            )),
+        );
+
+        assert!(result.is_err());
+        assert!(
+            Path::new(&path).exists(),
+            "a failed restore must keep the state file for diagnosis"
+        );
+        discard_state_file(&path, "test cleanup");
+    }
+
+    #[test]
+    fn successful_restore_removes_the_state_file() {
+        let path = unique_temp_path();
+        std::fs::write(&path, b"state").unwrap();
+
+        let result = finalize_restore(&path, Ok(Vec::new()));
+
+        assert!(result.is_ok());
+        assert!(
+            !Path::new(&path).exists(),
+            "a successful restore must consume the state file"
+        );
+    }
+
     // Creation failed, so this persist created nothing: an existing file with
     // that name belongs to someone else and must survive.
     #[tokio::test]
@@ -1148,6 +1389,92 @@ mod discard_state_file_tests {
             "a file this persist did not create must not be removed"
         );
         std::fs::remove_file(&path).unwrap();
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod mount_handoff_tests {
+    use super::{spawn_with_mount_handoff, MountHandoff};
+    use crate::session::FuseMnt;
+    use std::cell::Cell;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    fn temp_mnt(label: &str) -> FuseMnt {
+        FuseMnt::test_mnt(
+            PathBuf::from(format!(
+                "/nonexistent/curvine-handoff-{label}-{}",
+                std::process::id()
+            )),
+            true,
+        )
+    }
+
+    #[test]
+    fn persist_failure_before_spawn_keeps_auto_unmount_enabled() {
+        let handoff = MountHandoff::new(vec![temp_mnt("early-a"), temp_mnt("early-b")]);
+
+        assert!(
+            handoff.mounts().iter().all(FuseMnt::auto_unmount_enabled),
+            "mounts must keep unmount responsibility until arming for spawn"
+        );
+    }
+
+    #[test]
+    fn spawn_failure_restores_auto_unmount_for_every_mount() {
+        let mut handoff = MountHandoff::new(vec![temp_mnt("spawn-a"), temp_mnt("spawn-b")]);
+        let calls = Cell::new(0);
+
+        let err = spawn_with_mount_handoff(&mut handoff, HashMap::new(), |_env| {
+            calls.set(calls.get() + 1);
+            Err(std::io::Error::other("spawn failed").into())
+        })
+        .expect_err("spawn failure must propagate");
+
+        assert_eq!(calls.get(), 1);
+        assert!(err.to_string().contains("spawn failed"));
+        assert!(
+            handoff.mounts().iter().all(FuseMnt::auto_unmount_enabled),
+            "a failed spawn must unmount all mounts instead of leaving stale ones (#1080)"
+        );
+    }
+
+    #[test]
+    fn successful_spawn_commits_handoff_without_unmount() {
+        let mut handoff = MountHandoff::new(vec![temp_mnt("success")]);
+        let env = HashMap::from([("CURVINE_FUSE_STATE_PATH".to_string(), "state".to_string())]);
+        let observed = std::cell::RefCell::new(None);
+
+        spawn_with_mount_handoff(&mut handoff, env, |env| {
+            *observed.borrow_mut() = Some(env);
+            Ok(())
+        })
+        .expect("successful spawn must succeed");
+
+        assert_eq!(
+            observed
+                .borrow()
+                .as_ref()
+                .and_then(|env| env.get("CURVINE_FUSE_STATE_PATH"))
+                .map(String::as_str),
+            Some("state")
+        );
+        assert!(
+            !handoff.mounts()[0].auto_unmount_enabled(),
+            "a spawned successor owns the mounts; the old process must not unmount them"
+        );
+    }
+
+    #[test]
+    fn rollback_after_spawn_failure_is_idempotent() {
+        let mut handoff = MountHandoff::new(vec![temp_mnt("rollback")]);
+
+        handoff.arm();
+        assert!(!handoff.mounts()[0].auto_unmount_enabled());
+        handoff.rollback_if_armed();
+        handoff.rollback_if_armed();
+
+        assert!(handoff.mounts()[0].auto_unmount_enabled());
     }
 }
 
@@ -1406,12 +1733,13 @@ mod device_lost_tests {
 #[cfg(all(test, target_os = "linux"))]
 mod teardown_orchestration_tests {
     use super::{
-        drain_run_all, persist_session, supervise_workers, terminate_session, DrainOutcome,
-        RunCleanupGuard,
+        drain_run_all, persist_session, persist_session_with_quit, supervise_workers,
+        terminate_session, DrainOutcome, RunCleanupGuard,
     };
     use crate::fuse_metrics::{ShutdownCause, ShutdownOnce};
     use crate::FuseError;
     use curvine_core_error::CommonError;
+    use curvine_sys::SignalKind;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
@@ -1462,6 +1790,16 @@ mod teardown_orchestration_tests {
             std::future::pending::<()>().await;
             Ok(())
         }
+    }
+
+    fn drop_marker(flag: Arc<AtomicBool>) -> impl Send + 'static {
+        struct MarkOnDrop(Arc<AtomicBool>);
+        impl Drop for MarkOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        MarkOnDrop(flag)
     }
 
     #[tokio::test]
@@ -1765,6 +2103,172 @@ mod teardown_orchestration_tests {
             0,
             "a failed drain must not persist state"
         );
+    }
+
+    /// T-HR-05: forced worker draining drops the persist future (and with it
+    /// MountHandoff) without ever entering its body, so no successor is spawned
+    /// and every mount is released by Drop.
+    #[tokio::test]
+    async fn sigusr1_forced_teardown_drops_persist_future_without_spawn() {
+        let (force_tx, mut run_all) = stalled_session();
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let shutdown_once = ShutdownOnce::new(false);
+        let started = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let started_flag = started.clone();
+        let marker = drop_marker(dropped.clone());
+
+        let err = persist_session(
+            &mut run_all,
+            &force_tx,
+            &shutdown_tx,
+            &shutdown_once,
+            async move {
+                started_flag.store(true, Ordering::SeqCst);
+                let _marker = marker;
+                std::future::pending::<()>().await;
+                Ok(())
+            },
+            Duration::from_millis(50),
+            Duration::from_millis(20),
+        )
+        .await
+        .expect_err("a forced SIGUSR1 teardown must fail the session");
+
+        assert!(err.to_string().contains("force-cancelled"), "got: {err}");
+        assert!(
+            !started.load(Ordering::SeqCst),
+            "the persist body must never start after a forced drain"
+        );
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the persist future and its MountHandoff must be dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn sigusr1_worker_error_drops_persist_future_without_spawn() {
+        let (force_tx, _force_rx) = watch::channel(false);
+        let mut run_all: JoinHandle<curvine_core_error::CommonResult<()>> = tokio::spawn(async {
+            Err::<(), CommonError>(std::io::Error::other("receiver failed").into())
+        });
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let shutdown_once = ShutdownOnce::new(false);
+        let started = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let started_flag = started.clone();
+        let marker = drop_marker(dropped.clone());
+
+        let err = persist_session(
+            &mut run_all,
+            &force_tx,
+            &shutdown_tx,
+            &shutdown_once,
+            async move {
+                started_flag.store(true, Ordering::SeqCst);
+                let _marker = marker;
+                std::future::pending::<()>().await;
+                Ok(())
+            },
+            Duration::from_millis(50),
+            Duration::from_millis(20),
+        )
+        .await
+        .expect_err("a worker failure must fail the session");
+
+        assert!(err.to_string().contains("receiver failed"), "got: {err}");
+        assert!(!started.load(Ordering::SeqCst));
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    /// T-HR-06: SIGTERM during the persist phase cancels the handoff future
+    /// instead of waiting for the successor spawn.
+    #[tokio::test]
+    async fn sigterm_during_persist_aborts_handoff() {
+        let (force_tx, _force_rx) = watch::channel(false);
+        let mut run_all: JoinHandle<curvine_core_error::CommonResult<()>> =
+            tokio::spawn(async { Ok(()) });
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let shutdown_once = ShutdownOnce::new(false);
+        let started = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let started_flag = started.clone();
+        let marker = drop_marker(dropped.clone());
+        let quit_started = started.clone();
+
+        let quit = async move {
+            while !quit_started.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+            Ok::<_, std::io::Error>(SignalKind::Terminate)
+        };
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            persist_session_with_quit(
+                &mut run_all,
+                &force_tx,
+                &shutdown_tx,
+                &shutdown_once,
+                quit,
+                async move {
+                    started_flag.store(true, Ordering::SeqCst);
+                    let _marker = marker;
+                    std::future::pending::<()>().await;
+                    Ok(())
+                },
+                Duration::from_millis(50),
+                Duration::from_millis(20),
+            ),
+        )
+        .await
+        .expect("quit during persist must not hang");
+
+        assert!(
+            result.is_ok(),
+            "terminating a drained session during persist must be decisive: {:?}",
+            result.err()
+        );
+        assert!(started.load(Ordering::SeqCst));
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the cancelled persist future must run its cleanup guards"
+        );
+    }
+
+    /// T-HR-06: SIGTERM already queued while workers drain wins over starting a
+    /// persist and still goes through the bounded termination teardown.
+    #[tokio::test]
+    async fn sigterm_during_drain_skips_persist_and_terminates() {
+        let (force_tx, mut run_all) = stalled_session();
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let shutdown_once = ShutdownOnce::new(false);
+        let started = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let started_flag = started.clone();
+        let marker = drop_marker(dropped.clone());
+
+        let err = persist_session_with_quit(
+            &mut run_all,
+            &force_tx,
+            &shutdown_tx,
+            &shutdown_once,
+            async { Ok::<_, std::io::Error>(SignalKind::Terminate) },
+            async move {
+                started_flag.store(true, Ordering::SeqCst);
+                let _marker = marker;
+                std::future::pending::<()>().await;
+                Ok(())
+            },
+            Duration::from_millis(50),
+            Duration::from_millis(20),
+        )
+        .await
+        .expect_err("a stalled session terminated during drain must fail");
+
+        assert!(err.to_string().contains("termination signal"), "got: {err}");
+        assert!(!started.load(Ordering::SeqCst), "persist must be skipped");
+        assert!(dropped.load(Ordering::SeqCst));
     }
 
     #[tokio::test]

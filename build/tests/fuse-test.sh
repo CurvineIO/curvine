@@ -1377,6 +1377,15 @@ test_fuse_reload_rename() {
     run_python_script_test "Testing FUSE hot reload across renames" "fuse_reload_rename_test.py"
 }
 
+# Test 15c: FUSE hot reload handoff failures and binary replacement (T-HR-01..09)
+test_fuse_reload_handoff() {
+    CURRENT_TEST_GROUP="Test 15c: FUSE Hot Reload Handoff"
+    print_header "$CURRENT_TEST_GROUP"
+    run_python_script_test \
+        "Testing FUSE reload binary replacement and failure unmount" \
+        "fuse_reload_handoff_test.py"
+}
+
 # Test 16: Git clone operations
 test_git_clone() {
     CURRENT_TEST_GROUP="Test 16: Git Clone Operations"
@@ -1627,11 +1636,14 @@ main() {
     if [ "$RUN_EXTENDED" = "1" ]; then
         test_fuse_reload
         test_fuse_reload_rename
+        test_fuse_reload_handoff
     else
         print_info "Extended test skipped (FUSE hot reload). Use --extended 1 to enable"
         record_json_skip "Test 15: FUSE Hot Reload" "Testing FUSE hot reload functionality" \
             "skipped; use --extended 1"
         record_json_skip "Test 15b: FUSE Hot Reload Across Renames" "Testing FUSE hot reload across renames" \
+            "skipped; use --extended 1"
+        record_json_skip "Test 15c: FUSE Hot Reload Handoff" "Testing FUSE reload binary replacement and failure unmount" \
             "skipped; use --extended 1"
     fi
     test_mmap

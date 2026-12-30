@@ -14,11 +14,11 @@
 
 use curvine_core_error::err_box;
 use curvine_error::FsResult;
-use curvine_fs_api::{ListStream, Path};
+use curvine_fs_api::{ListStream, Path, StateWriter};
 use curvine_model::FileStatus;
 use futures::StreamExt;
-use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use serde::Deserialize;
+use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::sync::Arc;
 use tokio::sync::{Mutex, MutexGuard};
@@ -29,6 +29,11 @@ use crate::FuseResult;
 // strict per-handle bound on retained FileStatus values.
 const CACHE_BATCHES: usize = 4;
 
+struct ResumeState {
+    skip_prefix: usize,
+    skip_names: HashSet<String>,
+}
+
 struct InnerStream {
     stream: ListStream,
     stream_path: String,
@@ -36,6 +41,7 @@ struct InnerStream {
     base_off: usize,
     next_off: usize,
     eof: bool,
+    resume: Option<ResumeState>,
 }
 
 impl InnerStream {
@@ -47,7 +53,49 @@ impl InnerStream {
             base_off: 0,
             next_off: 0,
             eof: false,
+            resume: None,
         }
+    }
+
+    fn from_snapshot(
+        stream: ListStream,
+        stream_path: String,
+        base_off: usize,
+        next_off: usize,
+        cache: Vec<FileStatus>,
+    ) -> Self {
+        if base_off.checked_add(cache.len()) != Some(next_off) {
+            return Self::new(stream, stream_path);
+        }
+
+        let cache: VecDeque<Arc<FileStatus>> = cache.into_iter().map(Arc::new).collect();
+        let skip_names = cache.iter().map(|status| status.name.clone()).collect();
+        Self {
+            stream,
+            stream_path,
+            cache,
+            base_off,
+            next_off,
+            // The fresh listing is exhausted again: entries added while the
+            // reload was in flight must still be returned after old names are
+            // skipped.
+            eof: false,
+            resume: Some(ResumeState {
+                skip_prefix: base_off,
+                skip_names,
+            }),
+        }
+    }
+
+    fn should_skip_resume(&mut self, status: &FileStatus) -> bool {
+        let Some(resume) = self.resume.as_mut() else {
+            return false;
+        };
+        if resume.skip_prefix > 0 {
+            resume.skip_prefix -= 1;
+            return true;
+        }
+        resume.skip_names.remove(&status.name)
     }
 
     fn push(&mut self, status: FileStatus, keep_from: usize, cache_limit: usize) {
@@ -61,7 +109,7 @@ impl InnerStream {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 pub struct DirHandle {
     pub ino: u64,
     pub fh: u64,
@@ -70,6 +118,15 @@ pub struct DirHandle {
     #[serde(skip, default)]
     stream: Option<Mutex<InnerStream>>,
     limit: usize,
+
+    #[serde(default)]
+    base_off: usize,
+    #[serde(default)]
+    next_off: usize,
+    #[serde(default)]
+    eof: bool,
+    #[serde(default)]
+    cache: Vec<FileStatus>,
 }
 
 impl DirHandle {
@@ -81,7 +138,49 @@ impl DirHandle {
             stream: Some(Mutex::new(InnerStream::new(stream, path.clone()))),
             path,
             limit,
+            base_off: 0,
+            next_off: 0,
+            eof: false,
+            cache: Vec::new(),
         }
+    }
+
+    pub async fn persist(&self, writer: &mut StateWriter) -> FuseResult<()> {
+        #[derive(serde::Serialize)]
+        struct PersistedDirHandle<'a> {
+            ino: u64,
+            fh: u64,
+            path: &'a str,
+            limit: usize,
+            base_off: usize,
+            next_off: usize,
+            eof: bool,
+            cache: &'a [FileStatus],
+        }
+
+        let (base_off, next_off, eof, cache) = match self.stream {
+            Some(ref stream) => {
+                let guard = stream.lock().await;
+                (
+                    guard.base_off,
+                    guard.next_off,
+                    guard.eof,
+                    guard.cache.iter().map(|s| (**s).clone()).collect(),
+                )
+            }
+            None => (self.base_off, self.next_off, self.eof, self.cache.clone()),
+        };
+        writer.write_struct(&PersistedDirHandle {
+            ino: self.ino,
+            fh: self.fh,
+            path: &self.path,
+            limit: self.limit,
+            base_off,
+            next_off,
+            eof,
+            cache: &cache,
+        })?;
+        Ok(())
     }
 
     async fn guard(&self) -> FsResult<MutexGuard<'_, InnerStream>> {
@@ -119,7 +218,12 @@ impl DirHandle {
 
         while guard.next_off < target && !guard.eof {
             match guard.stream.next().await {
-                Some(Ok(status)) => guard.push(status, off, cache_limit),
+                Some(Ok(status)) => {
+                    if guard.should_skip_resume(&status) {
+                        continue;
+                    }
+                    guard.push(status, off, cache_limit)
+                }
                 Some(Err(e)) => return Err(e.into()),
                 None => guard.eof = true,
             }
@@ -137,8 +241,17 @@ impl DirHandle {
 
     pub fn set_stream(&mut self, path: &Path, stream: ListStream) {
         self.path = path.clone_uri();
-        self.stream
-            .replace(Mutex::new(InnerStream::new(stream, self.path.clone())));
+        let stream = InnerStream::from_snapshot(
+            stream,
+            self.path.clone(),
+            self.base_off,
+            self.next_off,
+            std::mem::take(&mut self.cache),
+        );
+        self.base_off = 0;
+        self.next_off = 0;
+        self.eof = false;
+        self.stream.replace(Mutex::new(stream));
     }
 }
 
@@ -287,6 +400,61 @@ mod tests {
 
             let guard = handle.guard().await.unwrap();
             assert_eq!(guard.stream_path, new_path.full_path());
+        });
+    }
+
+    fn restored_handle(base_off: usize, next_off: usize, cached: Vec<FileStatus>) -> DirHandle {
+        DirHandle {
+            ino: 1,
+            fh: 1,
+            path: "/d".to_string(),
+            stream: None,
+            limit: 2,
+            base_off,
+            next_off,
+            eof: true,
+            cache: cached,
+        }
+    }
+
+    #[test]
+    fn restored_handle_skips_cached_names_and_emits_new_entries() {
+        let rt = AsyncRuntime::single();
+        rt.block_on(async {
+            let path = Path::from_str("/d").unwrap();
+            let mut handle = restored_handle(0, 4, entries(&["a", "b", "c", "d"]));
+            // A new entry appeared while the reload was in flight. Resuming the
+            // persisted cookie must not duplicate a-d and must still return e and
+            // the new entry instead of skipping them.
+            handle.set_stream(
+                &path,
+                ListStream::from_vec(entries(&["a", "new", "b", "c", "d", "e"])),
+            );
+            let fresh = || async { Ok::<_, FuseError>(ListStream::from_vec(Vec::new())) };
+
+            assert_eq!(
+                names(handle.get_batch(4, &path, fresh).await.unwrap()),
+                ["new", "e"]
+            );
+        });
+    }
+
+    #[test]
+    fn restored_handle_with_expired_window_resumes_at_persisted_offset() {
+        let rt = AsyncRuntime::single();
+        rt.block_on(async {
+            let path = Path::from_str("/d").unwrap();
+            let mut handle = restored_handle(4, 6, entries(&["e", "f"]));
+            handle.set_stream(
+                &path,
+                ListStream::from_vec(entries(&["a", "b", "c", "d", "e", "f", "g"])),
+            );
+            let fresh = || async { Ok::<_, FuseError>(ListStream::from_vec(Vec::new())) };
+
+            assert_eq!(
+                names(handle.get_batch(6, &path, fresh).await.unwrap()),
+                ["g"]
+            );
         });
     }
 }
