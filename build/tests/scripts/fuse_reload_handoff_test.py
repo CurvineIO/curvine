@@ -18,10 +18,15 @@
 Runs against an isolated private FUSE mount and an isolated config/state_dir
 under a temporary directory. Non-root users re-exec themselves in a private
 user+mount namespace (``unshare -Urm``); CI runs as root in a privileged
-container and mounts directly. The master endpoint defaults to
-``localhost:8995`` and can be overridden with ``CURVINE_FUSE_TEST_MASTER``.
+container and mounts directly.
+
+The master endpoint and binary can be supplied externally: ``--master-addrs``
+(or ``CURVINE_FUSE_TEST_MASTER``), ``--master-conf`` (client master_addrs from
+a curvine-cluster.toml), and ``--binary`` (or ``CURVINE_FUSE_BIN``). Pass
+``--json`` to write a cvtest-compatible result payload.
 """
 
+import argparse
 import ctypes
 import errno
 import fcntl
@@ -38,10 +43,12 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from pathlib import Path
 
 STATE_FILE_PATTERN = "curvine_fuse_state_*.data"
-MASTER_ADDR = os.environ.get("CURVINE_FUSE_TEST_MASTER", "localhost:8995")
+DEFAULT_MASTER_ADDR = "localhost:8995"
+MASTER_ADDR = os.environ.get("CURVINE_FUSE_TEST_MASTER", DEFAULT_MASTER_ADDR)
 NS_GUARD_ENV = "CURVINE_FUSE_HANDOFF_NS"
 ROOT_PREFIX = "curvine_fuse_handoff_"
 KB_SIZE = 1024
@@ -83,13 +90,124 @@ def ensure_mount_namespace():
     )
 
 
-def resolve_binary():
-    override = os.environ.get("CURVINE_FUSE_BIN")
+def _strip_toml_comment(line):
+    quote = None
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and quote == '"':
+            escaped = True
+            continue
+        if quote:
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+        elif ch == "#":
+            return line[:idx]
+    return line
+
+
+def _toml_bracket_delta(text):
+    depth = 0
+    quote = None
+    escaped = False
+    for ch in text:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and quote == '"':
+            escaped = True
+            continue
+        if quote:
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+        elif ch in "[{":
+            depth += 1
+        elif ch in "]}":
+            depth -= 1
+    return depth
+
+
+def parse_master_addrs_from_conf(path):
+    conf_path = Path(path).expanduser()
+    if not conf_path.is_file():
+        raise RuntimeError(f"master config not found: {path}")
+    lines = conf_path.read_text(encoding="utf-8").splitlines()
+    in_client = False
+    entry_started = False
+    collected = []
+    depth = 0
+    for raw in lines:
+        line = _strip_toml_comment(raw).strip()
+        if not line:
+            continue
+        if not entry_started:
+            header = re.match(r"^\[([^\[\]]+)\]$", line)
+            if header:
+                in_client = header.group(1).strip() == "client"
+                continue
+            if not in_client:
+                continue
+            match = re.match(r"^master_addrs\s*=\s*(.+)$", line)
+            if not match:
+                continue
+            entry_started = True
+            value = match.group(1)
+        else:
+            value = line
+        collected.append(value)
+        depth += _toml_bracket_delta(value)
+        if depth <= 0:
+            break
+    if not collected:
+        return []
+    block = "\n".join(collected)
+    addrs = []
+    for obj in re.finditer(r"\{([^{}]*)\}", block):
+        body = obj.group(1)
+        host = re.search(
+            r"\b(?:hostname|host_name|host)\s*=\s*[\"']([^\"']+)[\"']", body
+        )
+        port = re.search(r"\bport\s*=\s*(\d+)", body)
+        if host and port:
+            addrs.append(f"{host.group(1)}:{port.group(1)}")
+    return addrs
+
+
+def resolve_master_addrs(args):
+    if args.master_addrs:
+        value = args.master_addrs.strip()
+        if not value:
+            raise RuntimeError("--master-addrs must not be empty")
+        return value
+    conf = args.master_conf or os.environ.get("CURVINE_FUSE_TEST_CONF")
+    if conf:
+        addrs = parse_master_addrs_from_conf(conf)
+        if not addrs:
+            raise RuntimeError(
+                f"no [client] master_addrs entries found in config: {conf}"
+            )
+        return ",".join(addrs)
+    env = os.environ.get("CURVINE_FUSE_TEST_MASTER")
+    if env and env.strip():
+        return env.strip()
+    return DEFAULT_MASTER_ADDR
+
+
+def resolve_binary(binary_override=None):
+    override = binary_override or os.environ.get("CURVINE_FUSE_BIN")
     if override:
         path = Path(override).expanduser().resolve()
         if path.is_file() and os.access(path, os.X_OK):
             return path
-        raise RuntimeError(f"CURVINE_FUSE_BIN is not executable: {override}")
+        raise RuntimeError(f"curvine-fuse binary is not executable: {override}")
 
     repo = Path(__file__).resolve().parents[3]
     candidates = [
@@ -106,8 +224,66 @@ def resolve_binary():
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate.resolve()
     raise RuntimeError(
-        "curvine-fuse binary not found; set CURVINE_FUSE_BIN or build target/debug/curvine-fuse"
+        "curvine-fuse binary not found; pass --binary, set CURVINE_FUSE_BIN, "
+        "or build target/debug/curvine-fuse"
     )
+
+
+def write_json_atomic(path, payload):
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, target)
+
+
+def build_payload(
+    *,
+    suite,
+    results,
+    binary,
+    master_addrs,
+    duration_ms,
+    return_code,
+    log_file,
+    error=None,
+    finished=True,
+):
+    passed = sum(1 for item in results if item["status"] == "PASSED")
+    failed = sum(1 for item in results if item["status"] == "FAILED")
+    total = len(results)
+    if error or not finished:
+        status = "error"
+    elif passed == total and total > 0:
+        status = "completed"
+    else:
+        status = "completed_with_failures"
+    success_rate = round(passed * 100.0 / total, 2) if total else 0.0
+    payload = {
+        "tool": "fuse",
+        "suite": suite,
+        "status": status,
+        "return_code": return_code,
+        "log_file": log_file,
+        "duration_ms": int(duration_ms),
+        "passed_count": passed,
+        "failed_count": failed,
+        "skipped_count": 0,
+        "total_count": total,
+        "success_rate": success_rate,
+        "counts": {
+            "passed": passed,
+            "failed": failed,
+            "skipped": 0,
+            "total": total,
+        },
+        "test_cases": [dict(item) for item in results],
+        "binary": str(binary) if binary else "",
+        "master_addrs": master_addrs or "",
+    }
+    if error:
+        payload["error"] = error
+    return payload
 
 
 def copy_binary(source, dest):
@@ -690,7 +866,7 @@ def test_dir_handle_resume(binary):
         proc = scenario.start(binary)
         scenario.wait_mount_ready()
 
-        target_dir = scenario.mnt / "handoff_dir"
+        target_dir = scenario.mnt / f"handoff_dir_{scenario.dir.name}"
         target_dir.mkdir()
         originals = [f"f{i:02d}" for i in range(1, 7)]
         for name in originals:
@@ -826,24 +1002,127 @@ def test_unsupported_state_version_retained(binary):
         scenario.stop_all()
 
 
-def main():
-    ensure_mount_namespace()
-    binary = resolve_binary()
+def build_arg_parser():
+    parser = argparse.ArgumentParser(
+        description="Real-mount curvine-fuse hot-reload handoff assertions"
+    )
+    parser.add_argument("--suite", default="fuse:reload")
+    parser.add_argument(
+        "--binary",
+        "--fuse-binary",
+        dest="binary",
+        default=None,
+        help="curvine-fuse binary path (default: CURVINE_FUSE_BIN or repo build)",
+    )
+    parser.add_argument(
+        "--master-addrs",
+        default=None,
+        help="comma-separated master endpoints, e.g. 127.0.0.1:8995",
+    )
+    parser.add_argument(
+        "--master-conf",
+        "--conf",
+        dest="master_conf",
+        default=None,
+        help="curvine-cluster.toml to read [client] master_addrs from",
+    )
+    parser.add_argument(
+        "--json",
+        "--json-output",
+        dest="json_output",
+        default=None,
+        help="write a cvtest-compatible JSON result payload to this path",
+    )
+    parser.add_argument(
+        "--log",
+        default="",
+        help="log path recorded in the result payload (stdout is left untouched)",
+    )
+    return parser
+
+
+def main(argv=None):
+    args = build_arg_parser().parse_args(argv)
+    started = time.monotonic()
+    results = []
+    binary = None
+    master_addrs = None
+
+    def emit(return_code, error=None, finished=True):
+        payload = build_payload(
+            suite=args.suite,
+            results=results,
+            binary=binary,
+            master_addrs=master_addrs,
+            duration_ms=(time.monotonic() - started) * 1000.0,
+            return_code=return_code,
+            log_file=args.log,
+            error=error,
+            finished=finished,
+        )
+        if args.json_output:
+            write_json_atomic(args.json_output, payload)
+        return payload
+
+    try:
+        ensure_mount_namespace()
+        binary = resolve_binary(args.binary)
+        master_addrs = resolve_master_addrs(args)
+        global MASTER_ADDR
+        MASTER_ADDR = master_addrs
+    except Exception as exc:
+        traceback.print_exc()
+        emit(1, error=str(exc), finished=False)
+        print(f"ERROR: {exc}", file=sys.stderr, flush=True)
+        return 1
+
     log(f"curvine-fuse binary: {binary}")
     log(f"master endpoint: {MASTER_ADDR}")
 
-    test_replace_binary_success(binary)
-    test_failed_handoff_unmount(binary, "thr02_deleted_binary", mutate_deleted)
-    test_failed_handoff_unmount(
-        binary, "thr03_nonexec_replacement", mutate_non_executable_replacement
-    )
-    test_persist_failure_unmount(binary)
-    test_sigterm_during_reload_request(binary)
-    test_dir_handle_resume(binary)
-    test_unsupported_state_version_retained(binary)
+    cases = [
+        ("T-HR-01-09", lambda: test_replace_binary_success(binary)),
+        (
+            "T-HR-02",
+            lambda: test_failed_handoff_unmount(
+                binary, "thr02_deleted_binary", mutate_deleted
+            ),
+        ),
+        (
+            "T-HR-03",
+            lambda: test_failed_handoff_unmount(
+                binary, "thr03_nonexec_replacement", mutate_non_executable_replacement
+            ),
+        ),
+        ("T-HR-04", lambda: test_persist_failure_unmount(binary)),
+        ("T-HR-06", lambda: test_sigterm_during_reload_request(binary)),
+        ("T-HR-07", lambda: test_dir_handle_resume(binary)),
+        ("T-HR-08", lambda: test_unsupported_state_version_retained(binary)),
+    ]
 
-    log("All real-mount handoff assertions passed")
-    return 0
+    all_passed = True
+    for name, run_case in cases:
+        try:
+            run_case()
+            results.append({"name": name, "status": "PASSED"})
+        except Exception as exc:
+            all_passed = False
+            traceback.print_exc()
+            print(f"FAIL {name}: {exc}", file=sys.stderr, flush=True)
+            results.append({"name": name, "status": "FAILED"})
+        complete = len(results) == len(cases)
+        emit(
+            0 if complete and all_passed else 1,
+            finished=complete,
+        )
+
+    if all_passed:
+        log("All real-mount handoff assertions passed")
+        return 0
+    log(
+        f"Real-mount handoff assertions failed: "
+        f"{sum(1 for item in results if item['status'] == 'FAILED')}/{len(results)}"
+    )
+    return 1
 
 
 if __name__ == "__main__":
