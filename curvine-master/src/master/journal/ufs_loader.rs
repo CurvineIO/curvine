@@ -300,6 +300,7 @@ impl UfsLoader {
         self.stopped.set(true);
     }
 
+    #[allow(dead_code)]
     pub(crate) fn stop_flag(&self) -> Arc<AtomicBool> {
         self.stopped.clone()
     }

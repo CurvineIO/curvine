@@ -96,6 +96,7 @@ impl JournalWriter {
             .take()
     }
 
+    #[allow(dead_code)]
     pub(crate) fn clone_confirm(&self) -> Option<JournalConfirm> {
         self.confirm.clone()
     }

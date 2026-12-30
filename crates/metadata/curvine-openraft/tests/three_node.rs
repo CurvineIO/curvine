@@ -51,7 +51,7 @@ impl TestNode {
     async fn shutdown(mut self) {
         self.node.shutdown().await.unwrap();
         self.stop.notify_one();
-        self.listener.wait_shutdown().await.unwrap();
+        self.listener.wait_stop().await.unwrap();
     }
 }
 
