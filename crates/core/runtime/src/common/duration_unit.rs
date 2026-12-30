@@ -66,6 +66,9 @@ impl DurationUnit {
 
     pub fn from_str(dur_str: &str) -> CommonResult<Self> {
         let dur_str = dur_str.trim().to_lowercase();
+        if dur_str.is_empty() || dur_str.starts_with('-') {
+            return err_box!("invalid duration string: {}", dur_str);
+        }
         if !dur_str.is_ascii() {
             return err_box!("unexpect ascii string: {}", dur_str);
         }
@@ -100,9 +103,17 @@ impl DurationUnit {
             }
         };
 
+        // u64::MAX rounds up to 2^64 in IEEE-754 f64, so require strict < 2^64.
+        const MAX_U64_EXCLUSIVE_F64: f64 = 18_446_744_073_709_551_616.0;
         match size.parse::<f64>() {
-            Ok(n) => Ok(DurationUnit::new((n * unit as f64) as u64)),
-            Err(_) => err_box!("invalid duration string: {}", dur_str),
+            Ok(n) if n.is_finite() && !n.is_sign_negative() => {
+                let scaled = n * unit as f64;
+                if !scaled.is_finite() || scaled < 0.0 || scaled >= MAX_U64_EXCLUSIVE_F64 {
+                    return err_box!("invalid duration string: {}", dur_str);
+                }
+                Ok(DurationUnit::new(scaled as u64))
+            }
+            _ => err_box!("invalid duration string: {}", dur_str),
         }
     }
 }
@@ -219,6 +230,49 @@ mod test {
         assert_eq!(parsed.as_millis(), 90 * DurationUnit::SECONDS);
         let millis: DurationUnit = "500".parse().unwrap();
         assert_eq!(millis.as_millis(), 500);
+    }
+
+    #[test]
+    fn rejects_negative_and_overflowing_durations() {
+        for input in [
+            "",
+            "   ",
+            "-1",
+            "-0",
+            "-1s",
+            " -1h ",
+            "-7d",
+            "-0.5m",
+            "-1e-3s",
+            "1e309s",
+            "1e20ms",
+            "1e20",
+            "18446744073709551616ms",
+        ] {
+            assert!(
+                DurationUnit::from_str(input).is_err(),
+                "expected error for {input:?}"
+            );
+        }
+
+        assert_eq!(DurationUnit::from_str("0").unwrap().as_millis(), 0);
+        assert_eq!(DurationUnit::from_str("0ms").unwrap().as_millis(), 0);
+        assert_eq!(DurationUnit::from_str("1.5s").unwrap().as_millis(), 1_500);
+        assert_eq!(DurationUnit::from_str("5e-1s").unwrap().as_millis(), 500);
+        assert_eq!(
+            DurationUnit::from_str("18446744073709551615ms")
+                .unwrap()
+                .as_millis(),
+            u64::MAX
+        );
+
+        #[derive(Debug, Deserialize)]
+        struct Config {
+            #[allow(dead_code)]
+            time: DurationUnit,
+        }
+        assert!(toml::from_str::<Config>(r#"time = "-7d""#).is_err());
+        assert!(toml::from_str::<Config>(r#"time = "1e309s""#).is_err());
     }
 
     #[test]
