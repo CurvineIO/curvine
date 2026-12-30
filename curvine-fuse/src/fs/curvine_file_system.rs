@@ -1556,8 +1556,10 @@ impl fs::FileSystem for CurvineFileSystem {
             return err_fuse!(libc::ENAMETOOLONG);
         }
 
-        self.check_permissions(op.header, libc::X_OK as u32).await?;
-
+        // With check_permission enabled, FuseConf forces the kernel
+        // default_permissions mount option, so VFS validates search permission on
+        // this parent before issuing LOOKUP. Re-checking it here would add a
+        // duplicate parent fs_stat/RPC to every cold lookup.
         let negative_entry = || fuse_entry_out {
             entry_valid: self.conf.negative_ttl.as_secs(),
             entry_valid_nsec: self.conf.negative_ttl.subsec_nanos(),
@@ -3371,6 +3373,44 @@ mod tests {
                 "ancestor ino {ino} should have refreshed freshness"
             );
         }
+    }
+
+    #[test]
+    fn lookup_defers_parent_search_checks_to_kernel_default_permissions() {
+        use super::CurvineFileSystem;
+        use crate::fs::operator::Lookup;
+        use crate::fs::FileSystem;
+        use crate::FUSE_ROOT_ID;
+        use curvine_config::ClusterConf;
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use std::ffi::OsStr;
+        use std::sync::Arc;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        let mut conf = ClusterConf::default();
+        conf.fuse.check_permission = true;
+        conf.fuse.metrics_enabled = false;
+        let fs = CurvineFileSystem::new(conf, rt.clone()).unwrap();
+
+        let mut root = FileStatus::with_name(1, String::new(), true);
+        root.mode = 0o000;
+        root.owner = "0".to_string();
+        root.group = "0".to_string();
+        let _ = fs.state.update_status(FUSE_ROOT_ID, None, &root);
+
+        let header = fuse_in_header {
+            nodeid: FUSE_ROOT_ID,
+            uid: 1000,
+            gid: 1000,
+            pid: 1,
+            ..Default::default()
+        };
+        let op = Lookup {
+            header: &header,
+            name: OsStr::new("."),
+        };
+        let entry = rt.block_on(fs.lookup(op)).unwrap();
+        assert_eq!(entry.nodeid, FUSE_ROOT_ID);
     }
 
     #[test]
