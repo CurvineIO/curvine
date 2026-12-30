@@ -16,9 +16,12 @@
 """Real-mount hot-reload handoff assertions for T-HR-01..09.
 
 Runs against an isolated private FUSE mount and an isolated config/state_dir
-under a temporary directory. Non-root users re-exec themselves in a private
-user+mount namespace (``unshare -Urm``); CI runs as root in a privileged
-container and mounts directly.
+under a temporary directory. Each scenario mounts a unique backend subtree
+under ``/curvine-fuse-handoff-tests`` and cleans up only that subtree. Mount
+I/O runs in a dedicated worker process so parent-side deadlines can kill a
+blocked filesystem call, stop the daemon, and unmount/clean up. Non-root users
+re-exec themselves in a private user+mount namespace (``unshare -Urm``); CI
+runs as root in a privileged container and mounts directly.
 
 The master endpoint and binary can be supplied externally: ``--master-addrs``
 (or ``CURVINE_FUSE_TEST_MASTER``), ``--master-conf`` (client master_addrs from
@@ -32,6 +35,7 @@ import errno
 import fcntl
 import glob
 import json
+import multiprocessing
 import os
 import re
 import resource
@@ -51,6 +55,8 @@ DEFAULT_MASTER_ADDR = "localhost:8995"
 MASTER_ADDR = os.environ.get("CURVINE_FUSE_TEST_MASTER", DEFAULT_MASTER_ADDR)
 NS_GUARD_ENV = "CURVINE_FUSE_HANDOFF_NS"
 ROOT_PREFIX = "curvine_fuse_handoff_"
+HANDOFF_BACKEND_ROOT = "/curvine-fuse-handoff-tests"
+MOUNT_IO_TIMEOUT = 10.0
 KB_SIZE = 1024
 
 
@@ -353,14 +359,19 @@ def wait_no_state_files(state_dir, timeout=10):
     )
 
 
-def contender_flock_succeeds(file_path):
-    result = subprocess.run(
-        ["flock", "-n", str(file_path), "-c", "true"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=10,
+def write_fuse_conf(path, *, mnt_path, state_dir, fs_path):
+    Path(path).write_text(
+        f"""[fuse]
+mnt_path = "{mnt_path}"
+state_dir = "{state_dir}"
+fs_path = "{fs_path}"
+web_port = 0
+io_threads = 4
+worker_threads = 4
+list_limit = 1000
+log = {{ level = "info", log_dir = "stdout", file_name = "fuse.log" }}
+"""
     )
-    return result.returncode == 0
 
 
 def detach_mount(mnt):
@@ -383,13 +394,332 @@ def detach_mount(mnt):
             break
 
 
+class MountIOTimeout(AssertionError):
+    pass
+
+
+def _mount_worker_fd(handle):
+    return handle if isinstance(handle, int) else handle.fileno()
+
+
+def _mount_worker_main(conn):
+    handles = {}
+    next_handle = 0
+    while True:
+        try:
+            op, args = conn.recv()
+        except (EOFError, OSError):
+            break
+        if op == "close":
+            for handle in handles.values():
+                try:
+                    if isinstance(handle, int):
+                        os.close(handle)
+                    else:
+                        handle.close()
+                except Exception:
+                    pass
+            handles.clear()
+            try:
+                conn.send((True, None))
+            except OSError:
+                pass
+            break
+        try:
+            if op == "listdir":
+                result = os.listdir(args["path"])
+            elif op == "write_bytes":
+                with open(args["path"], "wb") as handle:
+                    handle.write(args["data"])
+                result = None
+            elif op == "mkdir":
+                os.mkdir(args["path"])
+                result = None
+            elif op == "open_file":
+                mode = args.get("mode", "rb")
+                buffering = 0 if "b" in mode else -1
+                handle = open(args["path"], mode, buffering=buffering)
+                result = next_handle
+                handles[next_handle] = handle
+                next_handle += 1
+            elif op == "open_dir":
+                handle = os.open(args["path"], os.O_RDONLY | os.O_DIRECTORY)
+                result = next_handle
+                handles[next_handle] = handle
+                next_handle += 1
+            elif op == "read":
+                handle = handles[args["handle"]]
+                remaining = args["size"]
+                chunks = []
+                while remaining > 0:
+                    chunk = handle.read(remaining)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+                result = b"".join(chunks)
+            elif op == "flock":
+                handle = handles[args["handle"]]
+                flags = {
+                    "lock_ex_nb": fcntl.LOCK_EX | fcntl.LOCK_NB,
+                    "unlock": fcntl.LOCK_UN,
+                }[args["operation"]]
+                fcntl.flock(_mount_worker_fd(handle), flags)
+                result = None
+            elif op == "try_flock":
+                fd = os.open(args["path"], os.O_RDONLY)
+                try:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        result = True
+                    except BlockingIOError:
+                        result = False
+                finally:
+                    os.close(fd)
+            elif op == "getdents":
+                handle = handles[args["handle"]]
+                result = getdents64(_mount_worker_fd(handle), args.get("size", 96))
+            elif op == "close_handle":
+                handle = handles.pop(args["handle"])
+                if isinstance(handle, int):
+                    os.close(handle)
+                else:
+                    handle.close()
+                result = None
+            elif op == "rmtree":
+                shutil.rmtree(args["path"])
+                result = None
+            elif op == "exists":
+                result = os.path.exists(args["path"])
+            else:
+                raise ValueError(f"unknown mount worker op: {op}")
+            conn.send((True, result))
+        except OSError as exc:
+            try:
+                conn.send((False, ("oserror", exc.errno, exc.strerror)))
+            except OSError:
+                break
+        except Exception as exc:
+            try:
+                conn.send((False, ("error", repr(exc))))
+            except OSError:
+                break
+
+
+class MountWorker:
+    def __init__(self, label):
+        self.label = label
+        context = multiprocessing.get_context("fork")
+        self._conn, child_conn = context.Pipe()
+        self._proc = context.Process(
+            target=_mount_worker_main,
+            args=(child_conn,),
+            name=f"{label}-mount-io",
+            daemon=True,
+        )
+        self._proc.start()
+        child_conn.close()
+
+    def _terminate(self):
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            try:
+                if proc.is_alive():
+                    proc.terminate()
+                    proc.join(timeout=1)
+                if proc.is_alive():
+                    proc.kill()
+                proc.join(timeout=2)
+            except OSError:
+                pass
+        try:
+            self._conn.close()
+        except Exception:
+            pass
+
+    def call(self, op, timeout=MOUNT_IO_TIMEOUT, **args):
+        proc = self._proc
+        if proc is None or not proc.is_alive():
+            raise AssertionError(f"[{self.label}] mount I/O worker is not running")
+        try:
+            self._conn.send((op, args))
+        except OSError as exc:
+            self._terminate()
+            raise AssertionError(f"[{self.label}] mount I/O worker send failed: {exc}")
+        if not self._conn.poll(timeout):
+            self._terminate()
+            raise MountIOTimeout(
+                f"[{self.label}] mount I/O {op} exceeded {timeout:.1f}s deadline"
+            )
+        try:
+            ok, payload = self._conn.recv()
+        except (EOFError, OSError) as exc:
+            self._terminate()
+            raise AssertionError(f"[{self.label}] mount I/O worker exited: {exc}")
+        if not ok:
+            if payload[0] == "oserror":
+                raise OSError(payload[1], payload[2])
+            raise AssertionError(f"[{self.label}] mount I/O {op} failed: {payload[1]}")
+        return payload
+
+    def listdir(self, path, timeout=MOUNT_IO_TIMEOUT):
+        return self.call("listdir", timeout=timeout, path=path)
+
+    def write_bytes(self, path, data, timeout=MOUNT_IO_TIMEOUT):
+        return self.call("write_bytes", timeout=timeout, path=path, data=data)
+
+    def mkdir(self, path, timeout=MOUNT_IO_TIMEOUT):
+        return self.call("mkdir", timeout=timeout, path=path)
+
+    def open_file(self, path, mode="rb", timeout=MOUNT_IO_TIMEOUT):
+        return self.call("open_file", timeout=timeout, path=path, mode=mode)
+
+    def open_dir(self, path, timeout=MOUNT_IO_TIMEOUT):
+        return self.call("open_dir", timeout=timeout, path=path)
+
+    def read(self, handle, size, timeout=MOUNT_IO_TIMEOUT):
+        return self.call("read", timeout=timeout, handle=handle, size=size)
+
+    def flock(self, handle, operation, timeout=MOUNT_IO_TIMEOUT):
+        return self.call(
+            "flock", timeout=timeout, handle=handle, operation=operation
+        )
+
+    def try_flock(self, path, timeout=MOUNT_IO_TIMEOUT):
+        return self.call("try_flock", timeout=timeout, path=path)
+
+    def getdents(self, handle, size=96, timeout=MOUNT_IO_TIMEOUT):
+        return self.call("getdents", timeout=timeout, handle=handle, size=size)
+
+    def close_handle(self, handle, timeout=MOUNT_IO_TIMEOUT):
+        return self.call("close_handle", timeout=timeout, handle=handle)
+
+    def rmtree(self, path, timeout=MOUNT_IO_TIMEOUT):
+        return self.call("rmtree", timeout=timeout, path=path)
+
+    def exists(self, path, timeout=MOUNT_IO_TIMEOUT):
+        return self.call("exists", timeout=timeout, path=path)
+
+    def close(self, timeout=3.0):
+        proc = self._proc
+        if proc is None:
+            return
+        try:
+            if proc.is_alive():
+                self._conn.send(("close", {}))
+                if self._conn.poll(timeout):
+                    try:
+                        self._conn.recv()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        self._terminate()
+
+
+def cleanup_backend_subtree(binary, scenario):
+    cleanup_root = scenario.dir / "backend-cleanup"
+    cleanup_mnt = cleanup_root / "mnt"
+    cleanup_state = cleanup_root / "state"
+    cleanup_mnt.mkdir(parents=True)
+    cleanup_state.mkdir(mode=0o700)
+    os.chmod(cleanup_state, 0o700)
+    conf = cleanup_root / "curvine-cluster.toml"
+    write_fuse_conf(
+        conf,
+        mnt_path=cleanup_mnt,
+        state_dir=cleanup_state,
+        fs_path=HANDOFF_BACKEND_ROOT,
+    )
+    args = [
+        str(binary),
+        "--conf",
+        str(conf),
+        "--mnt-path",
+        str(cleanup_mnt),
+        "--master-addrs",
+        MASTER_ADDR,
+        "--web-port",
+        "0",
+        "--io-threads",
+        "2",
+        "--worker-threads",
+        "2",
+    ]
+    proc = subprocess.Popen(
+        args,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    worker = MountWorker(f"{scenario.name}-backend-cleanup")
+    try:
+        deadline = time.monotonic() + 15
+        ready = False
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise AssertionError(
+                    f"backend cleanup fuse exited early rc={proc.returncode}"
+                )
+            if is_mountpoint(cleanup_mnt):
+                remaining = max(0.1, deadline - time.monotonic())
+                try:
+                    worker.listdir(
+                        str(cleanup_mnt),
+                        timeout=min(MOUNT_IO_TIMEOUT, remaining),
+                    )
+                    ready = True
+                    break
+                except OSError:
+                    pass
+            time.sleep(0.05)
+        if not ready:
+            raise AssertionError("backend cleanup mount did not become ready")
+        leaf = scenario.backend_subtree_name
+        if (
+            not leaf.startswith(ROOT_PREFIX)
+            or "/" in leaf
+            or leaf in ("", ".", "..")
+        ):
+            raise AssertionError(f"refusing unsafe backend subtree cleanup: {leaf!r}")
+        target = str(cleanup_mnt / leaf)
+        if worker.exists(target):
+            worker.rmtree(target)
+        if worker.exists(target):
+            raise AssertionError(
+                f"backend subtree still exists after cleanup: {scenario.fs_path}"
+            )
+    finally:
+        worker.close()
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+        for pid in process_pids_for_mount(cleanup_mnt):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        detach_mount(cleanup_mnt)
+
+
 class Scenario:
-    def __init__(self, name):
+    def __init__(self, name, cleanup_binary):
         self.name = name
         self.dir = Path(tempfile.mkdtemp(prefix=f"{ROOT_PREFIX}{name}_"))
         self.mnt = self.dir / "mnt"
         self.state_dir = self.dir / "state"
         self.log_dir = self.dir / "run"
+        self.backend_subtree_name = self.dir.name
+        self.fs_path = f"{HANDOFF_BACKEND_ROOT}/{self.backend_subtree_name}"
+        self.cleanup_binary = cleanup_binary
+        self.backend_touched = False
         self.mnt.mkdir()
         self.state_dir.mkdir(mode=0o700)
         os.chmod(self.state_dir, 0o700)
@@ -399,19 +729,15 @@ class Scenario:
         self._lines = []
         self._lock = threading.Lock()
         self._reader = None
+        self.worker = MountWorker(name)
         self._write_conf(mnt=self.mnt, state_dir=self.state_dir)
 
     def _write_conf(self, mnt, state_dir):
-        self.conf.write_text(
-            f"""[fuse]
-mnt_path = "{mnt}"
-state_dir = "{state_dir}"
-web_port = 0
-io_threads = 4
-worker_threads = 4
-list_limit = 1000
-log = {{ level = "info", log_dir = "stdout", file_name = "fuse.log" }}
-"""
+        write_fuse_conf(
+            self.conf,
+            mnt_path=mnt,
+            state_dir=state_dir,
+            fs_path=self.fs_path,
         )
 
     def start(self, binary, env=None, preexec_fn=None, pass_fds=()):
@@ -438,6 +764,7 @@ log = {{ level = "info", log_dir = "stdout", file_name = "fuse.log" }}
             preexec_fn=preexec_fn,
             pass_fds=pass_fds,
         )
+        self.backend_touched = True
         self._reader = threading.Thread(target=self._read_output, daemon=True)
         self._reader.start()
         return self.proc
@@ -488,10 +815,22 @@ log = {{ level = "info", log_dir = "stdout", file_name = "fuse.log" }}
                     f"--- log tail ---\n{self.log_tail()}"
                 )
             if is_mountpoint(self.mnt):
+                remaining = max(0.1, deadline - time.monotonic())
                 try:
-                    os.listdir(self.mnt)
-                    self.wait_log("fuse session started running", timeout=5)
+                    self.worker.listdir(
+                        str(self.mnt),
+                        timeout=min(MOUNT_IO_TIMEOUT, remaining),
+                    )
+                    self.wait_log(
+                        "fuse session started running",
+                        timeout=min(5.0, max(0.1, deadline - time.monotonic())),
+                    )
                     return
+                except MountIOTimeout as exc:
+                    raise AssertionError(
+                        f"[{self.name}] mount stopped responding during readiness probe: {exc}\n"
+                        f"--- log tail ---\n{self.log_tail()}"
+                    ) from exc
                 except OSError:
                     pass
             time.sleep(0.05)
@@ -507,6 +846,8 @@ log = {{ level = "info", log_dir = "stdout", file_name = "fuse.log" }}
         )
 
     def stop_all(self):
+        active_error = sys.exc_info()[0]
+        cleanup_error = None
         if self.proc is not None:
             if self.proc.poll() is None:
                 try:
@@ -529,9 +870,23 @@ log = {{ level = "info", log_dir = "stdout", file_name = "fuse.log" }}
         except AssertionError:
             pass
         detach_mount(self.mnt)
+        self.worker.close()
         if self._reader is not None:
             self._reader.join(timeout=1)
+        if self.backend_touched:
+            try:
+                cleanup_backend_subtree(self.cleanup_binary, self)
+            except Exception as exc:
+                cleanup_error = exc
+                log(
+                    f"WARN [{self.name}] failed to clean backend subtree "
+                    f"{self.fs_path}: {exc}"
+                )
         shutil.rmtree(self.dir, ignore_errors=True)
+        if cleanup_error is not None and active_error is None:
+            raise AssertionError(
+                f"[{self.name}] backend cleanup failed: {cleanup_error}"
+            )
 
 
 def wait_single_process(scenario, excluded=(), timeout=15):
@@ -556,9 +911,8 @@ def wait_single_process(scenario, excluded=(), timeout=15):
 
 
 def test_replace_binary_success(binary):
-    scenario = Scenario("thr01_09_replace_success")
-    file1_f = None
-    file3_f = None
+    scenario = Scenario("thr01_09_replace_success", binary)
+    worker = scenario.worker
     try:
         work_bin = scenario.dir / "curvine-fuse"
         copy_binary(binary, work_bin)
@@ -574,17 +928,17 @@ def test_replace_binary_success(binary):
 
         file1_path = scenario.mnt / "handoff_file1.txt"
         data = generate_data(KB_SIZE)
-        file1_path.write_bytes(data)
-        file1_f = open(file1_path, "rb")
-        first = file1_f.read(100)
+        worker.write_bytes(str(file1_path), data)
+        file1_handle = worker.open_file(str(file1_path), "rb")
+        first = worker.read(file1_handle, 100)
         assert_true(first == data[:100], "pre-reload file1 read mismatch")
 
         file3_path = scenario.mnt / "handoff_file3.txt"
-        file3_path.write_bytes(data)
-        file3_f = open(file3_path, "rb")
-        fcntl.flock(file3_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        worker.write_bytes(str(file3_path), data)
+        file3_handle = worker.open_file(str(file3_path), "rb")
+        worker.flock(file3_handle, "lock_ex_nb")
         assert_true(
-            not contender_flock_succeeds(file3_path),
+            not worker.try_flock(str(file3_path)),
             "contender acquired flock while holder held it before reload",
         )
 
@@ -645,19 +999,19 @@ def test_replace_binary_success(binary):
             f"client name changed across reload: {forwarded[-1]} -> {adopted[-1]}",
         )
 
-        rest = file1_f.read(KB_SIZE - 100)
+        rest = worker.read(file1_handle, KB_SIZE - 100)
         assert_true(rest == data[100:], "open file descriptor data mismatch after reload")
         assert_true(
-            not contender_flock_succeeds(file3_path),
+            not worker.try_flock(str(file3_path)),
             "contender acquired flock while holder still held it after reload",
         )
-        fcntl.flock(file3_f, fcntl.LOCK_UN)
+        worker.flock(file3_handle, "unlock")
         assert_true(
-            contender_flock_succeeds(file3_path),
+            worker.try_flock(str(file3_path)),
             "contender stayed blocked after holder unlocked post-reload lock",
         )
-        fcntl.flock(file3_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        fcntl.flock(file3_f, fcntl.LOCK_UN)
+        worker.flock(file3_handle, "lock_ex_nb")
+        worker.flock(file3_handle, "unlock")
         wait_no_state_files(scenario.state_dir, timeout=5)
 
         log(
@@ -665,17 +1019,11 @@ def test_replace_binary_success(binary):
             f"single mount, open fd/flock/client-name preserved, state file removed"
         )
     finally:
-        for handle in (file1_f, file3_f):
-            if handle is not None:
-                try:
-                    handle.close()
-                except OSError:
-                    pass
         scenario.stop_all()
 
 
 def test_failed_handoff_unmount(binary, name, mutate):
-    scenario = Scenario(name)
+    scenario = Scenario(name, binary)
     try:
         work_bin = scenario.dir / "curvine-fuse"
         copy_binary(binary, work_bin)
@@ -734,7 +1082,7 @@ def mutate_non_executable_replacement(binary_path):
 
 
 def test_persist_failure_unmount(binary):
-    scenario = Scenario("thr04_persist_failure")
+    scenario = Scenario("thr04_persist_failure", binary)
 
     def limit_state_file_write():
         signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
@@ -772,7 +1120,7 @@ def test_persist_failure_unmount(binary):
 
 
 def test_sigterm_during_reload_request(binary):
-    scenario = Scenario("thr06_queued_sigterm")
+    scenario = Scenario("thr06_queued_sigterm", binary)
     try:
         proc = scenario.start(binary)
         scenario.wait_mount_ready()
@@ -860,23 +1208,24 @@ def getdents64(fd, size=96):
 
 
 def test_dir_handle_resume(binary):
-    scenario = Scenario("thr07_dir_handle")
-    dir_fd = None
+    scenario = Scenario("thr07_dir_handle", binary)
+    worker = scenario.worker
+    dir_handle = None
     try:
         proc = scenario.start(binary)
         scenario.wait_mount_ready()
 
         target_dir = scenario.mnt / f"handoff_dir_{scenario.dir.name}"
-        target_dir.mkdir()
+        worker.mkdir(str(target_dir))
         originals = [f"f{i:02d}" for i in range(1, 7)]
         for name in originals:
-            (target_dir / name).write_bytes(b"x")
+            worker.write_bytes(str(target_dir / name), b"x")
         time.sleep(0.3)
 
-        dir_fd = os.open(str(target_dir), os.O_RDONLY | os.O_DIRECTORY)
+        dir_handle = worker.open_dir(str(target_dir))
         pre = []
         while len(pre) < 3:
-            batch = getdents64(dir_fd, 96)
+            batch = worker.getdents(dir_handle, 96)
             if not batch:
                 break
             pre.extend(batch)
@@ -888,7 +1237,7 @@ def test_dir_handle_resume(binary):
 
         added = ["0_new_a", "0_new_b"]
         for name in added:
-            (target_dir / name).write_bytes(b"y")
+            worker.write_bytes(str(target_dir / name), b"y")
         time.sleep(0.3)
 
         mark = scenario.log_mark()
@@ -906,7 +1255,7 @@ def test_dir_handle_resume(binary):
 
         post = []
         while True:
-            batch = getdents64(dir_fd, 96)
+            batch = worker.getdents(dir_handle, 96)
             if not batch:
                 break
             post.extend(batch)
@@ -921,16 +1270,16 @@ def test_dir_handle_resume(binary):
             f"no duplicates/skips ({combined})"
         )
     finally:
-        if dir_fd is not None:
+        if dir_handle is not None:
             try:
-                os.close(dir_fd)
-            except OSError:
+                worker.close_handle(dir_handle)
+            except Exception:
                 pass
         scenario.stop_all()
 
 
 def test_unsupported_state_version_retained(binary):
-    scenario = Scenario("thr08_state_version")
+    scenario = Scenario("thr08_state_version", binary)
     fake_fd = None
     state_path = scenario.state_dir / "unsupported_version.data"
     try:
@@ -966,6 +1315,7 @@ def test_unsupported_state_version_retained(binary):
             "--worker-threads",
             "4",
         ]
+        scenario.backend_touched = True
         result = subprocess.run(
             args,
             stdout=subprocess.PIPE,
