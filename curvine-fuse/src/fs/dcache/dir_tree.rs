@@ -706,7 +706,9 @@ impl DirTree {
         let inode = self.get_inode_mut(ino, None)?;
 
         if matches!(inode.lifecycle, Lifecycle::Dirty) {
-            inode.last_access.set(LocalTime::mills());
+            let now = LocalTime::mills();
+            inode.last_access.set(now);
+            inode.status_fetched_at.set(now);
             inode.lifecycle = Lifecycle::Cached;
             Some(inode.to_set_opts())
         } else {

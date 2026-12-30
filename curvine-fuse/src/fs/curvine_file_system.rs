@@ -60,6 +60,28 @@ struct ReaddirEntry {
     is_child: bool,
 }
 
+const READDIR_MAX_IDENTITY_RESOLUTION_ROUNDS: usize = 4;
+
+async fn status_to_attr_with_request_identities(
+    conf: &FuseConf,
+    status: &FileStatus,
+    identities: &mut HashMap<(String, String), (u32, u32)>,
+) -> FuseResult<fuse_attr> {
+    let key = (status.owner.clone(), status.group.clone());
+    let (uid, gid) = match identities.get(&key).copied() {
+        Some(ids) => ids,
+        None => {
+            let ids = match FuseUtils::cached_status_identities(conf, status) {
+                Some(ids) => ids,
+                None => FuseUtils::resolve_status_identities_async(conf, status).await,
+            };
+            identities.insert(key, ids);
+            ids
+        }
+    };
+    FuseUtils::status_to_attr_with_identities(conf, status, uid, gid)
+}
+
 pub struct CurvineFileSystem {
     fs: UnifiedFileSystem,
     state: Arc<NodeState>,
@@ -520,13 +542,15 @@ impl CurvineFileSystem {
         // the smallest dirent header bounds the number of entries the reply can hold.
         let max_fit = budget / std::mem::size_of::<fuse_dirent>();
         let mut pending = Vec::with_capacity(batch.len().min(max_fit));
+        let mut identities: HashMap<(String, String), (u32, u32)> = HashMap::new();
         while let Some(status) = batch.pop_front() {
             let len = FuseDirentList::dirent_len(plus, &status.name);
             if len > budget {
                 break;
             }
             budget -= len;
-            let attr = FuseUtils::status_to_attr_async(&self.conf, &status).await?;
+            let attr = status_to_attr_with_request_identities(&self.conf, &status, &mut identities)
+                .await?;
             let is_child = status.name != FUSE_CURRENT_DIR && status.name != FUSE_PARENT_DIR;
             pending.push(ReaddirEntry {
                 status,
@@ -535,7 +559,9 @@ impl CurvineFileSystem {
             });
         }
 
+        let mut rounds = 0;
         loop {
+            rounds += 1;
             let unresolved = {
                 let mut unresolved = Vec::new();
                 let mut dir = self.state.dir_write();
@@ -550,9 +576,18 @@ impl CurvineFileSystem {
                         &entry.status.name,
                         entry.status.as_ref(),
                     )?;
-                    if let Some((uid, gid)) =
-                        FuseUtils::cached_status_identities(&self.conf, &display_status)
-                    {
+                    let key = (display_status.owner.clone(), display_status.group.clone());
+                    let resolved = if let Some(ids) = identities.get(&key).copied() {
+                        Some(ids)
+                    } else {
+                        let cached =
+                            FuseUtils::cached_status_identities(&self.conf, &display_status);
+                        if let Some(ids) = cached {
+                            identities.insert(key, ids);
+                        }
+                        cached
+                    };
+                    if let Some((uid, gid)) = resolved {
                         entry.attr = FuseUtils::status_to_attr_with_identities(
                             &self.conf,
                             &display_status,
@@ -583,8 +618,16 @@ impl CurvineFileSystem {
             if unresolved.is_empty() {
                 break;
             }
-            for status in &unresolved {
-                let _ = FuseUtils::resolve_status_identities_async(&self.conf, status).await;
+            if rounds >= READDIR_MAX_IDENTITY_RESOLUTION_ROUNDS {
+                return err_fuse!(
+                    libc::EIO,
+                    "directory entry identity resolution did not converge after {} rounds",
+                    READDIR_MAX_IDENTITY_RESOLUTION_ROUNDS
+                );
+            }
+            for status in unresolved {
+                let ids = FuseUtils::resolve_status_identities_async(&self.conf, &status).await;
+                identities.insert((status.owner, status.group), ids);
             }
         }
 
@@ -1831,12 +1874,15 @@ impl fs::FileSystem for CurvineFileSystem {
         }
 
         if Self::is_time_only_setattr(op.arg.valid) {
-            let in_file_group =
-                if op.header.uid != 0 && op.header.uid != file_uid && op.header.gid != file_gid {
-                    caller.in_group(op.header.gid, file_gid).await
-                } else {
-                    op.header.gid == file_gid
-                };
+            let in_file_group = if op.header.uid != 0
+                && self.conf.check_permission
+                && op.header.uid != file_uid
+                && op.header.gid != file_gid
+            {
+                caller.in_group(op.header.gid, file_gid).await
+            } else {
+                op.header.gid == file_gid
+            };
             Self::check_utime_setattr_permission_with_membership(
                 self.conf.check_permission,
                 op.arg.valid,
@@ -1848,7 +1894,10 @@ impl fs::FileSystem for CurvineFileSystem {
         } else {
             let target_gid_in_group = match target_gid {
                 Some(gid)
-                    if gid != file_gid && op.header.uid == file_uid && op.header.gid != gid =>
+                    if self.conf.check_permission
+                        && gid != file_gid
+                        && op.header.uid == file_uid
+                        && op.header.gid != gid =>
                 {
                     caller.in_group(op.header.gid, gid).await
                 }
@@ -3301,7 +3350,6 @@ mod tests {
             };
 
             let header = hdr(1000, 1000, std::process::id());
-            crate::FuseUtils::clear_caller_status_cache();
             crate::FuseUtils::reset_proc_status_reads();
             rt.block_on(fs.check_traverse_permissions(f_ino, &header))
                 .unwrap();
@@ -3310,7 +3358,7 @@ mod tests {
     }
 
     #[test]
-    fn traverse_permissions_refreshes_cached_ancestor_freshness() {
+    fn traverse_permissions_refreshes_cached_ancestor_access_without_extending_freshness() {
         use super::CurvineFileSystem;
         use crate::FUSE_ROOT_ID;
         use curvine_config::ClusterConf;
@@ -3363,6 +3411,20 @@ mod tests {
                 .last_access
                 .set(old);
         }
+        let fetched_at: Vec<(u64, u64)> = [FUSE_ROOT_ID, a_ino, b_ino]
+            .into_iter()
+            .map(|ino| {
+                (
+                    ino,
+                    fs.state
+                        .dir_read()
+                        .get_inode(ino, None)
+                        .unwrap()
+                        .status_fetched_at
+                        .get(),
+                )
+            })
+            .collect();
 
         let header = hdr(1000, 1000, 1);
         rt.block_on(fs.check_traverse_permissions(f_ino, &header))
@@ -3370,9 +3432,19 @@ mod tests {
 
         let dir = fs.state.dir_read();
         for ino in [FUSE_ROOT_ID, a_ino, b_ino] {
+            let inode = dir.get_inode(ino, None).unwrap();
             assert!(
-                dir.get_inode(ino, None).unwrap().last_access.get() > old,
-                "ancestor ino {ino} should have refreshed freshness"
+                inode.last_access.get() > old,
+                "ancestor ino {ino} should have refreshed access timestamp"
+            );
+            let fetched = fetched_at
+                .iter()
+                .find_map(|(candidate, at)| (*candidate == ino).then_some(*at))
+                .unwrap();
+            assert_eq!(
+                inode.status_fetched_at.get(),
+                fetched,
+                "ancestor ino {ino} metadata freshness must not slide on traversal"
             );
         }
     }
@@ -4604,6 +4676,93 @@ mod tests {
             dir.get_inode(FUSE_ROOT_ID, Some("c")).is_none(),
             "an entry the kernel never received must not take a lookup ref"
         );
+    }
+
+    #[test]
+    fn readdir_bounds_identity_resolution_when_nss_keeps_failing() {
+        use super::CurvineFileSystem;
+        use crate::fs::state::DirHandle;
+        use crate::raw::fuse_abi::fuse_read_in;
+        use crate::raw::FuseDirentList;
+        use crate::FuseUtils;
+        use crate::FUSE_ROOT_ID;
+        use curvine_config::ClusterConf;
+        use curvine_fs_api::ListStream;
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        let mut conf = ClusterConf::default();
+        conf.fuse.metrics_enabled = false;
+        conf.fuse.uid = 4321;
+        conf.fuse.gid = 4322;
+        let fs = CurvineFileSystem::new(conf, rt.clone()).unwrap();
+
+        let owner = "curvine-transient-nss-user-3196";
+        let names = ["nss-a", "nss-b"];
+        let children: Vec<FileStatus> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let mut status = FileStatus::with_name(700 + i as i64, name.to_string(), false);
+                status.owner = owner.to_string();
+                status.group = "2000".to_string();
+                status
+            })
+            .collect();
+        let path = fs.state.get_path(FUSE_ROOT_ID).unwrap();
+        let fh = 11;
+        fs.state.insert_dir_handle(Arc::new(DirHandle::new(
+            FUSE_ROOT_ID,
+            fh,
+            &path,
+            16,
+            ListStream::from_vec(children),
+        )));
+
+        let size: usize = names
+            .iter()
+            .map(|name| FuseDirentList::dirent_len(true, name))
+            .sum();
+        let arg = fuse_read_in {
+            fh,
+            offset: 0,
+            size: size as u32,
+            ..Default::default()
+        };
+        let mut header = hdr(0, 0, 0);
+        header.nodeid = FUSE_ROOT_ID;
+
+        FuseUtils::clear_nss_uid_lookup_overrides();
+        FuseUtils::set_nss_uid_lookup_override(owner, None);
+        let result = rt.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                fs.read_dir_common_inner(&header, &arg, true),
+            )
+            .await
+        });
+        let (res, emitted) = match result {
+            Ok(res) => res.unwrap(),
+            Err(_) => panic!("readdir looped on a persistent NSS failure"),
+        };
+        assert_eq!(emitted, 2);
+        assert_eq!(res.take().len(), size);
+        assert_eq!(
+            FuseUtils::nss_uid_lookup_override_reads(),
+            1,
+            "both entries share one request-scoped resolution attempt"
+        );
+        FuseUtils::clear_nss_uid_lookup_overrides();
+
+        let dir = fs.state.dir_read();
+        for name in names {
+            let inode = dir
+                .get_inode(FUSE_ROOT_ID, Some(name))
+                .expect("resolved entry must commit atomically");
+            assert_eq!(inode.n_lookup(), 1);
+        }
     }
 
     // A stale entry later in the batch must fail the preflight BEFORE any earlier

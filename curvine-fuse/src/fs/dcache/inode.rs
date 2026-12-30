@@ -115,6 +115,12 @@ pub struct Inode {
     pub ref_ctr: u64,
     pub last_access: LastAccess,
 
+    /// When `status` was last fetched or refreshed from the backend.
+    /// Metadata freshness (`cache_valid`/`dir_scan_valid`) is based on this
+    /// timestamp, not on access-only hits that refresh `last_access`.
+    #[serde(default)]
+    pub status_fetched_at: LastAccess,
+
     pub dir: Option<Box<DirEntry>>,
 
     pub mark_delete: bool,
@@ -183,6 +189,7 @@ impl Inode {
             n_lookup: LookupCount::new(0),
             ref_ctr: 0,
             last_access: LastAccess::new(LocalTime::mills()),
+            status_fetched_at: LastAccess::new(LocalTime::mills()),
             dir,
             ..Default::default()
         }
@@ -217,6 +224,7 @@ impl Inode {
             n_lookup: LookupCount::new(n_lookup),
             ref_ctr: 1,
             last_access: LastAccess::new(LocalTime::mills()),
+            status_fetched_at: LastAccess::new(LocalTime::mills()),
             dir,
             master_id: (master_id > 0).then_some(master_id),
             ..Default::default()
@@ -349,7 +357,9 @@ impl Inode {
         }
 
         self.lifecycle = Lifecycle::Cached;
-        self.last_access.set(LocalTime::mills());
+        let now = LocalTime::mills();
+        self.last_access.set(now);
+        self.status_fetched_at.set(now);
     }
 
     pub fn invalid_cache(&mut self) {
@@ -446,7 +456,7 @@ impl Inode {
 
     pub fn cache_valid(&self, ttl: u64) -> bool {
         match self.lifecycle {
-            Lifecycle::Cached => self.last_access.get() + ttl >= LocalTime::mills(),
+            Lifecycle::Cached => self.status_fetched_at.get() + ttl >= LocalTime::mills(),
             Lifecycle::Dirty => true,
             Lifecycle::Invalid => false,
         }
@@ -454,13 +464,11 @@ impl Inode {
 
     /// Refresh a still-valid cached status on an ancestor path hit, so hot
     /// traversals do not all expire and refetch the ancestor chain in a burst.
+    /// Only the access/eviction timestamp moves; authorization metadata still
+    /// expires at `status_fetched_at + ttl`.
     pub fn refresh_cache_access(&self, ttl: u64) -> bool {
         let now = LocalTime::mills();
-        let valid = match self.lifecycle {
-            Lifecycle::Cached => self.last_access.get() + ttl >= now,
-            Lifecycle::Dirty => true,
-            Lifecycle::Invalid => false,
-        };
+        let valid = self.cache_valid(ttl);
         if valid && matches!(self.lifecycle, Lifecycle::Cached) {
             self.last_access.set(now);
         }
@@ -469,7 +477,7 @@ impl Inode {
 
     pub fn dir_scan_valid(&self, ttl: u64) -> bool {
         let Some(dir) = &self.dir else { return false };
-        dir.scan_complete && self.last_access.get() + ttl >= LocalTime::mills()
+        dir.scan_complete && self.status_fetched_at.get() + ttl >= LocalTime::mills()
     }
 
     pub fn mark_dirty(&mut self) -> FuseResult<()> {
@@ -565,13 +573,28 @@ mod tests {
     fn last_access_serializes_as_plain_number_and_roundtrips() {
         let inode = Inode::with_status(7, 1, "f", FileStatus::default(), 1);
         inode.last_access.set(12345);
+        inode.status_fetched_at.set(23456);
 
         let json = serde_json::to_value(&inode).unwrap();
         assert_eq!(json["last_access"], serde_json::json!(12345));
+        assert_eq!(json["status_fetched_at"], serde_json::json!(23456));
 
         let restored: Inode = serde_json::from_value(json).unwrap();
         assert_eq!(restored.last_access.get(), 12345);
+        assert_eq!(restored.status_fetched_at.get(), 23456);
         assert_eq!(restored.clone().last_access.get(), 12345);
+        assert_eq!(restored.clone().status_fetched_at.get(), 23456);
+    }
+
+    #[test]
+    fn legacy_inode_without_status_fetched_at_is_not_cache_valid() {
+        let inode = Inode::with_status(7, 1, "f", FileStatus::default(), 1);
+        let mut json = serde_json::to_value(&inode).unwrap();
+        json.as_object_mut().unwrap().remove("status_fetched_at");
+
+        let restored: Inode = serde_json::from_value(json).unwrap();
+        assert_eq!(restored.status_fetched_at.get(), 0);
+        assert!(!restored.cache_valid(60_000));
     }
 
     #[test]
@@ -581,17 +604,37 @@ mod tests {
         let mut inode = Inode::with_status(7, 1, "f", FileStatus::default(), 1);
         let ttl = 10_000;
         let old = LocalTime::mills().saturating_sub(1_000);
+        let fetched_at = inode.status_fetched_at.get();
         inode.last_access.set(old);
         assert!(inode.refresh_cache_access(ttl));
         assert!(inode.last_access.get() > old);
+        assert_eq!(inode.status_fetched_at.get(), fetched_at);
 
         let expired = LocalTime::mills().saturating_sub(ttl + 1_000);
-        inode.last_access.set(expired);
+        inode.status_fetched_at.set(expired);
+        let access_before = inode.last_access.get();
         assert!(!inode.refresh_cache_access(ttl));
-        assert_eq!(inode.last_access.get(), expired);
+        assert_eq!(inode.last_access.get(), access_before);
+        assert_eq!(inode.status_fetched_at.get(), expired);
 
         inode.invalid_cache();
         assert!(!inode.refresh_cache_access(ttl));
+    }
+
+    #[test]
+    fn refresh_cache_access_cannot_extend_expired_status_freshness() {
+        use curvine_runtime::common::LocalTime;
+
+        let inode = Inode::with_status(7, 1, "f", FileStatus::default(), 1);
+        let ttl = 10_000;
+        let expired = LocalTime::mills().saturating_sub(ttl + 1_000);
+        inode.status_fetched_at.set(expired);
+        inode.last_access.set(LocalTime::mills());
+
+        assert!(inode.last_access.get() > expired);
+        assert!(!inode.cache_valid(ttl));
+        assert!(!inode.refresh_cache_access(ttl));
+        assert_eq!(inode.status_fetched_at.get(), expired);
     }
 
     fn status_with_nlink(nlink: u32) -> FileStatus {
