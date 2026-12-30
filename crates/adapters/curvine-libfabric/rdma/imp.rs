@@ -696,6 +696,10 @@ impl LibfabricDomain {
             peer_same_domain: false,
             reserved_target: None,
             ready: VecDeque::new(),
+            #[cfg(test)]
+            test_accept_pause: None,
+            #[cfg(test)]
+            test_accept_paused: false,
         })
     }
 }
@@ -720,6 +724,10 @@ pub struct LibfabricEndpoint {
     peer_same_domain: bool,
     reserved_target: Option<Arc<Mutex<EndpointMeta>>>,
     ready: VecDeque<Completion>,
+    #[cfg(test)]
+    test_accept_pause: Option<Arc<tokio::sync::Notify>>,
+    #[cfg(test)]
+    test_accept_paused: bool,
 }
 
 struct ConnectGuard<'a> {
@@ -1279,6 +1287,11 @@ impl LibfabricEndpoint {
                 ffi::CVFI_EVENT_CONNREQ_ACCEPTED => {
                     self.state = EpState::Accepting;
                     lock(&self.meta).state = MetaState::Accepting;
+                    #[cfg(test)]
+                    if self.test_accept_pause.is_some() {
+                        self.test_accept_paused = true;
+                        break;
+                    }
                 }
                 ffi::CVFI_EVENT_CONNECTED => {
                     if self.on_connected_event()? {
@@ -1513,6 +1526,14 @@ impl RdmaEndpoint for LibfabricEndpoint {
             let deadline = Instant::now().checked_add(Duration::from_millis(timeout_ms));
             loop {
                 guard.ep.pump_eq_events()?;
+                #[cfg(test)]
+                if guard.ep.test_accept_paused {
+                    guard.ep.test_accept_paused = false;
+                    if let Some(pause) = guard.ep.test_accept_pause.take() {
+                        pause.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                }
                 if guard.ep.state == EpState::Connected {
                     let peer_raw = guard
                         .ep
@@ -1872,16 +1893,101 @@ impl RdmaEndpoint for LibfabricEndpoint {
     }
 
     fn shutdown(&mut self) -> RdmaResult<()> {
-        if self.state == EpState::Closed {
+        if self.state == EpState::Closed && self.c_closed {
             return Ok(());
         }
-        self.close_and_flush()?;
-        self.state = EpState::Closed;
-        self.last_error = None;
-        self.peer_raw = None;
-        self.peer_same_domain = false;
-        self.release_target_reservation();
-        self.mark_closed(true);
-        Ok(())
+        let result = self.close_and_flush();
+        if self.c_closed {
+            self.state = EpState::Closed;
+            self.last_error = None;
+            self.peer_raw = None;
+            self.peer_same_domain = false;
+            self.release_target_reservation();
+            self.mark_closed(true);
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use curvine_rdma::{AlignedBuffer, RdmaEndpoint};
+
+    async fn connect_pair(server: &mut LibfabricEndpoint, client: &mut LibfabricEndpoint) {
+        let server_addr = server.local_addr().unwrap();
+        let client_addr = client.local_addr().unwrap();
+        let (connect_res, accept_res) =
+            tokio::join!(client.connect(&server_addr, 5000), server.accept(5000));
+        connect_res.unwrap();
+        assert_eq!(accept_res.unwrap(), client_addr);
+        assert_eq!(server.remote_addr(), Some(client_addr));
+        assert_eq!(client.remote_addr(), Some(server_addr));
+    }
+
+    #[tokio::test]
+    async fn shutdown_finalizes_endpoint_after_drain_failure() {
+        let domain = LibfabricDomain::open_with_node("127.0.0.1").unwrap();
+        let mut server = domain.create_endpoint(8, 8).unwrap();
+        let mut client = domain.create_endpoint(8, 8).unwrap();
+        connect_pair(&mut server, &mut client).await;
+
+        server.pending_cq_error = Some(libc::EIO);
+        let result = server.shutdown();
+        assert!(
+            matches!(result, Err(RdmaError::Io(ref err)) if err.raw_os_error() == Some(libc::EIO)),
+            "unexpected shutdown result: {result:?}"
+        );
+        assert!(server.c_closed);
+        assert_eq!(server.state, EpState::Closed);
+        assert!(server.remote_addr().is_none());
+        assert!(client.remote_addr().is_none());
+
+        let mut buf = AlignedBuffer::new(64).unwrap();
+        let region = unsafe { domain.register(buf.as_mut_slice(), Access::data_plane()) }.unwrap();
+        let slice = RegisteredSlice::new(&region, 0, 4).unwrap();
+        assert!(matches!(
+            server.post_recv(slice, 1),
+            Err(RdmaError::NotConnected)
+        ));
+        drop(server);
+        client.shutdown().unwrap();
+        domain.deregister(&region).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_accept_pauses_accepting_and_restores_listener() {
+        let domain = LibfabricDomain::open_with_node("127.0.0.1").unwrap();
+        let mut server = domain.create_endpoint(8, 8).unwrap();
+        let mut client = domain.create_endpoint(8, 8).unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let pause = Arc::new(tokio::sync::Notify::new());
+        server.test_accept_pause = Some(pause.clone());
+
+        let mut connecting = Box::pin(client.connect(&server_addr, 5000));
+        let mut accept = Box::pin(server.accept(5000));
+        let connect_result = tokio::select! {
+            result = &mut accept => panic!("accept unexpectedly completed: {result:?}"),
+            _ = pause.notified() => None,
+            result = &mut connecting => Some(result),
+        };
+        if let Some(result) = connect_result {
+            result.unwrap();
+            tokio::select! {
+                result = &mut accept => panic!("accept unexpectedly completed: {result:?}"),
+                _ = pause.notified() => {}
+            }
+        }
+
+        drop(accept);
+        assert_eq!(server.state, EpState::Listening);
+        assert_eq!(server.local_addr().unwrap(), server_addr);
+        drop(connecting);
+
+        let mut next = domain.create_endpoint(8, 8).unwrap();
+        connect_pair(&mut server, &mut next).await;
+        server.shutdown().unwrap();
+        next.shutdown().unwrap();
+        client.shutdown().unwrap();
     }
 }

@@ -259,36 +259,6 @@ mod libfabric_tests {
     }
 
     #[tokio::test]
-    async fn cancelled_accept_restores_listener() {
-        let domain = LibfabricDomain::open_with_node("127.0.0.1").unwrap();
-        let mut server = domain.create_endpoint(8, 8).unwrap();
-        let mut client = domain.create_endpoint(8, 8).unwrap();
-        let server_addr = server.local_addr().unwrap();
-
-        let connect_addr = server_addr.clone();
-        let connecting = tokio::spawn(async move { client.connect(&connect_addr, 5000).await });
-        tokio::task::yield_now().await;
-
-        let mut accept = Box::pin(server.accept(5000));
-        let cancelled = tokio::select! {
-            biased;
-            result = &mut accept => panic!("accept unexpectedly completed: {result:?}"),
-            _ = tokio::task::yield_now() => true,
-        };
-        assert!(cancelled);
-        drop(accept);
-
-        connecting.abort();
-        let _ = connecting.await;
-
-        assert_eq!(server.local_addr().unwrap(), server_addr);
-        let mut next = domain.create_endpoint(8, 8).unwrap();
-        connect_pair(&mut server, &mut next).await;
-        server.shutdown().unwrap();
-        next.shutdown().unwrap();
-    }
-
-    #[tokio::test]
     async fn post_recv_after_shutdown_reports_not_connected() {
         let domain = LibfabricDomain::open_with_node("127.0.0.1").unwrap();
         let mut server = domain.create_endpoint(8, 8).unwrap();
