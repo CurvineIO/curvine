@@ -216,7 +216,8 @@ impl WorkerHandler {
         self.before_dispatch(msg)?;
         let read = self.with_reader(msg, |reader| reader.plan_read(msg))?;
 
-        // A range in the sparse tail has no bytes to read, but is still admitted.
+        // A range in the sparse tail, or one already verified, has no bytes to
+        // read, but its response still counts against the byte budget.
         let data = io
             .read_local_file(read.device_offset(), read.device_len(), read.response_len())
             .await;
