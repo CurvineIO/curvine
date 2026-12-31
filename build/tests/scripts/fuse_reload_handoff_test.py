@@ -900,46 +900,74 @@ class Scenario:
 
     def stop_all(self):
         active_error = sys.exc_info()[0]
-        cleanup_error = None
-        if self.proc is not None:
+        cleanup_errors = []
+        cancellation = None
+
+        def attempt(stage, cleanup):
+            nonlocal cancellation
+            try:
+                cleanup()
+            except SystemExit as exc:
+                cancellation = exc
+            except Exception as exc:
+                cleanup_errors.append((stage, exc))
+
+        def stop_process():
             if self.proc.poll() is None:
                 try:
                     self.proc.kill()
-                except OSError:
+                except ProcessLookupError:
                     pass
-            try:
-                self.proc.wait(timeout=5)
-            except Exception:
-                pass
-        for pid in process_pids_for_mount(self.mnt):
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
-        try:
+
+        def stop_mount_processes():
+            nonlocal cancellation
+            for pid in process_pids_for_mount(self.mnt):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except SystemExit as exc:
+                    cancellation = exc
+                except Exception as exc:
+                    cleanup_errors.append(("mount process shutdown", exc))
             wait_until(
-                lambda: not process_pids_for_mount(self.mnt), 5, description="processes to exit"
+                lambda: not process_pids_for_mount(self.mnt),
+                5,
+                description="processes to exit",
             )
-        except AssertionError:
-            pass
-        detach_mount(self.mnt)
-        self.worker.close()
+
+        def remove_local_root():
+            for mnt in (self.mnt, self.dir / "backend-cleanup" / "mnt"):
+                if mount_entries(mnt):
+                    raise AssertionError(
+                        f"refusing to remove {self.dir}: mount {mnt} is still attached"
+                    )
+            shutil.rmtree(self.dir)
+
+        if self.proc is not None:
+            attempt("process shutdown", stop_process)
+            attempt("process wait", lambda: self.proc.wait(timeout=5))
+        attempt("mount process shutdown", stop_mount_processes)
+        attempt("unmount", lambda: detach_mount(self.mnt))
+        attempt("worker close", self.worker.close)
         if self._reader is not None:
-            self._reader.join(timeout=1)
+            attempt("log reader", lambda: self._reader.join(timeout=1))
         if self.backend_touched:
-            try:
-                cleanup_backend_subtree(self.cleanup_binary, self)
-            except Exception as exc:
-                cleanup_error = exc
-                log(
-                    f"WARN [{self.name}] failed to clean backend subtree "
-                    f"{self.fs_path}: {exc}"
-                )
-        shutil.rmtree(self.dir, ignore_errors=True)
-        if cleanup_error is not None and active_error is None:
-            raise AssertionError(
-                f"[{self.name}] backend cleanup failed: {cleanup_error}"
+            attempt(
+                "backend cleanup",
+                lambda: cleanup_backend_subtree(self.cleanup_binary, self),
             )
+        attempt("local cleanup", remove_local_root)
+        if cleanup_errors:
+            detail = "; ".join(
+                f"{stage}: {type(exc).__name__}: {exc}" for stage, exc in cleanup_errors
+            )
+            message = f"[{self.name}] cleanup failed: {detail}"
+            log(f"WARN {message}")
+        if cancellation is not None:
+            raise cancellation
+        if cleanup_errors and active_error is None:
+            raise AssertionError(message) from cleanup_errors[0][1]
 
 
 def wait_single_process(scenario, excluded=(), timeout=15):
