@@ -68,8 +68,14 @@ impl CompioLocalFile {
         }
     }
 
-    /// Read exactly `len` bytes starting at `offset`.
-    pub(super) async fn read_exact(&self, offset: u64, len: usize) -> IOResult<BytesMut> {
+    /// Read exactly `len` bytes starting at `offset`, into a buffer with room for
+    /// `capacity` bytes if that is more.
+    pub(super) async fn read_exact(
+        &self,
+        offset: u64,
+        len: usize,
+        capacity: usize,
+    ) -> IOResult<BytesMut> {
         // The kernel's offset is signed, and -1 means "read at the cursor".
         if i64::try_from(offset).is_err() {
             return Err(IOError::create(format!(
@@ -77,7 +83,7 @@ impl CompioLocalFile {
             )));
         }
         // The slice stops the read at `len` even if the allocation is larger.
-        let buffer = BytesMut::with_capacity(len).slice(..len);
+        let buffer = BytesMut::with_capacity(capacity.max(len)).slice(..len);
         let BufResult(result, buffer) = self.read_exact_at(buffer, offset).await;
         match result {
             Ok(()) => Ok(buffer.into_inner()),
@@ -115,9 +121,12 @@ mod tests {
         let file = CompioLocalFile::new(source.try_clone().unwrap());
 
         runtime.block_on(async {
-            assert_eq!(&file.read_exact(7, 3).await.unwrap()[..], b"789");
-            assert_eq!(&file.read_exact(0, 10).await.unwrap()[..], b"0123456789");
-            assert!(file.read_exact(10, 0).await.unwrap().is_empty());
+            assert_eq!(&file.read_exact(7, 3, 3).await.unwrap()[..], b"789");
+            assert_eq!(
+                &file.read_exact(0, 10, 10).await.unwrap()[..],
+                b"0123456789"
+            );
+            assert!(file.read_exact(10, 0, 0).await.unwrap().is_empty());
         });
 
         assert_eq!(source.stream_position().unwrap(), 4);
@@ -140,7 +149,7 @@ mod tests {
         runtime.block_on(async {
             // To the kernel, `u64::MAX` means "read at the cursor".
             for offset in [i64::MAX as u64 + 1, u64::MAX] {
-                let error = file.read_exact(offset, 3).await.unwrap_err();
+                let error = file.read_exact(offset, 3, 3).await.unwrap_err();
                 assert!(error.to_string().contains("out of range"), "{error}");
             }
         });
@@ -160,7 +169,7 @@ mod tests {
         runtime.block_on(async {
             // One starts inside the file and reads short first, one starts outside.
             for offset in [8, 20] {
-                let error = file.read_exact(offset, 4).await.unwrap_err();
+                let error = file.read_exact(offset, 4, 4).await.unwrap_err();
                 assert!(error.to_string().contains("failed to fill"), "{error}");
             }
         });
