@@ -46,6 +46,10 @@ const START_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// How long it then waits for those it has force-closed to end.
 const FORCED_CLOSE_WAIT: Duration = Duration::from_millis(100);
+/// How long a stopping server waits for its shard threads. A shard keeps to the
+/// limits above with timers of its own thread, which cannot fire while a call
+/// blocks that thread.
+pub(super) const STOP_LIMIT: Duration = Duration::from_secs(10);
 
 thread_local!(static STOPPING: CancellationToken = CancellationToken::new());
 
@@ -86,6 +90,12 @@ impl ShardsStopped {
     pub(super) async fn wait(mut self) {
         // Nothing is ever sent: this returns when the last shard drops its sender.
         let _ = self.0.recv().await;
+    }
+
+    /// [`Self::wait`] for at most `limit`. `false` if a shard thread is still
+    /// running then. Needs a Tokio runtime.
+    pub(super) async fn wait_at_most(self, limit: Duration) -> bool {
+        tokio::time::timeout(limit, self.wait()).await.is_ok()
     }
 }
 
@@ -911,6 +921,37 @@ mod tests {
         assert_stops(stopped);
         assert_eq!(Arc::strong_count(&alive), 1, "a connection task leaked");
         clients.into_iter().for_each(assert_closed);
+    }
+
+    #[test]
+    fn waiting_for_a_blocked_shard_thread_ends_at_the_limit() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let (blocked, is_blocked) = mpsc::channel();
+        let (unblock, unblocked) = mpsc::channel::<()>();
+        let unblocked = Arc::new(Mutex::new(unblocked));
+        let serve = move |_: TcpStream, _: ()| {
+            let (blocked, unblocked) = (blocked.clone(), unblocked.clone());
+            async move {
+                blocked.send(()).unwrap();
+                // Stands for a system call on a disk that does not answer.
+                let _ = unblocked.lock().unwrap().recv();
+            }
+        };
+        let (shards, stopped) =
+            CompioShards::start_with_grace(&conf(1), Duration::ZERO, serve).unwrap();
+        let _client = attach(&shards, ());
+        is_blocked.recv_timeout(WAIT).unwrap();
+        drop(shards);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let limit = Duration::from_millis(200);
+        assert!(!runtime.block_on(stopped.wait_at_most(limit)));
+        drop(unblock);
     }
 
     #[test]
