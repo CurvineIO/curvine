@@ -908,18 +908,6 @@ impl FsClient {
         Ok(ProtoUtils::file_block_details_from_pb(response))
     }
 
-    pub async fn get_cv_metadata_snapshot_page(
-        &self,
-        page_token: Option<String>,
-        page_size: Option<u32>,
-    ) -> FsResult<GetCvMetadataSnapshotPageResponse> {
-        let header = GetCvMetadataSnapshotPageRequest {
-            page_token,
-            page_size,
-        };
-        self.rpc(RpcCode::GetCvMetadataSnapshotPage, header).await
-    }
-
     /// Query only the bytes eligible for new writes, without fetching topology.
     pub async fn get_filesystem_capacity(&self) -> FsResult<FilesystemCapacity> {
         self.ensure_handshake().await;

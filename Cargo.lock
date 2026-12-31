@@ -2555,6 +2555,7 @@ dependencies = [
  "curvine-metrics",
  "curvine-model",
  "curvine-net",
+ "curvine-openraft",
  "curvine-proto",
  "curvine-raft",
  "curvine-rocksdb",
@@ -2674,6 +2675,7 @@ dependencies = [
  "prost 0.11.9",
  "prost-build 0.11.9",
  "serde",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
 ]

@@ -541,22 +541,6 @@ message ListOptionsResponse {
     // again with `start_after` set to that status's name.
     optional bool has_more = 2;
 }
-message CvMetadataSnapshotEntryProto {
-    required FileStatusProto status = 1;
-    optional FileBlocksProto blocks = 2;
-}
-
-message GetCvMetadataSnapshotPageRequest {
-    optional string page_token = 1;
-    optional uint32 page_size = 2 [default = 10000];
-}
-
-message GetCvMetadataSnapshotPageResponse {
-    repeated CvMetadataSnapshotEntryProto entries = 1;
-    optional string next_page_token = 2;
-    required uint64 epoch = 3;
-}
-
 message CreateLeaderSnapshotRequest {
     // Create the checkpoint even if the previous one is inside snapshot_min_interval.
     required bool force = 1;

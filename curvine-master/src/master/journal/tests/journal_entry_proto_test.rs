@@ -76,6 +76,7 @@ fn all_variant_batch() -> JournalBatch {
 
     JournalBatch {
         seq_id: 900,
+        session_id: 1234,
         batch: vec![
             JournalEntry::Mkdir(MkdirEntry {
                 op_id: 1,
@@ -252,6 +253,7 @@ fn protobuf_batch_round_trips_all_entry_variants() {
 
     let decoded = JournalBatch::decode(&bytes).unwrap();
     assert_eq!(decoded.seq_id, 900);
+    assert_eq!(decoded.session_id, 1234);
     assert_eq!(decoded.len(), 22);
     let op_ids: Vec<u64> = decoded.batch.iter().map(JournalEntry::op_id).collect();
     assert_eq!(op_ids, (1..=22).collect::<Vec<_>>());
@@ -483,6 +485,7 @@ fn bind_mount_carriers_reject_the_wrong_sub_path() {
         JournalBatchProto {
             seq_id: 1,
             batch: vec![JournalEntryProto { entry: Some(entry) }],
+            session_id: None,
         }
         .encode_to_vec()
     };
@@ -527,6 +530,7 @@ fn batch_next_clears_entries_and_advances_seq() {
 
     batch.next();
     assert_eq!(batch.seq_id, 901);
+    assert_eq!(batch.session_id, 0);
     assert!(batch.is_empty(), "flushed entries must not be re-proposed");
 }
 
@@ -557,6 +561,7 @@ fn entries_with_multi_entry_maps_round_trip() {
 
     let batch = JournalBatch {
         seq_id: 901,
+        session_id: 0,
         batch: vec![
             JournalEntry::Mount(MountEntry {
                 op_id: 1,
@@ -584,6 +589,55 @@ fn entries_with_multi_entry_maps_round_trip() {
         }
         other => panic!("unexpected setattr entry: {:?}", other),
     }
+}
+
+#[test]
+fn protobuf_batch_without_session_id_decodes_as_zero() {
+    let bytes = JournalBatchProto {
+        seq_id: 7,
+        batch: vec![],
+        session_id: None,
+    }
+    .encode_to_vec();
+    assert_eq!(JournalBatch::decode(&bytes).unwrap().session_id, 0);
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct LegacyJournalBatchProto {
+    #[prost(uint64, required, tag = "1")]
+    seq_id: u64,
+    #[prost(message, repeated, tag = "2")]
+    batch: Vec<JournalEntryProto>,
+}
+
+#[test]
+fn session_id_field_keeps_legacy_two_field_readers_compatible() {
+    let batch = all_variant_batch();
+    let new_bytes = batch.encode().unwrap();
+    let new_wire = JournalBatchProto::decode(new_bytes.as_slice()).unwrap();
+    assert_eq!(batch.session_id, 1234);
+
+    let legacy = LegacyJournalBatchProto::decode(new_bytes.as_slice()).unwrap();
+    assert_eq!(legacy.seq_id, batch.seq_id);
+    assert_eq!(
+        legacy
+            .batch
+            .iter()
+            .map(|e| e.encode_to_vec())
+            .collect::<Vec<_>>(),
+        new_wire
+            .batch
+            .iter()
+            .map(|e| e.encode_to_vec())
+            .collect::<Vec<_>>()
+    );
+
+    let legacy_bytes = legacy.encode_to_vec();
+    let decoded = JournalBatch::decode(&legacy_bytes).unwrap();
+    assert_eq!(decoded.seq_id, batch.seq_id);
+    assert_eq!(decoded.session_id, 0);
+    assert_eq!(decoded.batch.len(), batch.batch.len());
+    assert_eq!(decoded.encode().unwrap(), legacy_bytes);
 }
 
 #[test]
