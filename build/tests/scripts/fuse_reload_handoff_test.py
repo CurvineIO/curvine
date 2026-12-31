@@ -37,10 +37,12 @@ import glob
 import json
 import multiprocessing
 import os
+import pickle
 import re
 import resource
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -57,6 +59,7 @@ NS_GUARD_ENV = "CURVINE_FUSE_HANDOFF_NS"
 ROOT_PREFIX = "curvine_fuse_handoff_"
 HANDOFF_BACKEND_ROOT = "/curvine-fuse-handoff-tests"
 MOUNT_IO_TIMEOUT = 10.0
+MAX_IPC_FRAME = 64 * 1024 * 1024
 KB_SIZE = 1024
 
 
@@ -303,34 +306,26 @@ def generate_data(size):
 
 
 def is_mountpoint(path):
-    path = os.path.realpath(str(path))
-    try:
-        with open("/proc/self/mountinfo", "r") as handle:
-            for line in handle:
-                before = line.split(" - ", 1)[0].split()
-                if len(before) >= 5 and before[4] == path:
-                    return True
-    except OSError:
-        pass
-    return os.path.ismount(path)
+    return bool(mount_entries(path))
 
 
 def mount_entries(path):
-    target = os.path.realpath(str(path))
+    target = os.path.abspath(os.fspath(path))
     entries = []
-    try:
-        with open("/proc/self/mountinfo", "r") as handle:
-            for line in handle:
-                before = line.split(" - ", 1)[0].split()
-                if len(before) >= 5 and before[4] == target:
+    with open("/proc/self/mountinfo", "r") as handle:
+        for line in handle:
+            before = line.split(" - ", 1)[0].split()
+            if len(before) >= 5:
+                mnt = re.sub(
+                    r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), before[4]
+                )
+                if mnt == target:
                     entries.append(line.strip())
-    except OSError:
-        pass
     return entries
 
 
 def process_pids_for_mount(mnt):
-    needle = os.path.realpath(str(mnt)).encode()
+    needle = os.path.abspath(os.fspath(mnt)).encode()
     pids = []
     for entry in os.listdir("/proc"):
         if not entry.isdigit():
@@ -402,12 +397,67 @@ def _mount_worker_fd(handle):
     return handle if isinstance(handle, int) else handle.fileno()
 
 
-def _mount_worker_main(conn):
+def _ipc_set_timeout(conn, deadline):
+    if deadline is None:
+        conn.settimeout(None)
+        return
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("mount IPC deadline expired")
+    conn.settimeout(remaining)
+
+
+def _ipc_send(conn, message, deadline=None):
+    data = pickle.dumps(message, protocol=pickle.HIGHEST_PROTOCOL)
+    if len(data) > MAX_IPC_FRAME:
+        raise ValueError("mount IPC frame exceeds size limit")
+    _ipc_set_timeout(conn, deadline)
+    conn.sendall(struct.pack("!I", len(data)))
+    _ipc_set_timeout(conn, deadline)
+    conn.sendall(data)
+
+
+def _ipc_recv_exact(conn, size, deadline):
+    chunks = []
+    while size:
+        _ipc_set_timeout(conn, deadline)
+        chunk = conn.recv(min(size, 65536))
+        if not chunk:
+            raise EOFError("mount IPC peer closed")
+        chunks.append(chunk)
+        size -= len(chunk)
+    return b"".join(chunks)
+
+
+def _ipc_recv(conn, deadline=None):
+    size = struct.unpack("!I", _ipc_recv_exact(conn, 4, deadline))[0]
+    if size > MAX_IPC_FRAME:
+        raise ValueError("mount IPC frame exceeds size limit")
+    message = pickle.loads(_ipc_recv_exact(conn, size, deadline))
+    _ipc_set_timeout(conn, deadline)
+    return message
+
+
+def _mount_worker_main(conn, parent_conn, parent_pid):
+    parent_conn.close()
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "could not arm mount worker parent-death signal")
+    if os.getppid() != parent_pid:
+        return
+    try:
+        _mount_worker_loop(conn)
+    finally:
+        conn.close()
+
+
+def _mount_worker_loop(conn):
     handles = {}
     next_handle = 0
     while True:
         try:
-            op, args = conn.recv()
+            op, args = _ipc_recv(conn)
         except (EOFError, OSError):
             break
         if op == "close":
@@ -421,7 +471,7 @@ def _mount_worker_main(conn):
                     pass
             handles.clear()
             try:
-                conn.send((True, None))
+                _ipc_send(conn, (True, None))
             except OSError:
                 pass
             break
@@ -490,18 +540,24 @@ def _mount_worker_main(conn):
                 shutil.rmtree(args["path"])
                 result = None
             elif op == "exists":
-                result = os.path.exists(args["path"])
+                try:
+                    os.lstat(args["path"])
+                    result = True
+                except OSError as exc:
+                    if exc.errno != errno.ENOENT:
+                        raise
+                    result = False
             else:
                 raise ValueError(f"unknown mount worker op: {op}")
-            conn.send((True, result))
+            _ipc_send(conn, (True, result))
         except OSError as exc:
             try:
-                conn.send((False, ("oserror", exc.errno, exc.strerror)))
+                _ipc_send(conn, (False, ("oserror", exc.errno, exc.strerror)))
             except OSError:
                 break
         except Exception as exc:
             try:
-                conn.send((False, ("error", repr(exc))))
+                _ipc_send(conn, (False, ("error", repr(exc))))
             except OSError:
                 break
 
@@ -510,10 +566,10 @@ class MountWorker:
     def __init__(self, label):
         self.label = label
         context = multiprocessing.get_context("fork")
-        self._conn, child_conn = context.Pipe()
+        self._conn, child_conn = socket.socketpair()
         self._proc = context.Process(
             target=_mount_worker_main,
-            args=(child_conn,),
+            args=(child_conn, self._conn, os.getpid()),
             name=f"{label}-mount-io",
             daemon=True,
         )
@@ -526,11 +582,12 @@ class MountWorker:
         if proc is not None:
             try:
                 if proc.is_alive():
-                    proc.terminate()
-                    proc.join(timeout=1)
-                if proc.is_alive():
                     proc.kill()
                 proc.join(timeout=2)
+                if proc.is_alive():
+                    log(
+                        f"WARN [{self.label}] mount I/O worker pid={proc.pid} has not exited"
+                    )
             except OSError:
                 pass
         try:
@@ -539,24 +596,23 @@ class MountWorker:
             pass
 
     def call(self, op, timeout=MOUNT_IO_TIMEOUT, **args):
+        deadline = time.monotonic() + timeout
         proc = self._proc
         if proc is None or not proc.is_alive():
             raise AssertionError(f"[{self.label}] mount I/O worker is not running")
         try:
-            self._conn.send((op, args))
-        except OSError as exc:
-            self._terminate()
-            raise AssertionError(f"[{self.label}] mount I/O worker send failed: {exc}")
-        if not self._conn.poll(timeout):
+            _ipc_send(self._conn, (op, args), deadline)
+            ok, payload = _ipc_recv(self._conn, deadline)
+        except TimeoutError as exc:
             self._terminate()
             raise MountIOTimeout(
                 f"[{self.label}] mount I/O {op} exceeded {timeout:.1f}s deadline"
-            )
-        try:
-            ok, payload = self._conn.recv()
-        except (EOFError, OSError) as exc:
+            ) from exc
+        except (EOFError, OSError, ValueError, pickle.UnpicklingError) as exc:
             self._terminate()
-            raise AssertionError(f"[{self.label}] mount I/O worker exited: {exc}")
+            raise AssertionError(
+                f"[{self.label}] mount I/O worker transport failed: {exc}"
+            ) from exc
         if not ok:
             if payload[0] == "oserror":
                 raise OSError(payload[1], payload[2])
@@ -607,15 +663,11 @@ class MountWorker:
             return
         try:
             if proc.is_alive():
-                self._conn.send(("close", {}))
-                if self._conn.poll(timeout):
-                    try:
-                        self._conn.recv()
-                    except Exception:
-                        pass
+                self.call("close", timeout=timeout)
         except Exception:
             pass
-        self._terminate()
+        finally:
+            self._terminate()
 
 
 def cleanup_backend_subtree(binary, scenario):
@@ -623,6 +675,7 @@ def cleanup_backend_subtree(binary, scenario):
     cleanup_mnt = cleanup_root / "mnt"
     cleanup_state = cleanup_root / "state"
     cleanup_mnt.mkdir(parents=True)
+    cleanup_mnt = cleanup_mnt.resolve()
     cleanup_state.mkdir(mode=0o700)
     os.chmod(cleanup_state, 0o700)
     conf = cleanup_root / "curvine-cluster.toml"
@@ -712,7 +765,7 @@ def cleanup_backend_subtree(binary, scenario):
 class Scenario:
     def __init__(self, name, cleanup_binary):
         self.name = name
-        self.dir = Path(tempfile.mkdtemp(prefix=f"{ROOT_PREFIX}{name}_"))
+        self.dir = Path(tempfile.mkdtemp(prefix=f"{ROOT_PREFIX}{name}_")).resolve()
         self.mnt = self.dir / "mnt"
         self.state_dir = self.dir / "state"
         self.log_dir = self.dir / "run"
@@ -1475,7 +1528,12 @@ def main(argv=None):
     return 1
 
 
+def _handle_sigterm(signum, frame):
+    raise SystemExit(128 + signum)
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, _handle_sigterm)
     try:
         sys.exit(main())
     except Exception as exc:
