@@ -303,7 +303,8 @@ log = { level = "info", log_dir = "logs", file_name = "worker.log" }
 # One [[worker.spdk_disk.targets]] block per subsystem.
 
 # Used only when network_backend = "compio". Each shard is one thread with its
-# own io_uring ring, pinned to one CPU.
+# own io_uring ring, pinned to one CPU. With cpus empty, shards take the first
+# CPUs the Worker may use, so Workers on one host must list different CPUs.
 # [worker.compio]
 # cpus = []                        # one shard per listed CPU
 # shards = 1                       # used when cpus is empty
