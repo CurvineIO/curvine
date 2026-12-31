@@ -349,7 +349,6 @@ impl MasterHandler {
                 | RpcCode::EmptyTrash
                 | RpcCode::Free
                 | RpcCode::Rename
-                | RpcCode::SetAttr
                 | RpcCode::Symlink
                 | RpcCode::Link
         )
@@ -828,13 +827,10 @@ impl MasterHandler {
         let header: CreateFilesBatchRequest = ctx.parse_header()?;
 
         let mut results = Vec::with_capacity(header.requests.len());
-        for (index, req) in header.requests.into_iter().enumerate() {
+        for req in header.requests {
             let opts = ProtoUtils::create_opts_from_pb(req.opts);
             let flags = OpenFlags::new(req.flags);
-
-            // Generate unique req_id for each file in batch
-            let unique_req_id = ctx.msg.req_id() + index as i64;
-            let status = self.create_file0(unique_req_id, req.path, opts, flags)?;
+            let status = self.fs.create_with_opts(&req.path, opts, flags)?;
             results.push(status);
         }
 
@@ -956,12 +952,12 @@ impl MasterHandler {
                     Err(e) => request.error_ext(&e),
                 })
             };
-            let (response, ticket) =
-                if Self::is_metadata_mutation(&RpcContext::new(request), code) {
-                    handler.fs.track_request(run)
-                } else {
-                    (run(), None)
-                };
+            let (response, ticket) = if Self::is_metadata_mutation(&RpcContext::new(request), code)
+            {
+                handler.fs.track_request(run)
+            } else {
+                (run(), None)
+            };
             (response, ticket, completion)
         }
     }
@@ -1507,11 +1503,7 @@ impl MasterHandler {
         ctx.response(rep_header)
     }
 
-    fn set_attr_retry_check(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
-        if self.check_is_retry(ctx.msg.req_id())? {
-            return ctx.response(SetAttrResponse::default());
-        }
-
+    fn set_attr(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let header: SetAttrRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.path.to_string()), None);
 
@@ -1979,7 +1971,7 @@ impl MasterHandler {
                 RpcCode::GetBlockLocations => self.get_block_locations(ctx),
                 RpcCode::GetFileBlockDetails => self.get_file_block_details(ctx),
                 RpcCode::GetFilesystemInfo => self.get_filesystem_info(ctx),
-                RpcCode::SetAttr => self.set_attr_retry_check(ctx),
+                RpcCode::SetAttr => self.set_attr(ctx),
                 RpcCode::Symlink => self.symlink_retry_check(ctx),
                 RpcCode::Link => self.link_retry_check(ctx),
                 RpcCode::ResizeFile => self.resize_file(ctx),
@@ -2307,7 +2299,6 @@ mod tests {
             RpcCode::EmptyTrash,
             RpcCode::Free,
             RpcCode::Rename,
-            RpcCode::SetAttr,
             RpcCode::Symlink,
             RpcCode::Link,
         ] {
@@ -2318,6 +2309,8 @@ mod tests {
             RpcCode::AddBlock,
             RpcCode::CompleteFile,
             RpcCode::FileStatus,
+            RpcCode::CreateFilesBatch,
+            RpcCode::SetAttr,
         ] {
             assert!(!MasterHandler::uses_retry_cache(code), "{code:?}");
         }
@@ -2344,18 +2337,14 @@ mod tests {
                 format_master: true,
                 ..Default::default()
             };
-            conf.master.meta_dir = Utils::test_sub_dir(format!(
-                "confirm-rpc/meta-{name}-{}",
-                Utils::rand_str(6)
-            ));
+            conf.master.meta_dir =
+                Utils::test_sub_dir(format!("confirm-rpc/meta-{name}-{}", Utils::rand_str(6)));
             conf.journal = JournalConf::with_test();
             conf.journal.backend = JournalBackend::OpenRaft;
             conf.journal.snapshot_entries = 0;
             conf.journal.writer_channel_size = 0;
-            conf.journal.journal_dir = Utils::test_sub_dir(format!(
-                "confirm-rpc/journal-{name}-{}",
-                Utils::rand_str(6)
-            ));
+            conf.journal.journal_dir =
+                Utils::test_sub_dir(format!("confirm-rpc/journal-{name}-{}", Utils::rand_str(6)));
             let fs = JournalSystem::fs_only_for_test(&conf)
                 .expect("confirmation test filesystem should build");
             let (confirm, receiver) = {
@@ -2372,9 +2361,8 @@ mod tests {
             };
             let mount_manager = Arc::new(MountManager::new(fs.clone()));
             let rt = Arc::new(AsyncRuntime::single());
-            let manager =
-                MasterReplicationManager::new(&fs, &conf, &rt, &fs.worker_manager)
-                    .expect("confirmation test replication manager should initialize");
+            let manager = MasterReplicationManager::new(&fs, &conf, &rt, &fs.worker_manager)
+                .expect("confirmation test replication manager should initialize");
             let handler = MasterHandler::new(
                 &conf,
                 fs,
@@ -2466,10 +2454,7 @@ mod tests {
         use std::time::Duration;
 
         let env = ConfirmationEnv::new(&Utils::rand_str(6));
-        let mut join = spawn_handler_rpc(
-            &env.handler,
-            mkdir_rpc("/confirm-recursive/a/b", true),
-        );
+        let mut join = spawn_handler_rpc(&env.handler, mkdir_rpc("/confirm-recursive/a/b", true));
 
         let first = env.recv_record().await.entry.op_id();
         let second = env.recv_record().await.entry.op_id();
@@ -2522,11 +2507,9 @@ mod tests {
             Some(OperationStatus::Init)
         );
         assert!(env.has_no_pending_record());
-        assert!(
-            tokio::time::timeout(Duration::from_millis(30), &mut join)
-                .await
-                .is_err()
-        );
+        assert!(tokio::time::timeout(Duration::from_millis(30), &mut join)
+            .await
+            .is_err());
 
         env.confirm.confirm(op_id);
         let response = tokio::time::timeout(Duration::from_secs(2), join)
@@ -2551,6 +2534,8 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_pending_confirmation_marks_retry_failed() {
+        use std::time::Duration;
+
         let env = ConfirmationEnv::new(&Utils::rand_str(6));
         let req_id = Utils::req_id();
         let path = "/confirm-cancel.log";
@@ -2564,6 +2549,14 @@ mod tests {
 
         join.abort();
         let _ = join.await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while env.handler.get_req_cache(req_id) != Some(OperationStatus::Failed) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "a cancelled pending request must not leave the retry cache in progress"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         assert_eq!(
             env.handler.get_req_cache(req_id),
             Some(OperationStatus::Failed)
@@ -2695,11 +2688,9 @@ mod tests {
             dropped.load(Ordering::SeqCst),
             "the admission guard must be released before waiting for confirmation"
         );
-        assert!(
-            tokio::time::timeout(Duration::from_millis(30), &mut join)
-                .await
-                .is_err()
-        );
+        assert!(tokio::time::timeout(Duration::from_millis(30), &mut join)
+            .await
+            .is_err());
 
         env.confirm.confirm(op_id);
         let response = tokio::time::timeout(Duration::from_secs(2), join)
@@ -2723,10 +2714,9 @@ mod tests {
 
         let rt = AsyncRuntime::single();
         let response = rt
-            .block_on(handler.async_handle(create_file_rpc(
-                Utils::req_id(),
-                "/confirm-disabled.log",
-            )))
+            .block_on(
+                handler.async_handle(create_file_rpc(Utils::req_id(), "/confirm-disabled.log")),
+            )
             .expect("confirmation-disabled RPC must complete");
         assert!(response.is_success());
     }

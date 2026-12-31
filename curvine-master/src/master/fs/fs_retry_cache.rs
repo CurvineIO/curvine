@@ -207,10 +207,7 @@ mod tests {
                     for (round, owner) in owners.iter_mut().enumerate() {
                         barrier.wait();
                         let result = cache.check_is_retry(round as i64 + 1);
-                        assert!(matches!(
-                            result,
-                            Ok(false) | Err(FsError::InProgress(_))
-                        ));
+                        assert!(matches!(result, Ok(false) | Err(FsError::InProgress(_))));
                         if matches!(result, Ok(false)) {
                             *owner += 1;
                         }

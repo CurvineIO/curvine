@@ -1069,11 +1069,9 @@ mod tests {
 
         let waiter = writer.wait_confirmed(JournalTicket::new(7));
         tokio::pin!(waiter);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), &mut waiter)
-                .await
-                .is_err()
-        );
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut waiter)
+            .await
+            .is_err());
 
         confirm.confirm(7);
         tokio::time::timeout(Duration::from_secs(1), waiter)

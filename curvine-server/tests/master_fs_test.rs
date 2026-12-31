@@ -21,9 +21,9 @@ use curvine_model::MountOptions;
 use curvine_model::ProtoUtils;
 use curvine_model::{
     BlockLocation, BlockReportInfo, BlockReportList, BlockReportStatus, ClientAddress, CommitBlock,
-    CreateFileOpts, CreateFileOptsBuilder, ExtendedBlock, FileAllocOpts, FileType,
-    HeartbeatStatus, LocatedBlock, MkdirOptsBuilder, StorageType, TtlAction, WorkerAddress,
-    WorkerCommand, WorkerInfo, WorkerStatus, WriteType,
+    CreateFileOpts, CreateFileOptsBuilder, ExtendedBlock, FileAllocOpts, FileType, HeartbeatStatus,
+    LocatedBlock, MkdirOptsBuilder, StorageType, TtlAction, WorkerAddress, WorkerCommand,
+    WorkerInfo, WorkerStatus, WriteType,
 };
 use curvine_model::{OpenFlags, RenameFlags, SetAttrOptsBuilder};
 use curvine_proto::{
@@ -363,7 +363,10 @@ fn control_plane_requests_use_the_async_handler() {
         RpcCode::GetFilesystemInfo,
     ] {
         let msg = Builder::new_rpc(code).build();
-        assert!(!handler.is_sync(&msg), "{code:?} must use the async handler");
+        assert!(
+            !handler.is_sync(&msg),
+            "{code:?} must use the async handler"
+        );
     }
 
     let mkdir = Builder::new_rpc(RpcCode::Mkdir).build();
