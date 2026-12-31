@@ -31,8 +31,9 @@ const MAX_COMMAND_CAPACITY: usize = 1 << 16;
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CompioConf {
-    /// CPUs that own one shard each. When empty, `shards` CPUs are taken from
-    /// the process affinity mask.
+    /// CPUs that own one shard each. When empty, the shards take the first
+    /// `shards` CPUs of the process affinity mask, so servers on one host that
+    /// share a mask must list different CPUs here.
     pub cpus: Vec<usize>,
     /// Number of shards when `cpus` is empty.
     pub shards: usize,
