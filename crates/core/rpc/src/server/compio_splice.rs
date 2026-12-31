@@ -619,7 +619,7 @@ impl Drop for SpliceLease {
 #[cfg(test)]
 mod tests {
     use super::{
-        can_fall_back, idle_bytes_per_shard, page_size, splice_capacity, splice_prefix,
+        can_fall_back, idle_bytes_per_shard, page_size, send_all, splice_capacity, splice_prefix,
         CompioFileReport, CompioSpliceResponse, SpliceLease, SplicePool, MAX_IDLE_BYTES_PER_SHARD,
         MAX_PIPE_BYTES,
     };
@@ -1343,5 +1343,27 @@ mod tests {
             assert_eq!(received(peer), frame(&content, 0, 64 * 1024));
         });
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_response_sent_from_a_buffer_reports_its_progress() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let bytes = vec![1; 1 << 20];
+
+        runtime.block_on(async {
+            let (socket, peer) = socket_pair(4096);
+            let peer = receive_late(peer);
+            let progress = SendProgress::new();
+
+            let sent = send_all(&SharedFd::new(socket), &bytes, 0, &progress).await;
+
+            // The peer started late, so the last bytes went long after the start.
+            let (stalled, sending) = (progress.stalled_for(), progress.sending_for());
+            sent.unwrap();
+            assert!(stalled + Duration::from_millis(40) < sending, "{stalled:?}");
+            assert_eq!(peer.join().unwrap(), bytes);
+        });
     }
 }

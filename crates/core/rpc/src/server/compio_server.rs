@@ -1226,6 +1226,8 @@ mod tests {
     /// Splices as many bytes of the attached file as the request's data says,
     /// from offset 1.
     const SPLICE: i8 = 21;
+    /// [`SPLICE`] with a linked pair.
+    const LINK: i8 = 22;
 
     struct ShardHandler(Arc<ShardProbe>);
 
@@ -1300,6 +1302,12 @@ mod tests {
                         let len = len.parse().unwrap();
                         let staged = io.splice_local_file(&msg.success(), 1, len).await?;
                         return Ok(CompioDispatch::Splice(staged.expect("spliced")));
+                    }
+                    LINK => {
+                        let len = String::from_utf8_lossy(msg.data.as_slice());
+                        let len = len.parse().unwrap();
+                        let staged = io.link_local_file(&msg.success(), 1, len).await?;
+                        return Ok(CompioDispatch::Splice(staged.expect("linked")));
                     }
                     _ => return Ok(CompioDispatch::Forward(msg)),
                 };
@@ -2048,7 +2056,11 @@ mod tests {
     }
 
     fn splice_request(req_id: i64) -> Message {
-        request(SPLICE, req_id, SPLICE_LEN.to_string().as_bytes())
+        splice_with(SPLICE, req_id)
+    }
+
+    fn splice_with(code: i8, req_id: i64) -> Message {
+        request(code, req_id, SPLICE_LEN.to_string().as_bytes())
     }
 
     #[test]
@@ -2133,6 +2145,15 @@ mod tests {
 
     #[test]
     fn a_slow_peer_gets_a_spliced_response_that_takes_longer_than_the_timeout() {
+        a_slow_peer_gets_its_response(SPLICE);
+    }
+
+    #[test]
+    fn a_slow_peer_gets_a_linked_response_that_takes_longer_than_the_timeout() {
+        a_slow_peer_gets_its_response(LINK);
+    }
+
+    fn a_slow_peer_gets_its_response(code: i8) {
         if ring_runtime().is_none() {
             return;
         }
@@ -2141,7 +2162,7 @@ mod tests {
         let file = path.clone();
         let slow = Box::new(move |mut client: TcpStream| {
             attach_file(&mut client, &file);
-            send(&mut client, &splice_request(2));
+            send(&mut client, &splice_with(code, 2));
             let started = Instant::now();
             assert_eq!(take_slowly(&mut client, SPLICE_FRAME), SPLICE_FRAME);
             assert!(started.elapsed() > SHORT_TIMEOUT * 3, "it was not slow");
@@ -2155,6 +2176,15 @@ mod tests {
 
     #[test]
     fn a_stalled_spliced_response_is_given_up_early_if_reads_wait_for_its_budget() {
+        a_stalled_response_is_given_up_early(SPLICE);
+    }
+
+    #[test]
+    fn a_stalled_linked_response_is_given_up_early_if_reads_wait_for_its_budget() {
+        a_stalled_response_is_given_up_early(LINK);
+    }
+
+    fn a_stalled_response_is_given_up_early(code: i8) {
         if ring_runtime().is_none() {
             return;
         }
@@ -2163,7 +2193,7 @@ mod tests {
         let file = path.clone();
         let stalled = Box::new(move |mut client: TcpStream| {
             attach_file(&mut client, &file);
-            send(&mut client, &splice_request(2));
+            send(&mut client, &splice_with(code, 2));
             thread::sleep(WAIT / 4);
             assert!(take_slowly(&mut client, SPLICE_FRAME) < SPLICE_FRAME);
         });
@@ -2172,7 +2202,7 @@ mod tests {
             attach_file(&mut client, &file);
             thread::sleep(Duration::from_millis(150));
             let started = Instant::now();
-            let response = call(&mut client, &splice_request(2));
+            let response = call(&mut client, &splice_with(code, 2));
             assert_eq!(response.data_len(), SPLICE_LEN);
             let waited = started.elapsed();
             assert!(waited > Duration::from_millis(100), "did not wait");

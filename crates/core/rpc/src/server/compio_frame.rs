@@ -958,4 +958,23 @@ mod tests {
             assert_eq!(echoed.data.as_slice(), payload);
         });
     }
+
+    #[test]
+    fn reading_the_file_during_a_send_is_not_the_peers_time() {
+        const PAUSE: Duration = Duration::from_millis(30);
+        let progress = SendProgress::new();
+        std::thread::sleep(PAUSE);
+        assert!(progress.stalled_for() >= PAUSE && progress.sending_for() >= PAUSE);
+
+        progress.reading_file();
+        std::thread::sleep(PAUSE);
+        assert!(progress.stalled_for().is_zero() && progress.sending_for().is_zero());
+
+        // Both start again.
+        let read = std::time::Instant::now();
+        progress.file_read();
+        assert!(progress.sending_for() <= read.elapsed());
+        std::thread::sleep(PAUSE);
+        assert!(progress.stalled_for() >= PAUSE && progress.sending_for() >= PAUSE);
+    }
 }
