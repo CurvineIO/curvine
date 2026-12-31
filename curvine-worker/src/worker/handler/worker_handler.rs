@@ -152,10 +152,15 @@ impl MessageHandler for WorkerHandler {
             return Ok(CompioDispatch::Forward(msg));
         }
         let response = match msg.request_status() {
-            RequestStatus::Running => self.read_on_shard(&msg, io).await?,
-            status => self.session_on_shard(&msg, status, io)?,
+            RequestStatus::Running => self.read_on_shard(&msg, io).await,
+            status => self.session_on_shard(&msg, status, io),
         };
-        Ok(CompioDispatch::Handled(response))
+        // A request of another session ends this one, whose file must not stay
+        // open. After any other error the session goes on.
+        if response.is_err() && self.handler.lock().is_none() {
+            io.clear_file();
+        }
+        Ok(CompioDispatch::Handled(response?))
     }
 }
 
