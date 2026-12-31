@@ -936,7 +936,14 @@ if [ $ENABLE_SPDK_RDMA -eq 1 ]; then
   add_feature "curvine-server/spdk-rdma"
 fi
 TEST_FEATURES=("${FEATURES[@]}")
-OBJECT_FEATURES=("${FEATURES[@]}")
+# The gateway does not depend on curvine-server, so Cargo rejects its features.
+OBJECT_FEATURES=()
+for feature in "${FEATURES[@]}"; do
+  case "$feature" in
+    curvine-server/*) ;;
+    *) OBJECT_FEATURES+=("$feature") ;;
+  esac
+done
 
 if [ ${#CLIENT_SKIPPED_SERVER_NATIVE_FEATURES[@]} -gt 0 ]; then
   echo "Client artifacts skip server-native features: ${CLIENT_SKIPPED_SERVER_NATIVE_FEATURES[*]}"
