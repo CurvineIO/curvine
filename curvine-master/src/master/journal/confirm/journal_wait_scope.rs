@@ -60,3 +60,47 @@ impl Drop for JournalWaitScope {
         SCOPE.set(self.prev);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ticket_tracks_the_highest_op_id_recorded_in_the_scope() {
+        let scope = JournalWaitScope::enter();
+        assert_eq!(scope.ticket(), None);
+
+        JournalWaitScope::record_op(5);
+        JournalWaitScope::record_op(3);
+        assert_eq!(scope.ticket(), Some(JournalTicket::new(5)));
+
+        JournalWaitScope::record_op(9);
+        assert_eq!(scope.ticket(), Some(JournalTicket::new(9)));
+    }
+
+    #[test]
+    fn record_op_outside_a_scope_is_ignored() {
+        JournalWaitScope::record_op(42);
+
+        let scope = JournalWaitScope::enter();
+        assert_eq!(scope.ticket(), None);
+    }
+
+    #[test]
+    fn nested_scope_restores_the_outer_ticket() {
+        let outer = JournalWaitScope::enter();
+        JournalWaitScope::record_op(4);
+        assert_eq!(outer.ticket(), Some(JournalTicket::new(4)));
+
+        {
+            let inner = JournalWaitScope::enter();
+            assert_eq!(inner.ticket(), None);
+            JournalWaitScope::record_op(2);
+            assert_eq!(inner.ticket(), Some(JournalTicket::new(2)));
+        }
+
+        assert_eq!(outer.ticket(), Some(JournalTicket::new(4)));
+        JournalWaitScope::record_op(6);
+        assert_eq!(outer.ticket(), Some(JournalTicket::new(6)));
+    }
+}

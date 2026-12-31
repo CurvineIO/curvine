@@ -602,6 +602,44 @@ fn protobuf_batch_without_session_id_decodes_as_zero() {
     assert_eq!(JournalBatch::decode(&bytes).unwrap().session_id, 0);
 }
 
+#[derive(Clone, PartialEq, prost::Message)]
+struct LegacyJournalBatchProto {
+    #[prost(uint64, required, tag = "1")]
+    seq_id: u64,
+    #[prost(message, repeated, tag = "2")]
+    batch: Vec<JournalEntryProto>,
+}
+
+#[test]
+fn session_id_field_keeps_legacy_two_field_readers_compatible() {
+    let batch = all_variant_batch();
+    let new_bytes = batch.encode().unwrap();
+    let new_wire = JournalBatchProto::decode(new_bytes.as_slice()).unwrap();
+    assert_eq!(batch.session_id, 1234);
+
+    let legacy = LegacyJournalBatchProto::decode(new_bytes.as_slice()).unwrap();
+    assert_eq!(legacy.seq_id, batch.seq_id);
+    assert_eq!(
+        legacy
+            .batch
+            .iter()
+            .map(|e| e.encode_to_vec())
+            .collect::<Vec<_>>(),
+        new_wire
+            .batch
+            .iter()
+            .map(|e| e.encode_to_vec())
+            .collect::<Vec<_>>()
+    );
+
+    let legacy_bytes = legacy.encode_to_vec();
+    let decoded = JournalBatch::decode(&legacy_bytes).unwrap();
+    assert_eq!(decoded.seq_id, batch.seq_id);
+    assert_eq!(decoded.session_id, 0);
+    assert_eq!(decoded.batch.len(), batch.batch.len());
+    assert_eq!(decoded.encode().unwrap(), legacy_bytes);
+}
+
 #[test]
 fn bincode_record_is_rejected() {
     // Legacy bincode `JournalBatch { seq_id: 1, batch: vec![] }`: u64 LE seq

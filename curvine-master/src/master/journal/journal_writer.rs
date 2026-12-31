@@ -96,9 +96,14 @@ impl JournalWriter {
             .take()
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn clone_confirm(&self) -> Option<JournalConfirm> {
         self.confirm.clone()
+    }
+
+    #[cfg(test)]
+    pub fn confirmation_enabled(&self) -> bool {
+        self.confirm.is_some()
     }
 
     pub fn track_request<R>(&self, f: impl FnOnce() -> R) -> (R, Option<JournalTicket>) {
@@ -1012,6 +1017,117 @@ mod tests {
             writer.last_snapshot_ms.get() <= LocalTime::mills(),
             "a snapshot must never push the throttle clock into the future"
         );
+        Ok(())
+    }
+
+    fn confirmation_conf(name: &str) -> ClusterConf {
+        let mut conf = test_conf(name);
+        conf.journal.backend = JournalBackend::OpenRaft;
+        conf.journal.snapshot_entries = 0;
+        conf.journal.writer_channel_size = 16;
+        conf
+    }
+
+    #[test]
+    fn confirmation_writer_tracks_the_highest_op_id_recorded_in_the_scope() -> FsResult<()> {
+        let conf = confirmation_conf("confirm_tracks_highest_op");
+        let writer = Arc::new(build_writer(&conf)?);
+        assert!(writer.confirmation_enabled());
+        let receiver = writer
+            .take_receiver()
+            .expect("a live writer should keep its receiver");
+        let mut fs_dir = build_fs_dir(&conf, writer.clone())?;
+
+        let (result, ticket) = writer.track_request(|| -> FsResult<()> {
+            for path in ["/confirm-a", "/confirm-b"] {
+                let inp = InodePath::resolve(fs_dir.root_ptr(), path, &fs_dir.store)?;
+                fs_dir.mkdir(inp, curvine_model::MkdirOpts::with_create(false))?;
+            }
+            Ok(())
+        });
+        result?;
+        let ticket = ticket.expect("recorded journal ops must produce a ticket");
+        let max_op = [
+            receiver.recv_timeout(Duration::from_secs(1)).unwrap(),
+            receiver.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ]
+        .iter()
+        .map(|record| record.entry.op_id())
+        .max()
+        .unwrap();
+        assert_eq!(ticket.op_id(), max_op);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wait_confirmed_waits_for_the_watermark_and_fails_after_close() -> FsResult<()> {
+        let conf = confirmation_conf("confirm_wait_and_close");
+        let writer = build_writer(&conf)?;
+        let confirm = writer
+            .clone_confirm()
+            .expect("confirmation must be enabled for openraft quorum writes");
+
+        let waiter = writer.wait_confirmed(JournalTicket::new(7));
+        tokio::pin!(waiter);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut waiter)
+                .await
+                .is_err()
+        );
+
+        confirm.confirm(7);
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+
+        confirm.close();
+        let err = writer
+            .wait_confirmed(JournalTicket::new(8))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("journal closed before write was confirmed"),
+            "unexpected error: {err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn confirmation_disabled_skips_wait_scope_tracking() -> FsResult<()> {
+        let conf = test_conf("confirm_disabled");
+        let writer = build_writer(&conf)?;
+        assert!(!writer.confirmation_enabled());
+
+        let mut ran = false;
+        let (value, ticket) = writer.track_request(|| {
+            ran = true;
+            42
+        });
+        assert!(ran);
+        assert_eq!(value, 42);
+        assert_eq!(ticket, None);
+        Ok(())
+    }
+
+    #[test]
+    fn confirmation_writer_returns_no_ticket_when_enqueue_fails() -> FsResult<()> {
+        let conf = confirmation_conf("confirm_enqueue_failure");
+        let writer = Arc::new(build_writer(&conf)?);
+        let receiver = writer
+            .take_receiver()
+            .expect("a live writer should keep its receiver");
+        drop(receiver);
+        let mut fs_dir = build_fs_dir(&conf, writer.clone())?;
+
+        let (result, ticket) = writer.track_request(|| -> FsResult<()> {
+            let inp = InodePath::resolve(fs_dir.root_ptr(), "/confirm-fail", &fs_dir.store)?;
+            fs_dir.mkdir(inp, curvine_model::MkdirOpts::with_create(false))?;
+            Ok(())
+        });
+        assert!(result.is_err(), "enqueue to a dropped receiver must fail");
+        assert_eq!(ticket, None);
         Ok(())
     }
 }
