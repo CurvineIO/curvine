@@ -20,7 +20,7 @@ use crate::master::journal::{JournalApplier, JournalBatch, JournalEntry, Snapsho
 use crate::master::MasterMonitor;
 use curvine_config::JournalConf;
 use curvine_core_error::{err_box, err_ext};
-use curvine_error::FsResult;
+use curvine_error::{FsError, FsResult};
 use curvine_openraft::log::{LogStorage, RocksLogStorage};
 use curvine_openraft::openraft_core::entry::{EntryPayload, RaftEntry};
 use curvine_openraft::openraft_core::storage::{ApplyResponder, EntryResponder, RaftStateMachine};
@@ -53,6 +53,7 @@ struct ApplyOutput {
     snapshot: Option<StoredSnapshot>,
     op_id: u64,
     responders: Vec<Option<ApplyResponder<Config>>>,
+    error: Option<FsError>,
 }
 
 impl SmCore {
@@ -61,11 +62,12 @@ impl SmCore {
         entries: Vec<(Entry, Option<ApplyResponder<Config>>)>,
         mut applied: Option<LogId>,
         mut current_membership: StoredMembershipOf<Config>,
-    ) -> LabResult<ApplyOutput> {
+    ) -> FsResult<ApplyOutput> {
         let mut responders = Vec::with_capacity(entries.len());
         let mut membership = None;
-        let mut snapshot = None;
         let mut watermark = self.applier.get_applied()?;
+        let mut barrier = None;
+        let mut error: Option<FsError> = None;
         let batch_len = entries.len() as i64;
         let first_log = entries.first().map(|(entry, _)| entry.log_id());
         let first_index = first_log.map_or(0, |id| id.index as i64);
@@ -88,10 +90,14 @@ impl SmCore {
             let log_id = entry.log_id();
             if let Some(prev) = &applied {
                 if log_id.index != prev.index + 1 {
-                    return err_ext!(LabError::invalid(format!(
-                        "apply index {} is not the successor of applied index {}",
-                        log_id.index, prev.index
-                    )));
+                    error = Some(
+                        LabError::invalid(format!(
+                            "apply index {} is not the successor of applied index {}",
+                            log_id.index, prev.index
+                        ))
+                        .into(),
+                    );
+                    break;
                 }
             }
 
@@ -108,16 +114,21 @@ impl SmCore {
                     membership = Some(stored);
                 }
 
-                EntryPayload::Normal(command) => {
-                    let (next, dir) = self.apply_command(
-                        log_id,
-                        responder.is_some(),
-                        command.as_bytes(),
-                        watermark,
-                    )?;
-                    watermark = next;
-                    snapshot_dir = dir;
-                }
+                EntryPayload::Normal(command) => match self.apply_command(
+                    log_id,
+                    responder.is_some(),
+                    command.as_bytes(),
+                    watermark.clone(),
+                ) {
+                    Ok((next, dir)) => {
+                        watermark = next;
+                        snapshot_dir = dir;
+                    }
+                    Err(e) => {
+                        error = Some(e.into());
+                        break;
+                    }
+                },
             }
 
             crate::fault_point! {
@@ -130,34 +141,53 @@ impl SmCore {
                     "term" => log_id.leader_id.term as i64,
                 },
             }
-            self.applier.set_applied(watermark.clone())?;
+            if let Err(e) = self.applier.set_applied(watermark.clone()) {
+                error = Some(e.into());
+                break;
+            }
             applied.replace(log_id);
             responders.push(responder);
 
             if let Some(dir) = snapshot_dir {
-                snapshot = Some(
-                    JournalStateMachine::build_stored_snapshot_sync(
-                        self,
-                        applied,
-                        current_membership.clone(),
-                        Some(dir),
-                    )
-                    .map_err(LabError::other)?,
-                );
+                match self.applier.fsm_state_snapshot() {
+                    Ok(state) => {
+                        barrier = Some((dir, applied, current_membership.clone(), state));
+                    }
+                    Err(e) => {
+                        error = Some(e.into());
+                        break;
+                    }
+                }
             }
         }
 
-        let applied_index = applied.map_or(0, |id| id.index as i64);
-        let _ = applied_index;
-        crate::fault_point! {
-            sync,
-            name: "openraft.journal.apply.after_batch",
-            description: "After a committed journal batch is applied",
-            context: {
-                "node" => self.node_id as i64,
-                "index" => applied_index,
-                "entries" => batch_len,
-            },
+        let mut snapshot = None;
+        if error.is_none() {
+            let applied_index = applied.map_or(0, |id| id.index as i64);
+            let _ = applied_index;
+            crate::fault_point! {
+                sync,
+                name: "openraft.journal.apply.after_batch",
+                description: "After a committed journal batch is applied",
+                context: {
+                    "node" => self.node_id as i64,
+                    "index" => applied_index,
+                    "entries" => batch_len,
+                },
+            }
+
+            if let Some((dir, applied, membership, state)) = barrier {
+                match JournalStateMachine::build_stored_snapshot_sync(
+                    self,
+                    applied,
+                    membership,
+                    Some(dir),
+                    Some(state),
+                ) {
+                    Ok(stored) => snapshot = Some(stored),
+                    Err(e) => error = Some(e),
+                }
+            }
         }
 
         Ok(ApplyOutput {
@@ -166,6 +196,7 @@ impl SmCore {
             snapshot,
             op_id: watermark.op_id,
             responders,
+            error,
         })
     }
 
@@ -356,6 +387,7 @@ impl JournalStateMachine {
         applied: Option<LogId>,
         membership: StoredMembershipOf<Config>,
         checkpoint: Option<String>,
+        state: Option<FsmState>,
     ) -> FsResult<StoredSnapshot> {
         let snapshot_id = applied.map(|id| id.index).unwrap_or(0);
         crate::fault_point! {
@@ -374,7 +406,10 @@ impl JournalStateMachine {
         };
 
         let files_data = SnapshotFileList::scan(&dir)?;
-        let state = core.applier.fsm_state_snapshot()?;
+        let state = match state {
+            Some(state) => state,
+            None => core.applier.fsm_state_snapshot()?,
+        };
 
         info!(
             "journal snapshot created: node {}, index {}, dir {}, files {}, bytes {}",
@@ -416,7 +451,7 @@ impl JournalStateMachine {
         let membership = self.membership.clone();
 
         spawn_blocking(move || {
-            Self::build_stored_snapshot_sync(&core, applied, membership, None)
+            Self::build_stored_snapshot_sync(&core, applied, membership, None, None)
         })
         .await?
     }
@@ -689,12 +724,17 @@ impl JournalStateMachine {
         if let Some(membership) = output.membership {
             self.membership = membership;
         }
+        let mut snapshot_error = None;
         if let Some(snapshot) = output.snapshot {
-            self.save_snapshot(Some(snapshot)).await?;
-            // The barrier checkpoint is already stored; record it with the
-            // openraft engine so raft-log purge can advance. The leader reuses
-            // that stored snapshot, so the build writes nothing new.
-            self.request_snapshot();
+            match self.save_snapshot(Some(snapshot)).await {
+                Ok(_) => {
+                    // The barrier checkpoint is already stored; record it with the
+                    // openraft engine so raft-log purge can advance. The leader reuses
+                    // that stored snapshot, so the build writes nothing new.
+                    self.request_snapshot();
+                }
+                Err(e) => snapshot_error = Some(e),
+            }
         }
         let applied_op_id = output.op_id;
         let node_id = self.core.node_id;
@@ -716,6 +756,10 @@ impl JournalStateMachine {
             name: "openraft.journal.apply.after_ack",
             description: "After applied results were acknowledged to the submitter",
             context: {"node" => node_id as i64},
+        }
+
+        if let Some(error) = snapshot_error.or(output.error) {
+            return Err(error);
         }
 
         if self.raft_ready()
