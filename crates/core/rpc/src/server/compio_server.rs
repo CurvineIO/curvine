@@ -30,7 +30,7 @@ use super::compio_admission::ReadAdmission;
 use super::compio_dispatch::{CompioConnectionIo, CompioDispatch};
 use super::compio_frame::{CompioReadProgress, CompioRpcFrame, ReceiveTimeoutKind, SendProgress};
 use super::compio_shard::{shard_id, stopping, CompioShards, ShardsStopped};
-use super::compio_splice::{idle_bytes_per_shard, CompioSpliceResponse, SplicePool};
+use super::compio_splice::{idle_bytes_per_shard, CompioSpliceResponse, SplicePool, SpliceSent};
 use crate::handler::stream_handler::{dispatch, frame_size, limit_response};
 use crate::handler::MessageHandler;
 use crate::message::{Builder, Message};
@@ -214,7 +214,7 @@ async fn serve_requests<M: MessageHandler>(
 
         let protocol = request.protocol;
         let timer = StageTimer::start(metrics.map(|metrics| &metrics.handler));
-        let (reply, on_shard) = match handler.compio_handle(request, &io, &mut state).await {
+        let (reply, mut on_shard) = match handler.compio_handle(request, &io, &mut state).await {
             Ok(CompioDispatch::Forward(request)) => (
                 Reply::Message(forward(&rt, &handler, request).await?),
                 false,
@@ -239,25 +239,41 @@ async fn serve_requests<M: MessageHandler>(
 
         drop(timer);
 
-        let written = match reply {
-            Reply::Message(response) if response.not_empty() => {
-                let _timer = StageTimer::start(metrics.map(|metrics| &metrics.write));
-                let response = limit_response(response, settings.max_frame_size);
-                let progress = SendProgress::new();
-                let write = frame.write(&mut writer, response, &progress);
-                let write = async { write.await.0 };
-                let overdue = overdue_send(&progress, &io, settings);
-                write_unless(write, overdue, &socket).await
-            }
-            Reply::Message(_) => Ok(()),
+        let mut written = Ok(());
+        let message = match reply {
+            Reply::Message(response) => Some(response),
             Reply::Spliced(response) => {
                 let _timer = StageTimer::start(metrics.map(|metrics| &metrics.write));
                 let progress = SendProgress::new();
                 let send = response.send(socket.to_shared_fd(), &progress);
                 let overdue = overdue_send(&progress, &io, settings);
-                write_unless(send, overdue, &socket).await
+                match write_unless(send, overdue, &socket).await {
+                    Ok(SpliceSent::All) => None,
+                    // Found out only now, as a linked response reads its file
+                    // while it is sent. Answered as an error of the handler.
+                    Ok(SpliceSent::Nothing(error)) => {
+                        debug!("handler request {} error: {}", protocol.req_id, error);
+                        on_shard = false;
+                        handler.compio_abort_pending(&error, &mut state)?;
+                        let error = M::Error::from(error);
+                        Some(Builder::protocol(protocol).build().error_ext(&error))
+                    }
+                    Err(error) => {
+                        written = Err(error);
+                        None
+                    }
+                }
             }
         };
+        if let Some(response) = message.filter(Message::not_empty) {
+            let _timer = StageTimer::start(metrics.map(|metrics| &metrics.write));
+            let response = limit_response(response, settings.max_frame_size);
+            let progress = SendProgress::new();
+            let write = frame.write(&mut writer, response, &progress);
+            let write = async { write.await.0 };
+            let overdue = overdue_send(&progress, &io, settings);
+            written = write_unless(write, overdue, &socket).await;
+        }
         io.release_reads();
         if on_shard {
             handler.compio_complete(&written, &mut state)?;
@@ -286,11 +302,11 @@ async fn discard_input<R: AsyncRead>(reader: &mut R) {
 }
 
 /// Write a response, unless `overdue` resolves first.
-async fn write_unless(
-    write: impl Future<Output = IOResult<()>>,
+async fn write_unless<T>(
+    write: impl Future<Output = IOResult<T>>,
     overdue: impl Future<Output = IOError>,
     socket: &TcpStream,
-) -> IOResult<()> {
+) -> IOResult<T> {
     futures::pin_mut!(write, overdue);
     match select(write, overdue).await {
         Either::Left((written, _)) => written,
@@ -2137,6 +2153,40 @@ mod tests {
         assert_eq!(*probe.completed.lock().unwrap(), [true, false]);
         let pool = SplicePool::of_current_shard(2, 0, 0);
         assert_eq!(pool.idle_pipes(), 0, "a pipe with bytes left is discarded");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_linked_response_whose_file_cannot_be_read_becomes_an_error_response() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let (path, content) = spliced_file();
+        let probe = Arc::new(ShardProbe::default());
+        let file = path.clone();
+
+        let served = serve_spliced(&runtime, &probe, WAIT, move |mut client| {
+            attach_file(&mut client, &file);
+            // The file ends before the range does: at once, or halfway.
+            for (req_id, len) in [(2, 0), (3, SPLICE_LEN as u64 / 2)] {
+                let file = std::fs::OpenOptions::new().write(true).open(&file);
+                file.unwrap().set_len(len).unwrap();
+                let response = call(&mut client, &splice_with(LINK, req_id));
+                assert_eq!(response.req_id(), req_id);
+                let error = response.check_error_ext::<CommonErrorExt>().unwrap_err();
+                assert!(error.to_string().contains("Compio file read"), "{error}");
+            }
+            // The connection goes on, and serves the file once it is whole.
+            std::fs::write(&file, &content).unwrap();
+            let response = call(&mut client, &splice_with(LINK, 4));
+            assert_eq!(response.req_id(), 4);
+            assert_eq!(response.data.as_slice(), &content[1..]);
+        });
+
+        served.unwrap();
+        // Only for the attach and the last read.
+        assert_eq!(*probe.completed.lock().unwrap(), [true, true]);
+        assert_eq!(probe.aborted.lock().unwrap().len(), 2);
         std::fs::remove_file(path).unwrap();
     }
 
