@@ -30,6 +30,17 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 /// limit for a process without privileges.
 const MAX_PIPE_BYTES: usize = 1024 * 1024;
 
+/// Pipe capacity that the shards of a server keep idle, together and each. The
+/// kernel counts the capacity of a pipe, also of an empty one, against a limit
+/// of the user: 64MB by default, see `/proc/sys/fs/pipe-user-pages-soft`.
+const MAX_IDLE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_IDLE_BYTES_PER_SHARD: usize = 8 * 1024 * 1024;
+
+/// The pipe capacity that each of `shards` keeps idle.
+pub(super) fn idle_bytes_per_shard(shards: usize) -> usize {
+    (MAX_IDLE_BYTES / shards.max(1)).min(MAX_IDLE_BYTES_PER_SHARD)
+}
+
 /// The pipe capacity that holds `prefix_len` written bytes followed by `len`
 /// bytes of a file from `offset`, or `None` if it is over the limit.
 ///
@@ -98,21 +109,27 @@ impl Pipe {
 pub(super) struct SplicePool {
     slots: Arc<Semaphore>,
     idle: RefCell<Vec<Pipe>>,
+    max_idle_bytes: usize,
 }
 
 impl SplicePool {
-    pub(super) fn new(max_pipes: usize) -> Self {
+    pub(super) fn new(max_pipes: usize, max_idle_bytes: usize) -> Self {
         Self {
             slots: Arc::new(Semaphore::new(max_pipes)),
             idle: RefCell::default(),
+            max_idle_bytes,
         }
     }
 
     /// The pool of the calling shard thread. The first call on a thread sets
-    /// its size; a shard thread serves one server.
-    pub(super) fn of_current_shard(max_pipes: usize) -> Rc<Self> {
+    /// its limits; a shard thread serves one server.
+    pub(super) fn of_current_shard(max_pipes: usize, max_idle_bytes: usize) -> Rc<Self> {
         thread_local!(static SHARD: OnceCell<Rc<SplicePool>> = const { OnceCell::new() });
-        SHARD.with(|shard| shard.get_or_init(|| Rc::new(Self::new(max_pipes))).clone())
+        SHARD.with(|shard| {
+            shard
+                .get_or_init(|| Rc::new(Self::new(max_pipes, max_idle_bytes)))
+                .clone()
+        })
     }
 
     /// An empty pipe of at least `capacity` bytes. Waits while all are in use.
@@ -147,7 +164,7 @@ impl SplicePool {
         if let Err(error) = pipe.reserve(capacity) {
             debug!("no splice pipe of {capacity} bytes: {error}");
             // Still empty, and large enough for a smaller request.
-            self.idle.borrow_mut().push(pipe);
+            self.keep(pipe);
             return Ok(None);
         }
 
@@ -157,6 +174,17 @@ impl SplicePool {
             empty: true,
             _slot: slot,
         }))
+    }
+
+    /// Keep an empty pipe for a later response, or close it if enough are idle.
+    /// Pipes never shrink, so those of a burst would hold on to pipe memory and
+    /// descriptors for good.
+    fn keep(&self, pipe: Pipe) {
+        let mut idle = self.idle.borrow_mut();
+        let idle_bytes: usize = idle.iter().map(|pipe| pipe.capacity).sum();
+        if idle_bytes + pipe.capacity <= self.max_idle_bytes {
+            idle.push(pipe);
+        }
     }
 }
 
@@ -194,14 +222,17 @@ impl Drop for SpliceLease {
     fn drop(&mut self) {
         // A dirty pipe is closed, once no operation in the kernel holds it.
         if let Some(pipe) = self.pipe.take().filter(|_| self.empty) {
-            self.pool.idle.borrow_mut().push(pipe);
+            self.pool.keep(pipe);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{page_size, splice_capacity, SpliceLease, SplicePool, MAX_PIPE_BYTES};
+    use super::{
+        idle_bytes_per_shard, page_size, splice_capacity, SpliceLease, SplicePool,
+        MAX_IDLE_BYTES_PER_SHARD, MAX_PIPE_BYTES,
+    };
     use crate::server::compio_test_util::ring_runtime;
     use std::os::fd::AsRawFd;
     use std::rc::Rc;
@@ -235,7 +266,7 @@ mod tests {
         let Some(runtime) = ring_runtime() else {
             return;
         };
-        let pool = Rc::new(SplicePool::new(1));
+        let pool = Rc::new(SplicePool::new(1, MAX_IDLE_BYTES_PER_SHARD));
         let large = 64 * page_size() * 2;
 
         runtime.block_on(async {
@@ -267,7 +298,7 @@ mod tests {
         let Some(runtime) = ring_runtime() else {
             return;
         };
-        let pool = Rc::new(SplicePool::new(1));
+        let pool = Rc::new(SplicePool::new(1, MAX_IDLE_BYTES_PER_SHARD));
 
         runtime.block_on(async {
             // A new pipe is kept as well.
@@ -285,7 +316,7 @@ mod tests {
         let Some(runtime) = ring_runtime() else {
             return;
         };
-        let pool = Rc::new(SplicePool::new(2));
+        let pool = Rc::new(SplicePool::new(2, MAX_IDLE_BYTES_PER_SHARD));
         let large = 64 * page_size() * 2;
 
         runtime.block_on(async {
@@ -307,5 +338,42 @@ mod tests {
                 assert_eq!(descriptor(&other), big_fd);
             }
         });
+    }
+
+    #[test]
+    fn idle_pipes_are_limited_by_their_total_capacity() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let large = 64 * page_size() * 2;
+        let pool = Rc::new(SplicePool::new(4, 2 * large));
+
+        runtime.block_on(async {
+            // The pipes in use are not limited.
+            let mut burst = Vec::new();
+            for _ in 0..4 {
+                burst.push(pool.acquire(large).await.unwrap().unwrap());
+            }
+            drop(burst);
+            assert_eq!(pool.idle.borrow().len(), 2);
+
+            // All of them can be lent again.
+            let mut burst = Vec::new();
+            for _ in 0..4 {
+                burst.push(pool.acquire(1).await.unwrap().unwrap());
+            }
+            assert!(pool.idle.borrow().is_empty());
+            drop(burst);
+            // Two large pipes and two new ones, which are smaller.
+            let idle: usize = pool.idle.borrow().iter().map(|pipe| pipe.capacity).sum();
+            assert!(idle <= 2 * large, "{idle}");
+        });
+    }
+
+    #[test]
+    fn the_shards_share_the_idle_pipe_capacity() {
+        const MB: usize = 1024 * 1024;
+        let limits = [1, 4, 8, 16].map(idle_bytes_per_shard);
+        assert_eq!(limits, [8 * MB, 8 * MB, 4 * MB, 2 * MB]);
     }
 }
