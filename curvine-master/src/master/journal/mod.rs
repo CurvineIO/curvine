@@ -47,3 +47,4 @@ mod journal_entry_compat_test;
 #[cfg(test)]
 #[path = "tests/journal_entry_proto_test.rs"]
 mod journal_entry_proto_test;
+pub mod openraft;
