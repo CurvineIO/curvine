@@ -143,11 +143,12 @@ impl FsReaderParallel {
     }
 
     pub async fn read(&mut self) -> FsResult<FileChunk> {
-        match self.cur_idx {
+        let idx = match self.cur_idx {
             None => {
                 // To read the first slice, you need to seek to start position.
                 let idx = *self.cur_idx.insert(0);
                 self.seek_slice(idx, self.alloc_slices[idx].start).await?;
+                idx
             }
 
             Some(idx) if self.inner.pos() >= self.alloc_slices[idx].end => {
@@ -158,14 +159,19 @@ impl FsReaderParallel {
                 } else {
                     let idx = *self.cur_idx.insert(next_idx);
                     self.seek_slice(idx, self.alloc_slices[idx].start).await?;
+                    idx
                 }
             }
 
-            _ => (),
-        }
+            Some(idx) => idx,
+        };
 
         let pos = self.inner.pos();
-        let bytes = self.inner.read().await?;
+        let mut bytes = self.inner.read().await?;
+        let slice_remaining = (self.alloc_slices[idx].end - pos).max(0) as usize;
+        if bytes.len() > slice_remaining {
+            bytes = bytes.split_to(slice_remaining);
+        }
         let chunk = FileChunk::new(pos, bytes);
 
         Ok(chunk)
@@ -239,5 +245,96 @@ mod tests {
         // test with total_size = 0
         let empty = FsReaderParallel::split(0, 300, 3);
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn test_read_clamps_chunks_to_slice_end() {
+        use curvine_config::ClusterConf;
+        use curvine_model::{
+            ExtendedBlock, FileAllocOpts, FileStatus, FileType, LocatedBlock, StorageType,
+        };
+        use curvine_runtime::runtime::RpcRuntime;
+
+        let block_len = 100 * 1024;
+        let block_count = 5;
+        let total_size = block_len * block_count;
+
+        let mut conf = ClusterConf::default();
+        conf.client.read_chunk_size_str = "128KB".to_string();
+        conf.client.read_slice_size_str = "256KB".to_string();
+        conf.client.read_parallel = 2;
+        conf.client.init().unwrap();
+
+        let blocks = (1..=block_count)
+            .map(|id| {
+                let mut block =
+                    ExtendedBlock::new(id, block_len, StorageType::Disk, FileType::File);
+                block.alloc_opts = Some(FileAllocOpts::with_truncate(block_len));
+                LocatedBlock::new(block, vec![])
+            })
+            .collect();
+        let file_blocks = FileBlocks::new(
+            FileStatus {
+                id: 1,
+                len: total_size,
+                is_complete: true,
+                ..Default::default()
+            },
+            blocks,
+        );
+
+        let fs_context = Arc::new(FsContext::new(conf).unwrap());
+        let rt = fs_context.clone_runtime();
+        let path = Path::from_str("/non-aligned-blocks").unwrap();
+        let read_end = Arc::new(AtomicI64::new(total_size));
+
+        let mut readers = FsReaderParallel::create_all(
+            path,
+            fs_context,
+            file_blocks,
+            2,
+            256 * 1024,
+            128 * 1024,
+            read_end,
+        )
+        .unwrap();
+        assert_eq!(readers.len(), 2);
+
+        rt.block_on(async {
+            let mut lane0_bytes = 0i64;
+            let mut expected_off = 0i64;
+            loop {
+                let chunk = readers[0].read().await.unwrap();
+                if chunk.is_empty() {
+                    break;
+                }
+                assert_eq!(chunk.off, expected_off);
+                let chunk_end = chunk.off + chunk.len() as i64;
+                assert!(
+                    chunk_end <= 256 * 1024,
+                    "lane 0 read past slice end: chunk [{}, {}) exceeds 262144",
+                    chunk.off,
+                    chunk_end
+                );
+                expected_off = chunk_end;
+                lane0_bytes += chunk.len() as i64;
+            }
+            assert_eq!(lane0_bytes, 256 * 1024);
+
+            let mut lane1_bytes = 0i64;
+            let mut expected_off = 256 * 1024;
+            loop {
+                let chunk = readers[1].read().await.unwrap();
+                if chunk.is_empty() {
+                    break;
+                }
+                assert_eq!(chunk.off, expected_off);
+                let chunk_end = chunk.off + chunk.len() as i64;
+                assert!(chunk_end <= total_size);
+                expected_off = chunk_end;
+                lane1_bytes += chunk.len() as i64;
+            }
+            assert_eq!(lane1_bytes, total_size - 256 * 1024);
+        });
     }
 }

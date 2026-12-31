@@ -22,7 +22,6 @@ use curvine_rpc::{
     handler::{HandlerService, MessageHandler},
     message::{Builder, RequestStatus, FOLLOWER_READ_SEQ_ID, WORKER_MIRROR_SEQ_ID},
 };
-use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use prost::Message as ProtoMessage;
 use std::{
     fmt::Debug,
@@ -43,7 +42,6 @@ use tonic::{Request, Response, Status};
 /// Typed gRPC front end for the existing master dispatch and leadership gate.
 pub(crate) struct MasterGrpcHandler {
     service: Arc<MasterService>,
-    rt: Arc<Runtime>,
     tracker: RequestTracker,
 }
 
@@ -176,16 +174,8 @@ impl AsyncWrite for TrackedStream {
 }
 
 impl MasterGrpcHandler {
-    pub(crate) fn new(
-        service: Arc<MasterService>,
-        rt: Arc<Runtime>,
-        tracker: RequestTracker,
-    ) -> Self {
-        Self {
-            service,
-            rt,
-            tracker,
-        }
+    pub(crate) fn new(service: Arc<MasterService>, tracker: RequestTracker) -> Self {
+        Self { service, tracker }
     }
 
     // Tonic inserts the connection info for both plaintext and TLS. Unit
@@ -254,30 +244,15 @@ impl MasterGrpcHandler {
             .acquire_owned()
             .await
             .map_err(|_| Status::unavailable("master RPC limiter closed"))?;
-        let response = if handler.is_sync(&message) {
-            let rt = handler.get_rt(&message).unwrap_or(&self.rt);
-            let handler = handler.clone();
-            rt.spawn_blocking(move || {
-                let _guard = guard;
-                let _permit = permit;
-                handler.handle(&message)
-            })
+        // Poll the shared master future directly so a cancelled stream drops
+        // any pending journal wait and completes its retry owner as failed.
+        // The blocking task keeps a tracker reference and the admission permit
+        // even on cancellation. Only the tracker spans journal confirmation.
+        let guard = Arc::new(guard);
+        let response = handler
+            .async_handle_with_guard(message, (permit, guard.clone()))
             .await
-            .map_err(|e| Status::internal(format!("master handler failed: {e}")))?
-        } else {
-            // Keep tracking the handler after the RPC future is cancelled. Async
-            // handlers can dispatch work to the control executor that must finish
-            // before the master tears down its state.
-            self.rt
-                .spawn(async move {
-                    let _guard = guard;
-                    let _permit = permit;
-                    handler.async_handle(message).await
-                })
-                .await
-                .map_err(|e| Status::internal(format!("master handler failed: {e}")))?
-        }
-        .map_err(|e| curvine_error::grpc::to_status(&e))?;
+            .map_err(|e| curvine_error::grpc::to_status(&e))?;
         response
             .check_error_ext::<FsError>()
             .map_err(|e| curvine_error::grpc::to_status(&e))?;
@@ -570,14 +545,6 @@ impl GrpcService for MasterGrpcHandler {
         request: Request<ReportBlockReplicationRequest>,
     ) -> Result<Response<ReportBlockReplicationResponse>, Status> {
         self.dispatch(RpcCode::ReportBlockReplicationResult, request)
-            .await
-    }
-
-    async fn get_cv_metadata_snapshot_page(
-        &self,
-        request: Request<GetCvMetadataSnapshotPageRequest>,
-    ) -> Result<Response<GetCvMetadataSnapshotPageResponse>, Status> {
-        self.dispatch(RpcCode::GetCvMetadataSnapshotPage, request)
             .await
     }
 }

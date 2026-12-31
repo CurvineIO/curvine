@@ -48,21 +48,17 @@ impl MockDomain {
         let id = next_region_id();
         let ptr = buffer.as_mut_ptr();
         let len = buffer.len();
+        let region = MemoryRegion::new(id, ptr as u64, len, id)?;
         let backing = Arc::new(RegionBacking::new(ptr, len, access));
         lock(&self.shared.regions).insert(id, backing);
-        Ok(MemoryRegion {
-            id,
-            addr: ptr as u64,
-            len,
-            key: id,
-        })
+        Ok(region)
     }
 
     pub fn deregister(&self, region: &MemoryRegion) -> RdmaResult<()> {
         let backing = lock(&self.shared.regions)
-            .remove(&region.id)
+            .remove(&region.id())
             .ok_or_else(|| {
-                RdmaError::InvalidConfig(format!("region {} is not registered", region.id))
+                RdmaError::InvalidConfig(format!("region {} is not registered", region.id()))
             })?;
         backing.close();
         Ok(())

@@ -65,7 +65,6 @@ service MasterService {
   rpc WorkerHeartbeat(WorkerHeartbeatRequest) returns (WorkerHeartbeatResponse);
   rpc WorkerBlockReport(BlockReportListRequest) returns (BlockReportListResponse);
   rpc ReportBlockReplicationResult(ReportBlockReplicationRequest) returns (ReportBlockReplicationResponse);
-  rpc GetCvMetadataSnapshotPage(GetCvMetadataSnapshotPageRequest) returns (GetCvMetadataSnapshotPageResponse);
 }
 
 service WorkerControlService {

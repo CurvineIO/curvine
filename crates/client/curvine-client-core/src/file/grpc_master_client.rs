@@ -388,10 +388,6 @@ impl GrpcMasterClient {
                 report_block_replication_result,
                 ReportBlockReplicationRequest
             ),
-            RpcCode::GetCvMetadataSnapshotPage => call!(
-                get_cv_metadata_snapshot_page,
-                GetCvMetadataSnapshotPageRequest
-            ),
             _ => Err(Status::unimplemented("unsupported master RPC")),
         }
     }

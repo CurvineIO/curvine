@@ -908,18 +908,6 @@ impl FsClient {
         Ok(ProtoUtils::file_block_details_from_pb(response))
     }
 
-    pub async fn get_cv_metadata_snapshot_page(
-        &self,
-        page_token: Option<String>,
-        page_size: Option<u32>,
-    ) -> FsResult<GetCvMetadataSnapshotPageResponse> {
-        let header = GetCvMetadataSnapshotPageRequest {
-            page_token,
-            page_size,
-        };
-        self.rpc(RpcCode::GetCvMetadataSnapshotPage, header).await
-    }
-
     pub async fn get_filesystem_info(&self) -> FsResult<FilesystemInfo> {
         // Attach this client's component_info only on the first
         // GetFilesystemInfo per session (the handshake). GetFilesystemInfo
@@ -2070,12 +2058,6 @@ mod tests {
             ReportBlockReplicationResult,
             ReportBlockReplicationRequest,
             ReportBlockReplicationResponse
-        ),
-        (
-            get_cv_metadata_snapshot_page,
-            GetCvMetadataSnapshotPage,
-            GetCvMetadataSnapshotPageRequest,
-            GetCvMetadataSnapshotPageResponse
         ),
     );
 

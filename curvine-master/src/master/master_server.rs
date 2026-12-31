@@ -25,7 +25,7 @@ use curvine_raft::raft::storage::RocksLogStorage;
 use curvine_rpc::handler::{HandlerService, LimitConf};
 use curvine_rpc::server::{RpcServer, ServerMonitor, ServerStateListener};
 use curvine_runtime::common::{LocalTime, Logger};
-use curvine_runtime::runtime::{AsyncRuntime, GroupExecutor, RpcRuntime, Runtime};
+use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime, Runtime};
 use curvine_web::server::{WebHandlerService, WebServer};
 use log::{error, info, warn};
 
@@ -48,7 +48,6 @@ pub struct MasterService {
     mount_manager: Arc<MountManager>,
     rt: Arc<Runtime>,
     actor_rt: Arc<Runtime>,
-    control_rpc_executor: Arc<GroupExecutor>,
     replication_manager: Arc<MasterReplicationManager>,
     limit: LimitConf,
     metrics: &'static MasterMetrics,
@@ -77,7 +76,6 @@ impl MasterService {
             1,
             conf.master.actor_threads,
         ));
-        let control_rpc_executor = Arc::new(GroupExecutor::new("master-control-rpc", 2, 1024));
         let limit = LimitConf::new(conf.master.conn_limit, conf.master.global_limit);
         let compatibility = Arc::new(MasterCompatibility::new(&conf));
         Self {
@@ -87,7 +85,6 @@ impl MasterService {
             mount_manager,
             rt,
             actor_rt,
-            control_rpc_executor,
             replication_manager,
             limit,
             metrics,
@@ -125,11 +122,10 @@ impl MasterService {
             self.retry_cache.clone(),
             client_state,
             self.mount_manager.clone(),
-            self.control_rpc_executor.clone(),
             self.replication_manager.clone(),
             self.actor_rt.clone(),
             self.metrics,
-            false,
+            Some(self.rt.clone()),
             self.compatibility.clone(),
         )
         .with_embedded_transfer(self.embedded_transfer.clone())
@@ -150,11 +146,10 @@ impl HandlerService for MasterService {
             self.retry_cache.clone(),
             client_state,
             self.mount_manager.clone(),
-            self.control_rpc_executor.clone(),
             self.replication_manager.clone(),
             self.actor_rt.clone(),
             self.metrics,
-            true,
+            None,
             self.compatibility.clone(),
         )
         .with_embedded_transfer(self.embedded_transfer.clone())
@@ -396,7 +391,7 @@ impl Master {
                 None
             };
             let service = Arc::new(service);
-            let handler = Arc::new(MasterGrpcHandler::new(service.clone(), rt, tracker.clone()));
+            let handler = Arc::new(MasterGrpcHandler::new(service.clone(), tracker.clone()));
             let transfer_service = embedded.as_ref().map(|_| {
                 TransferServiceServer::from_arc(handler.clone())
                     .max_decoding_message_size(curvine_rpc::grpc::MAX_MESSAGE_BYTES)
