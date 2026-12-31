@@ -81,7 +81,7 @@ impl JournalLoader {
         cluster_conf: &ClusterConf,
     ) -> CommonResult<Self> {
         let rt = conf.create_runtime();
-        let journal_writer = Arc::new(JournalWriter::new(conf)?);
+        let journal_writer = Arc::new(JournalWriter::new(conf, rt.clone())?);
         let log_store = RocksLogStorage::from_conf(conf, false);
         Self::build(
             rt,

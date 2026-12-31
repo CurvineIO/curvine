@@ -1343,20 +1343,18 @@ impl InodeStore {
         Ok(hash)
     }
 
-    // Create a checkpoint and record its flush and total duration, also when it fails.
+    // Create a checkpoint and record its total duration, also when it fails.
     // The inode id allocator high-water mark is persisted alongside the tree (#2064):
     // create_tree rebuilds `last_inode_id` as the max *live* inode id, so without
     // this key the allocator regresses after TTL-heavy churn and reuses ids.
     pub fn create_checkpoint(&self, id: u64, last_inode_id: i64) -> CommonResult<String> {
         let spend = TimeSpent::new();
-        let flushed = self
+        let result = self
             .save_last_inode_id(last_inode_id)
-            .and_then(|_| self.store.db.flush(true));
-        let flush_ms = spend.used_ms();
-        let result = flushed.and_then(|_| self.store.db.create_flushed_checkpoint(id));
+            .and_then(|_| self.store.db.create_checkpoint(id));
 
         if let Ok(metrics) = Master::get_metrics() {
-            metrics.record_checkpoint(flush_ms, spend.used_ms(), result.is_ok());
+            metrics.record_checkpoint(spend.used_ms(), result.is_ok());
         }
         result
     }
@@ -1605,10 +1603,6 @@ mod tests {
             metrics.checkpoint_count.get() > count,
             "every checkpoint must be counted"
         );
-        // `record_checkpoint` adds to the total before the flush time, so reading
-        // the flush time first keeps `total >= flush` under concurrent updates.
-        let flush_time = metrics.checkpoint_flush_time.get();
-        assert!(metrics.checkpoint_time.get() >= flush_time);
 
         Ok(())
     }

@@ -21,8 +21,9 @@ use curvine_runtime::common::LocalTime;
 /// entries: a request fires once the applied op-id has advanced more than
 /// `snapshot_entries` past the last snapshot, and `snapshot_min_interval`
 /// freezes requests after each one. There is no wall-clock trigger; a follower
-/// reports the snapshot to the leader, and an explicitly enabled leader uses
-/// its writer-initiated SnapshotEntry.
+/// reports the snapshot to the leader. A leader uses its writer-initiated
+/// SnapshotEntry when `leader_create_snapshot` is enabled (the default on
+/// openraft).
 pub(crate) struct SnapshotPolicy {
     snapshot_entries: u64,
     min_interval_ms: u64,

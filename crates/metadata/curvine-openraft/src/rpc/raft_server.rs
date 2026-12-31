@@ -94,7 +94,6 @@ impl<SM: SnapshotReportHandler> HandlerService for RaftService<SM> {
             conf: self.conf.clone(),
             download_handler: Arc::new(Mutex::new(SnapshotDownloadHandler::new(
                 self.conf.snapshot_read_chunk_size,
-                self.conf.db_conf().checkpoint_dir,
             ))),
         }
     }

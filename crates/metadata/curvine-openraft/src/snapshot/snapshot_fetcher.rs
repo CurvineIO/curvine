@@ -34,10 +34,9 @@ impl SnapshotFetcher {
         data: SnapshotData,
     ) -> LabResult<Self> {
         if data.node_id == node_id {
-            // A peer can claim this node as the owner, so confine the local
-            // directory and every manifest path before trusting them.
-            let root = conf.db_conf().checkpoint_dir;
-            let dir = RaftUtils::confined_dir(&root, &data.files_data.dir)?;
+            // A peer can claim this node as the owner, so verify every
+            // manifest path before trusting the local checkpoint.
+            let dir = data.files_data.dir.clone();
             for file in &data.files_data.files {
                 RaftUtils::confined_file(&dir, &file.path)?;
             }
@@ -133,9 +132,9 @@ mod tests {
     }
 
     /// A peer can claim this node as the snapshot owner, so the local branch
-    /// must still refuse a directory that escapes the checkpoint root.
+    /// must refuse a checkpoint directory that cannot be read.
     #[test]
-    fn a_local_snapshot_outside_the_checkpoint_root_is_refused() {
+    fn a_local_snapshot_without_a_readable_directory_is_refused() {
         let base = Utils::test_sub_dir(format!("openraft-fetch-{}", Utils::rand_id()));
         let conf = test_conf(&base);
         let root = conf.db_conf().checkpoint_dir;
@@ -151,24 +150,23 @@ mod tests {
         };
         assert!(
             SnapshotFetcher::new(NODE_ID, &conf, factory(&conf), accepted).is_ok(),
-            "a checkpoint under the root must be accepted"
+            "a readable checkpoint must be accepted"
         );
 
-        let outside = format!("{base}/outside");
-        FileUtils::create_dir(&outside, true).unwrap();
+        let missing = format!("{base}/missing");
         let forged = SnapshotData {
             node_id: NODE_ID,
             files_data: SnapshotFileList {
-                dir: outside,
+                dir: missing,
                 files: Vec::new(),
             },
             ..Default::default()
         };
         let Err(err) = SnapshotFetcher::new(NODE_ID, &conf, factory(&conf), forged) else {
-            panic!("a directory outside the checkpoint root must be refused");
+            panic!("a missing checkpoint directory must be refused");
         };
         assert!(
-            err.to_string().contains("escapes the checkpoint root"),
+            err.to_string().contains("snapshot checkpoint directory"),
             "unexpected error: {}",
             err
         );

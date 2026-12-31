@@ -30,7 +30,6 @@ use curvine_openraft::openraft_core::type_config::alias::{
 use curvine_openraft::openraft_core::vote::RaftLeaderId;
 use curvine_openraft::openraft_core::OptionalSend;
 use curvine_openraft::rpc::RaftClientFactory;
-use curvine_openraft::snapshot::SnapshotDirManager;
 use curvine_openraft::state_machine::SnapshotBuilder;
 use curvine_openraft::{
     Config, Entry, IoResult, LabError, LabResponse, LabResult, LogId, RaftNode, SnapshotData,
@@ -53,24 +52,28 @@ struct ApplyOutput {
     membership: Option<StoredMembershipOf<Config>>,
     snapshot_dir: Option<String>,
     op_id: u64,
-    responders: Vec<Option<ApplyResponder<Config>>>,
 }
 
 impl SmCore {
-    fn apply_entries(
+    fn apply_entry(
         &self,
-        entries: Vec<(Entry, Option<ApplyResponder<Config>>)>,
+        entry: Entry,
+        has_responder: bool,
         mut applied: Option<LogId>,
     ) -> LabResult<ApplyOutput> {
-        let mut responders = Vec::with_capacity(entries.len());
-        let mut membership = None;
-        let mut snapshot_dir = None;
+        let log_id = entry.log_id();
+        if let Some(prev) = &applied {
+            if log_id.index != prev.index + 1 {
+                return err_ext!(LabError::invalid(format!(
+                    "apply index {} is not the successor of applied index {}",
+                    log_id.index, prev.index
+                )));
+            }
+        }
+
         let mut watermark = self.applier.get_applied()?;
-        let batch_len = entries.len() as i64;
-        let first_log = entries.first().map(|(entry, _)| entry.log_id());
-        let first_index = first_log.map_or(0, |id| id.index as i64);
-        let first_term = first_log.map_or(0, |id| id.leader_id.term as i64);
-        let _ = (batch_len, first_index, first_term);
+        watermark.term = log_id.leader_id.term;
+        watermark.index = log_id.index;
 
         crate::fault_point! {
             sync,
@@ -78,75 +81,57 @@ impl SmCore {
             description: "Before a committed journal batch is applied",
             context: {
                 "node" => self.node_id as i64,
-                "index" => first_index,
-                "term" => first_term,
-                "entries" => batch_len,
+                "index" => log_id.index as i64,
+                "term" => log_id.leader_id.term as i64,
+                "entries" => 1i64,
             },
         }
 
-        for (entry, responder) in entries {
-            let log_id = entry.log_id();
-            if let Some(prev) = &applied {
-                if log_id.index != prev.index + 1 {
-                    return err_ext!(LabError::invalid(format!(
-                        "apply index {} is not the successor of applied index {}",
-                        log_id.index, prev.index
-                    )));
-                }
+        let mut membership = None;
+        let mut snapshot_dir = None;
+        match &entry.payload {
+            EntryPayload::Blank => {}
+
+            EntryPayload::Membership(next) => {
+                membership = Some(StoredMembershipOf::<Config>::new(
+                    Some(log_id),
+                    next.clone(),
+                ));
             }
 
-            watermark.term = log_id.leader_id.term;
-            watermark.index = log_id.index;
-
-            match &entry.payload {
-                EntryPayload::Blank => {}
-
-                EntryPayload::Membership(next) => {
-                    membership.replace(StoredMembershipOf::<Config>::new(
-                        Some(log_id),
-                        next.clone(),
-                    ));
-                }
-
-                EntryPayload::Normal(command) => {
-                    let (next, dir) = self.apply_command(
-                        log_id,
-                        responder.is_some(),
-                        command.as_bytes(),
-                        watermark,
-                    )?;
-                    watermark = next;
-                    if let Some(dir) = dir {
-                        snapshot_dir = Some(dir);
-                    }
-                }
+            EntryPayload::Normal(command) => {
+                let (next, dir) = self.apply_command(
+                    log_id,
+                    has_responder,
+                    command.as_bytes(),
+                    watermark,
+                )?;
+                watermark = next;
+                snapshot_dir = dir;
             }
-
-            crate::fault_point! {
-                sync,
-                name: "openraft.journal.apply.before_watermark",
-                description: "Before the applied watermark advances past an entry",
-                context: {
-                    "node" => self.node_id as i64,
-                    "index" => log_id.index as i64,
-                    "term" => log_id.leader_id.term as i64,
-                },
-            }
-            self.applier.set_applied(watermark.clone())?;
-            applied.replace(log_id);
-            responders.push(responder);
         }
 
-        let applied_index = applied.map_or(0, |id| id.index as i64);
-        let _ = applied_index;
+        crate::fault_point! {
+            sync,
+            name: "openraft.journal.apply.before_watermark",
+            description: "Before the applied watermark advances past an entry",
+            context: {
+                "node" => self.node_id as i64,
+                "index" => log_id.index as i64,
+                "term" => log_id.leader_id.term as i64,
+            },
+        }
+        self.applier.set_applied(watermark.clone())?;
+        applied.replace(log_id);
+
         crate::fault_point! {
             sync,
             name: "openraft.journal.apply.after_batch",
             description: "After a committed journal batch is applied",
             context: {
                 "node" => self.node_id as i64,
-                "index" => applied_index,
-                "entries" => batch_len,
+                "index" => log_id.index as i64,
+                "entries" => 1i64,
             },
         }
 
@@ -155,7 +140,6 @@ impl SmCore {
             membership,
             snapshot_dir,
             op_id: watermark.op_id,
-            responders,
         })
     }
 
@@ -203,6 +187,12 @@ impl SmCore {
                 if e.node_id == self.node_id {
                     if seq + 1 != batch_len {
                         return err_ext!(LabError::other("snapshot should be the last entry"));
+                    }
+                    if let Err(e) = self.applier.advance_op_ids(op) {
+                        return err_ext!(LabError::other(format!(
+                            "failed to reserve snapshot op id: {}",
+                            e
+                        )));
                     }
                     snapshot_dir = Some(e.dir.clone());
                     continue;
@@ -261,7 +251,6 @@ pub(crate) type RaftSlot = Arc<OnceLock<Weak<RaftNode<RocksLogStorage, JournalSt
 pub struct JournalStateMachine {
     core: Arc<SmCore>,
     log_storage: RocksLogStorage,
-    snapshot_dirs: SnapshotDirManager,
     applied: Option<LogId>,
     membership: StoredMembershipOf<Config>,
     snapshot_policy: SnapshotPolicy,
@@ -292,7 +281,6 @@ impl JournalStateMachine {
                 ignore_reply_error: conf.ignore_reply_error,
             }),
             log_storage,
-            snapshot_dirs: SnapshotDirManager::new(),
             applied: None,
             membership: StoredMembershipOf::<Config>::default(),
             snapshot_policy: SnapshotPolicy::new(conf),
@@ -310,10 +298,6 @@ impl JournalStateMachine {
     // raft slot; snapshot policy and reports only run once the slot exists.
     fn raft_ready(&self) -> bool {
         self.raft.get().is_some()
-    }
-
-    pub(crate) fn snapshot_dirs(&self) -> SnapshotDirManager {
-        self.snapshot_dirs.clone()
     }
 
     fn applied_index(log_id: Option<LogId>, op_id: u64) -> AppliedIndex {
@@ -452,10 +436,6 @@ impl JournalStateMachine {
     async fn save_snapshot(&mut self, checkpoint: Option<String>) -> FsResult<StoredSnapshot> {
         let creation = checkpoint.is_none();
         let stored = self.build_stored_snapshot(checkpoint).await?;
-        let dir = stored.data_dir().to_string();
-        if !self.snapshot_dirs.keep(&dir) {
-            return err_box!("snapshot directory is being deleted: {}", dir);
-        }
         let op_id = stored.data.op_id;
         let node_id = self.core.node_id;
         let snapshot_id = stored.index();
@@ -472,7 +452,7 @@ impl JournalStateMachine {
                 return_error: |fault| async move { Err(curvine_error::FsError::common(fault.message)) },
             }
         }
-        let previous = self.log_storage.save_snapshot(stored.clone()).await?;
+        self.log_storage.save_snapshot(stored.clone()).await?;
         if creation {
             crate::fault_point! {
                 async,
@@ -485,35 +465,15 @@ impl JournalStateMachine {
             }
         }
         self.snapshot_policy.anchor(op_id);
-        let reported = if self.raft_ready() && !self.monitor.is_leader() {
-            self.report_snapshot(&stored).await
-        } else {
-            true
-        };
-        if reported {
-            self.retire_previous_snapshot(previous, &dir);
+        if self.raft_ready() && !self.monitor.is_leader() {
+            let _ = self.report_snapshot(&stored).await;
         }
-        self.snapshot_dirs.schedule_sweep();
         Ok(stored)
-    }
-
-    fn retire_previous_snapshot(&self, previous: Option<StoredSnapshot>, dir: &str) {
-        let Some(previous) = previous else {
-            return;
-        };
-        if previous.data.node_id != self.core.node_id {
-            return;
-        }
-        let old_dir = previous.data_dir().to_string();
-        if old_dir.is_empty() || old_dir == dir {
-            return;
-        }
-        self.snapshot_dirs.retire(old_dir);
     }
 
     async fn create_snapshot_builder(&mut self, force: bool) -> Option<SnapshotBuilder> {
         if self.monitor.is_leader() {
-            return self.reuse_snapshot_builder().await;
+            return self.reuse_snapshot_builder(force).await;
         }
 
         if !force {
@@ -541,13 +501,20 @@ impl JournalStateMachine {
         SnapshotBuilder::new(prepared)
     }
 
-    async fn reuse_snapshot_builder(&mut self) -> Option<SnapshotBuilder> {
+    async fn reuse_snapshot_builder(&mut self, force: bool) -> Option<SnapshotBuilder> {
         match self.log_storage.read_snapshot().await {
             Ok(Some(stored)) => Some(SnapshotBuilder::new(Ok(stored))),
-            Ok(None) => None,
+            Ok(None) if !force => None,
+            Ok(None) => Some(SnapshotBuilder::new(Err(LabError::other(
+                "leader has no stored barrier snapshot",
+            )))),
             Err(e) => {
                 warn!("cannot inspect the stored snapshot: {}", e);
-                None
+                if force {
+                    Some(SnapshotBuilder::new(Err(LabError::other(e))))
+                } else {
+                    None
+                }
             }
         }
     }
@@ -559,9 +526,6 @@ impl JournalStateMachine {
     ) -> FsResult<()> {
         snapshot.files_data.check_ready()?;
         let dir = snapshot.files_data.dir.clone();
-        if !self.snapshot_dirs.keep(&dir) {
-            return err_box!("snapshot directory is being deleted: {}", dir);
-        }
 
         let applied = meta.last_log_id;
         let op_id = snapshot.op_id;
@@ -605,8 +569,7 @@ impl JournalStateMachine {
             },
             return_error: |fault| async move { Err(curvine_error::FsError::common(fault.message)) },
         }
-        let previous = self
-            .log_storage
+        self.log_storage
             .save_snapshot(StoredSnapshot {
                 meta: meta.clone(),
                 data: snapshot,
@@ -621,8 +584,6 @@ impl JournalStateMachine {
                 "snapshot_id" => snapshot_id_i64,
             },
         }
-        self.retire_previous_snapshot(previous, &dir);
-        self.snapshot_dirs.schedule_sweep();
 
         let state = FsmState {
             applied: Self::applied_index(applied, op_id),
@@ -653,52 +614,57 @@ impl JournalStateMachine {
         Ok(())
     }
 
-    async fn apply_batch(
+    async fn apply_entries(
         &mut self,
         batch: Vec<(Entry, Option<ApplyResponder<Config>>)>,
     ) -> FsResult<()> {
-        if batch.is_empty() {
-            return Ok(());
-        }
-
-        let core = self.core.clone();
-        let applied = self.applied;
-        let output = spawn_blocking(move || core.apply_entries(batch, applied)).await??;
-
-        self.applied = output.applied;
-        if let Some(id) = output.applied {
-            self.monitor.set_applied_term(id.leader_id.term);
-        }
-        if let Some(membership) = output.membership {
-            self.membership = membership;
-        }
-        if let Some(dir) = output.snapshot_dir {
-            self.save_snapshot(Some(dir)).await?;
-            // The barrier checkpoint is already stored; record it with the
-            // openraft engine so raft-log purge can advance. The leader reuses
-            // that stored snapshot, so the build writes nothing new.
-            self.request_snapshot();
-        }
-        let applied_op_id = output.op_id;
         let node_id = self.core.node_id;
         let _ = node_id;
-        crate::fault_point! {
-            async,
-            name: "openraft.journal.apply.before_ack",
-            description: "Before applied results are acknowledged to the submitter",
-            context: {"node" => node_id as i64},
-        }
+        let mut applied_op_id = 0;
 
-        // The effect is published before the client is told it happened.
-        for responder in output.responders.into_iter().flatten() {
-            responder.send(LabResponse::Applied);
-        }
+        for (entry, responder) in batch {
+            let core = self.core.clone();
+            let applied = self.applied;
+            let has_responder = responder.is_some();
+            let output = spawn_blocking(move || {
+                core.apply_entry(entry, has_responder, applied)
+            })
+            .await??;
 
-        crate::fault_point! {
-            async,
-            name: "openraft.journal.apply.after_ack",
-            description: "After applied results were acknowledged to the submitter",
-            context: {"node" => node_id as i64},
+            self.applied = output.applied;
+            if let Some(id) = output.applied {
+                self.monitor.set_applied_term(id.leader_id.term);
+            }
+            if let Some(membership) = output.membership {
+                self.membership = membership;
+            }
+            applied_op_id = output.op_id;
+            if let Some(dir) = output.snapshot_dir {
+                self.save_snapshot(Some(dir)).await?;
+                // The barrier checkpoint is already stored; record it with the
+                // openraft engine so raft-log purge can advance. The leader reuses
+                // that stored snapshot, so the build writes nothing new.
+                self.request_snapshot();
+            }
+
+            crate::fault_point! {
+                async,
+                name: "openraft.journal.apply.before_ack",
+                description: "Before applied results are acknowledged to the submitter",
+                context: {"node" => node_id as i64},
+            }
+
+            // The effect is published before the client is told it happened.
+            if let Some(responder) = responder {
+                responder.send(LabResponse::Applied);
+            }
+
+            crate::fault_point! {
+                async,
+                name: "openraft.journal.apply.after_ack",
+                description: "After applied results were acknowledged to the submitter",
+                context: {"node" => node_id as i64},
+            }
         }
 
         if self.raft_ready()
@@ -732,17 +698,16 @@ impl curvine_openraft::snapshot::SnapshotReportHandler for JournalStateMachine {
         let dir = snapshot.data_dir().to_string();
         let index = snapshot.index();
         let registered = self.log_storage.last_snapshot_index().await?;
-        if index < registered {
+        let applied = self.applied.map_or(0, |id| id.index);
+        if index < registered || index > applied {
             info!(
-                "reject stale snapshot report from node id {}, dir {}, index {}: registered index is {}",
-                node_id, dir, index, registered
+                "reject snapshot report from node id {}, dir {}, index {}: registered index is {}, applied index is {}",
+                node_id, dir, index, registered, applied
             );
             return Ok(false);
         }
 
-        let previous = self.log_storage.save_snapshot(snapshot).await?;
-        self.retire_previous_snapshot(previous, &dir);
-        self.snapshot_dirs.schedule_sweep();
+        self.log_storage.save_snapshot(snapshot).await?;
         info!(
             "register snapshot from node id {}, dir {}, index {}",
             node_id, dir, index
@@ -772,7 +737,7 @@ impl RaftStateMachine<Config> for JournalStateMachine {
         while let Some(item) = entries.next().await {
             batch.push(item?);
         }
-        self.apply_batch(batch).await.map_err(io::Error::other)
+        self.apply_entries(batch).await.map_err(io::Error::other)
     }
 
     async fn try_create_snapshot_builder(&mut self, force: bool) -> Option<SnapshotBuilder> {
@@ -780,10 +745,10 @@ impl RaftStateMachine<Config> for JournalStateMachine {
     }
 
     async fn get_snapshot_builder(&mut self) -> SnapshotBuilder {
-        if let Some(builder) = self.create_snapshot_builder(true).await {
-            return builder;
+        match self.create_snapshot_builder(true).await {
+            Some(builder) => builder,
+            None => SnapshotBuilder::new(Err(LabError::other("snapshot builder unavailable"))),
         }
-        self.build_snapshot_builder().await
     }
 
     async fn install_snapshot(
@@ -1235,6 +1200,7 @@ mod tests {
                 .op_id,
             12
         );
+        assert_eq!(fs.fs_dir().read().next_op_id(), 13);
         assert!(env.sm.try_create_snapshot_builder(false).await.is_none());
 
         let other_checkpoint = env.sm.core.applier.create_checkpoint(2).unwrap();
@@ -1404,6 +1370,13 @@ mod tests {
                 op_id: 12,
             },
         };
+        assert!(!env.sm.handle_report_snapshot(newer.clone()).await.unwrap());
+        assert!(env.sm.log_storage.read_snapshot().await.unwrap().is_none());
+
+        env.sm
+            .apply(stream::iter(batch(vec![blank(2)])))
+            .await
+            .unwrap();
         assert!(env.sm.handle_report_snapshot(newer.clone()).await.unwrap());
 
         let stale_dir = env.sm.core.applier.create_checkpoint(1).unwrap();

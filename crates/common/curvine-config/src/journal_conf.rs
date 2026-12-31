@@ -109,8 +109,9 @@ pub struct JournalConf {
     /// Whether the leader creates periodic metadata snapshots.
     ///
     /// The default is `None`, which is also what an omitted TOML key falls
-    /// back to: only a single-node group creates them, while a multi-node group
-    /// does not. Set `true` or `false` to override that for every group size.
+    /// back to: on openraft the leader creates them for every group size; on
+    /// raft-rs only a single-node group does, while a multi-node group does
+    /// not. Set `true` or `false` to override that.
     /// An openraft leader publishes its snapshot as a replicated SnapshotEntry
     /// barrier rather than a local checkpoint; otherwise it registers a newer
     /// snapshot reported by a follower and truncates its raft log from that
@@ -137,6 +138,14 @@ pub struct JournalConf {
     // counting, no automatic snapshots on either stack, and the
     // `snapshot_interval` timer stays idle.
     pub snapshot_entries: u64,
+
+    // Percentage of `snapshot_entries` that triggers one asynchronous metadata
+    // flush ahead of the leader snapshot. Zero disables pre-flushing;
+    // `snapshot_entries <= 1` cannot pre-flush ahead. Below 100 the threshold
+    // is clamped below `snapshot_entries`. At 100 the normal due path
+    // checkpoints directly (flushing memtables itself); pre-flush only runs
+    // there while snapshot emission is throttled by `snapshot_min_interval`.
+    pub preflush_threshold: u64,
 
     pub snapshot_read_chunk_size: usize,
 
@@ -560,11 +569,11 @@ impl JournalConf {
     }
 
     /// Leader snapshots follow `leader_create_snapshot` when it is set.
-    /// Otherwise only a single-node group creates them; multi-node groups on
-    /// either stack leave the leader checkpoint off.
+    /// Otherwise openraft creates them for every group size, while raft-rs
+    /// only does so for a single-node group.
     pub fn leader_creates_snapshot(&self) -> bool {
         self.leader_create_snapshot
-            .unwrap_or(self.journal_addrs.len() == 1)
+            .unwrap_or(self.backend == JournalBackend::OpenRaft || self.journal_addrs.len() == 1)
     }
 
     pub fn get_checkpoint_path(&self, id: u64) -> String {
@@ -643,6 +652,7 @@ impl Default for JournalConf {
             snapshot_min_interval: DurationUnit::new(10 * DurationUnit::MINUTE),
             leader_create_snapshot: None,
             snapshot_entries: 1_000_000,
+            preflush_threshold: 90,
             snapshot_read_chunk_size: 1024 * 1024,
             snapshot_download_parallel: 8,
 
@@ -761,6 +771,29 @@ mod tests {
     }
 
     #[test]
+    fn preflush_threshold_defaults_to_ninety() {
+        assert_eq!(JournalConf::default().preflush_threshold, 90);
+
+        let conf: JournalConf = toml::from_str("preflush_threshold = 75").unwrap();
+        assert_eq!(conf.preflush_threshold, 75);
+    }
+
+    #[test]
+    fn preflush_threshold_above_100_is_rejected() {
+        use crate::validation::ConfValidate;
+
+        let mut conf = JournalConf {
+            preflush_threshold: 101,
+            ..Default::default()
+        };
+        let err = conf.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("journal.preflush_threshold must be at most 100"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
     fn write_acks_parses_quorum_and_defaults_to_quorum() {
         let conf = JournalConf::default();
         assert_eq!(conf.write_acks, WriteAcks::Quorum);
@@ -802,7 +835,7 @@ mod tests {
     }
 
     #[test]
-    fn leader_snapshot_default_follows_group_size() {
+    fn leader_snapshot_default_follows_backend_and_group_size() {
         let multi = vec![RaftPeer::new(1, "a", 1), RaftPeer::new(2, "b", 2)];
         for backend in [JournalBackend::RaftRs, JournalBackend::OpenRaft] {
             let conf = JournalConf {
@@ -810,7 +843,10 @@ mod tests {
                 journal_addrs: multi.clone(),
                 ..Default::default()
             };
-            assert!(!conf.leader_creates_snapshot());
+            assert_eq!(
+                conf.leader_creates_snapshot(),
+                backend == JournalBackend::OpenRaft
+            );
 
             let conf = JournalConf {
                 backend,

@@ -308,16 +308,13 @@ impl DBEngine {
         &self.conf.data_dir
     }
 
-    // Create a checkpoint.
+    /// Create a checkpoint and return its directory.
+    ///
+    /// With WAL disabled the database is SST-only, so RocksDB's default
+    /// checkpoint API flushes the memtables itself. With WAL enabled the
+    /// checkpoint carries the WAL files and `log_size_for_flush = u64::MAX`
+    /// skips that flush; the WAL is replayed when the checkpoint is restored.
     pub fn create_checkpoint(&self, id: u64) -> CommonResult<String> {
-        self.flush(true)?;
-        self.create_flushed_checkpoint(id)
-    }
-
-    // Create a checkpoint without flushing first. The caller must call `flush(true)`
-    // before, so the checkpoint holds every write. Callers that time the flush and the
-    // checkpoint separately use this; everyone else uses `create_checkpoint`.
-    pub fn create_flushed_checkpoint(&self, id: u64) -> CommonResult<String> {
         let checkpoint_path = self.get_checkpoint_path(id);
         let existed = FileUtils::exists(&checkpoint_path);
 
@@ -331,7 +328,11 @@ impl DBEngine {
 
         FileUtils::create_parent_dir(&checkpoint_path, true)?;
         let checkpoint = try_err!(Checkpoint::new(&self.db));
-        checkpoint.create_checkpoint(&checkpoint_path)?;
+        if self.conf.disable_wal {
+            try_err!(checkpoint.create_checkpoint(&checkpoint_path));
+        } else {
+            try_err!(checkpoint.create_checkpoint_with_log_size(&checkpoint_path, u64::MAX));
+        }
 
         info!(
             "created checkpoint successfully, id: {}, path: {}, existed_before: {}",
