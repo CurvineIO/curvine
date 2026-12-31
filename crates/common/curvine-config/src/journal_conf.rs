@@ -324,14 +324,14 @@ pub struct JournalConf {
     // waits for quorum confirmation before replying.
     pub write_acks: WriteAcks,
 
-    // The number of checkpoints retained by the raft-rs stack, which also
-    // derives its compaction window from it: retain_checkpoint_num *
+    // The number of checkpoints retained by the journal stack. For raft-rs it
+    // also derives its compaction window: retain_checkpoint_num *
     // snapshot_entries log entries stay replayable from the retained
-    // checkpoints (an extra recovery path that avoids snapshot transfers). 0 is
-    // rejected by validation; raising this value also grows the retained raft
-    // log, so size the journal disk accordingly. The openraft stack keeps a
-    // single snapshot and does not read this field; its log window is
-    // `openraft_max_in_snapshot_log_to_keep`.
+    // checkpoints (an extra recovery path that avoids snapshot transfers).
+    // Openraft uses it to delete expired snapshot directories after saving a
+    // new snapshot; its log window is `openraft_max_in_snapshot_log_to_keep`.
+    // 0 is rejected by validation; raising this value also grows the retained
+    // raft log, so size the journal disk accordingly.
     pub retain_checkpoint_num: usize,
 
     /// How strictly journal replay treats batches it cannot apply.

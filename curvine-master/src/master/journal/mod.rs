@@ -18,6 +18,9 @@ pub use self::journal_writer::{JournalRecord, JournalWriter};
 mod preflush_trigger;
 pub(crate) use self::preflush_trigger::PreflushTrigger;
 
+mod snapshot_manager;
+pub(crate) use self::snapshot_manager::SnapshotManager;
+
 mod journal_loader;
 pub use self::journal_loader::JournalLoader;
 
