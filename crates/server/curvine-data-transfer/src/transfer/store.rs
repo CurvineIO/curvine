@@ -35,6 +35,7 @@ pub(crate) const RETRY_REQUEUE_SCAN_PAGE: usize = 5_000;
 /// placeholder list bounded for backends with a bind-parameter limit; Postgres
 /// passes the whole slice as one array parameter (`= any($3)`) and needs no
 /// batching.
+#[cfg(any(feature = "transfer-store-sqlite", feature = "transfer-store-mysql"))]
 pub(crate) const STALE_TASK_ID_BATCH: usize = 256;
 
 /// Whether a failed task holds partial data, failed for a reason another
