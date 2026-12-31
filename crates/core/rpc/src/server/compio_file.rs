@@ -20,7 +20,39 @@ use compio::driver::op::{BufResultExt, ReadAt};
 use compio::driver::SharedFd;
 use compio::io::{AsyncReadAt, AsyncReadAtExt};
 use curvine_io::{IOError, IOResult};
+use std::cell::Cell;
 use std::fs::File;
+use std::os::fd::{AsFd, BorrowedFd};
+
+thread_local!(static READS_IN_FLIGHT: Cell<usize> = const { Cell::new(0) });
+
+/// File reads of the calling shard that the kernel may still be working on.
+pub(super) fn reads_in_flight() -> usize {
+    READS_IN_FLIGHT.get()
+}
+
+/// The descriptor of one read. The driver owns it until the read completes, not
+/// until the future is dropped, so it counts the read for that long.
+struct ReadFd(SharedFd<File>);
+
+impl ReadFd {
+    fn new(fd: SharedFd<File>) -> Self {
+        READS_IN_FLIGHT.set(READS_IN_FLIGHT.get() + 1);
+        Self(fd)
+    }
+}
+
+impl Drop for ReadFd {
+    fn drop(&mut self) {
+        READS_IN_FLIGHT.set(READS_IN_FLIGHT.get() - 1);
+    }
+}
+
+impl AsFd for ReadFd {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
 
 /// A file read at explicit offsets. Its cursor is neither used nor moved, so
 /// the descriptor can be shared with code that reads it elsewhere.
@@ -57,8 +89,9 @@ impl CompioLocalFile {
 impl AsyncReadAt for CompioLocalFile {
     async fn read_at<T: IoBufMut>(&self, buffer: T, pos: u64) -> BufResult<usize, T> {
         // The driver owns the buffer and the descriptor until the read completes,
-        // also when this future is dropped.
-        let read = ReadAt::new(self.fd.clone(), pos, buffer);
+        // also when this future is dropped. Dropping the runtime frees them, so a
+        // shard checks `reads_in_flight` first.
+        let read = ReadAt::new(ReadFd::new(self.fd.clone()), pos, buffer);
         let result = compio::runtime::submit(read).await.into_inner();
         // SAFETY: the kernel initialized the number of bytes it reports.
         unsafe { result.map_advanced() }

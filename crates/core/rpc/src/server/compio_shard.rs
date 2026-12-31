@@ -19,6 +19,7 @@
 //! state needs no locks. This module owns the lifetime of threads and
 //! connections; the caller supplies what happens on a connection.
 
+use super::compio_file::reads_in_flight;
 use crate::server::CompioConf;
 use compio::driver::op::OpCodeFlag;
 use compio::driver::{DriverType, ProactorBuilder};
@@ -329,6 +330,15 @@ fn run_shard<C, S, F>(
             compio::time::sleep(Duration::from_millis(1)).await;
         }
     });
+
+    // Closing a socket does not end a file read. Dropping the runtime closes the
+    // ring, which does not wait for the read either, and then frees its buffer
+    // while the kernel can still write to it.
+    let reads = reads_in_flight();
+    if reads > 0 {
+        log::warn!("a Compio shard stopped with {reads} file reads in flight; leaking its runtime");
+        std::mem::forget(runtime);
+    }
 }
 
 fn build_runtime(config: ShardConfig) -> std::io::Result<Runtime> {
@@ -507,13 +517,17 @@ mod tests {
         allowed_cpus, select_cpus, stopping, CompioShards, Shard, ShardConfig, ShardsStopped,
         SHUTDOWN_GRACE,
     };
+    use crate::server::compio_file::CompioLocalFile;
     use crate::server::compio_test_util::ring_runtime;
     use crate::server::CompioConf;
     use compio::buf::BufResult;
     use compio::io::{AsyncRead, AsyncWriteExt};
     use compio::net::TcpStream;
+    use std::fs::File;
     use std::io::{Read, Write};
     use std::net::{Ipv4Addr, TcpListener, TcpStream as StdTcpStream};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
     use std::sync::{mpsc, Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -994,5 +1008,48 @@ mod tests {
         assert!(started.elapsed() >= grace);
         // The write ended with an error; it was not just dropped with the shard.
         assert_eq!(written.try_recv(), Ok(false));
+    }
+
+    #[test]
+    fn stopping_keeps_the_buffer_of_a_file_read_still_in_flight() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        for stuck in [true, false] {
+            let (events, seen) = mpsc::channel();
+            let (shards, stopped) = CompioShards::start_with_grace(
+                &conf(1),
+                Duration::ZERO,
+                move |stream: TcpStream, (file, held): (File, Arc<()>)| {
+                    let events = events.clone();
+                    async move {
+                        events.send("started").unwrap();
+                        let read = CompioLocalFile::new(file).read_exact(0, 4).await;
+                        assert_eq!(&read.unwrap()[..], b"data");
+                        events.send("read").unwrap();
+                        futures::future::pending::<()>().await;
+                        drop((stream, held));
+                    }
+                },
+            )
+            .unwrap();
+            // A read of an empty socket stays in flight, like one of a hung disk.
+            let (mut source, file) = UnixStream::pair().unwrap();
+            let held = Arc::new(());
+            let file = File::from(OwnedFd::from(file));
+            let _client = attach(&shards, (file, held.clone()));
+            assert_eq!(seen.recv_timeout(WAIT), Ok("started"));
+            if !stuck {
+                source.write_all(b"data").unwrap();
+                assert_eq!(seen.recv_timeout(WAIT), Ok("read"));
+            }
+
+            drop(shards);
+            assert_stops(stopped);
+
+            // The task goes with the runtime, and so does the read's buffer.
+            let kept = Arc::strong_count(&held) == 2;
+            assert_eq!(kept, stuck);
+        }
     }
 }
