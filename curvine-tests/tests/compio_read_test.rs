@@ -26,11 +26,13 @@ use curvine_runtime::runtime::RpcRuntime;
 use curvine_server::worker::Worker;
 use curvine_tests::Testing;
 
-/// Whether this process may create a ring. Containers often forbid it, and the
-/// Worker does not start there.
+/// Whether this process may create a ring like a shard's. Containers often forbid
+/// it and Linux before 5.19 lacks the flags, and the Worker does not start there.
 fn io_uring_available() -> bool {
-    // `struct io_uring_params` is 120 bytes, all zero for a default ring.
-    let mut params = [0_u64; 15];
+    // `struct io_uring_params` is 120 bytes, and `flags` is its third field.
+    let mut params = [0_u32; 30];
+    // IORING_SETUP_COOP_TASKRUN and IORING_SETUP_TASKRUN_FLAG.
+    params[2] = 1 << 8 | 1 << 9;
     // SAFETY: the kernel reads and writes at most the 120 bytes of `params`.
     let fd = unsafe { libc::syscall(libc::SYS_io_uring_setup, 1, params.as_mut_ptr()) };
     if fd < 0 {
