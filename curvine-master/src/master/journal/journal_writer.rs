@@ -14,18 +14,18 @@
 
 #![allow(clippy::result_large_err)]
 
+use crate::master::journal::confirm::{JournalConfirm, JournalTicket, JournalWaitScope};
 use crate::master::journal::*;
 use crate::master::meta::inode::{InodeFile, InodePath};
 use crate::master::meta::FsDir;
 use crate::master::{Master, MasterMetrics};
-use curvine_config::JournalConf;
+use curvine_config::{JournalBackend, JournalConf};
 use curvine_core_error::err_box;
 use curvine_error::{FsError, FsResult};
 use curvine_model::{
     CommitBlock, FileLock, LeaderSnapshotInfo, MountInfo, RenameFlags, SetAttrOpts,
 };
 use curvine_raft::conf::JournalConfExt;
-use curvine_raft::raft::RaftClient;
 use curvine_runtime::common::{FileUtils, LocalTime, TimeSpent};
 use curvine_runtime::sync::channel::{BlockingChannel, BlockingReceiver, BlockingSender};
 use curvine_runtime::sync::{AtomicBool, AtomicCounter};
@@ -34,11 +34,12 @@ use std::sync::{Arc, Mutex};
 
 /// A journal entry plus the metadata-restore epoch its handler observed while
 /// mutating the tree, and the queue sequence the commit watermark waits on.
-/// `preapply_epoch == None` means the entry was not pre-applied locally and
-/// must always be replayed.
+/// `epoch == None` means the entry was not pre-applied locally and must always
+/// be replayed (the openraft sender ignores it and stamps its batch-level
+/// session instead).
 pub struct JournalRecord {
     pub entry: JournalEntry,
-    pub preapply_epoch: Option<u64>,
+    pub epoch: Option<u64>,
     /// Commit-watermark sequence assigned by `JournalWriter::send_inner`.
     pub seq: u64,
 }
@@ -49,7 +50,8 @@ pub struct JournalWriter {
     node_id: u64,
     sender: BlockingSender<JournalRecord>,
     metrics: &'static MasterMetrics,
-    receiver: Option<Mutex<BlockingReceiver<JournalRecord>>>,
+    receiver: Mutex<Option<BlockingReceiver<JournalRecord>>>,
+    confirm: Option<JournalConfirm>,
     commit_tracker: Arc<CommitTracker>,
     commit_timeout_ms: u64,
     /// Serialises sequence assignment with the channel enqueue in
@@ -67,31 +69,31 @@ pub struct JournalWriter {
 }
 
 impl JournalWriter {
-    pub fn new(testing: bool, client: RaftClient, conf: &JournalConf) -> FsResult<Self> {
+    pub fn new(conf: &JournalConf) -> FsResult<Self> {
         let node_id = conf.node_id()?;
         let metrics = Master::get_metrics()?;
         let (sender, receiver) = BlockingChannel::new(conf.writer_channel_size).split();
 
-        // The testing writer keeps its receiver in-process and has no
-        // SenderTask to publish commits, so the commit watermark stays
-        // disabled: a wait would only ever time out.
-        let commit_tracker = Arc::new(CommitTracker::new(!testing));
-
-        let receiver = if !testing {
-            // Start the send log thread.
-            let task = SenderTask::new(client, conf, 0, node_id, commit_tracker.clone())?;
-            task.spawn(receiver)?;
-            None
+        let confirm = if conf.enable && conf.is_quorum() && conf.backend == JournalBackend::OpenRaft
+        {
+            Some(JournalConfirm::new())
         } else {
-            Some(Mutex::new(receiver))
+            None
         };
 
-        Ok(Self {
+        // The commit watermark is enabled by the raft-rs journal system once it
+        // has a SenderTask to publish commits. A testing writer keeps its
+        // receiver in-process and has no SenderTask, so waits stay disabled
+        // unless a test explicitly enables tracking.
+        let commit_tracker = Arc::new(CommitTracker::new(false));
+
+        let writer = Self {
             enable: conf.enable,
             node_id,
             sender,
             metrics,
-            receiver,
+            receiver: Mutex::new(Some(receiver)),
+            confirm,
             commit_tracker,
             commit_timeout_ms: conf.writer_commit_timeout_ms,
             enqueue_lock: Mutex::new(()),
@@ -101,7 +103,41 @@ impl JournalWriter {
             snapshot_min_interval_ms: conf.snapshot_min_interval.as_millis(),
             last_snapshot_ms: AtomicCounter::new(0),
             entries_since_snapshot: AtomicCounter::new(0),
-        })
+        };
+        Ok(writer)
+    }
+
+    pub fn take_receiver(&self) -> Option<BlockingReceiver<JournalRecord>> {
+        self.receiver
+            .lock()
+            .expect("journal receiver lock should not be poisoned")
+            .take()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clone_confirm(&self) -> Option<JournalConfirm> {
+        self.confirm.clone()
+    }
+
+    #[cfg(test)]
+    pub fn confirmation_enabled(&self) -> bool {
+        self.confirm.is_some()
+    }
+
+    pub fn track_request<R>(&self, f: impl FnOnce() -> R) -> (R, Option<JournalTicket>) {
+        if self.confirm.is_none() {
+            return (f(), None);
+        }
+        let scope = JournalWaitScope::enter();
+        let result = f();
+        (result, scope.ticket())
+    }
+
+    pub async fn wait_confirmed(&self, ticket: JournalTicket) -> FsResult<()> {
+        match &self.confirm {
+            Some(confirm) => confirm.wait(ticket.op_id()).await,
+            None => Ok(()),
+        }
     }
 
     fn send_inner(&self, entry: JournalEntry, epoch: Option<u64>) -> FsResult<()> {
@@ -124,11 +160,7 @@ impl JournalWriter {
             Err(poisoned) => poisoned.into_inner(),
         };
         let seq = self.commit_tracker.next_seq();
-        if let Err(e) = self.sender.send(JournalRecord {
-            entry,
-            preapply_epoch: epoch,
-            seq,
-        }) {
+        if let Err(e) = self.sender.send(JournalRecord { entry, epoch, seq }) {
             // The record never reached the queue, so no commit can ever
             // confirm it: fail the sequence instead of stalling waiters.
             self.commit_tracker.publish_failed(seq);
@@ -155,6 +187,18 @@ impl JournalWriter {
             .wait_committed(self.commit_tracker.enqueued_seq(), self.commit_timeout_ms)
     }
 
+    /// Enable commit-watermark tracking once a raft-rs `SenderTask` owns this
+    /// writer's receiver and will publish commits.
+    pub(crate) fn enable_commit_tracking(&self) {
+        self.commit_tracker.enable();
+    }
+
+    /// Shared with the raft-rs `SenderTask` that publishes this writer's
+    /// batch commit watermark.
+    pub(crate) fn commit_tracker(&self) -> Arc<CommitTracker> {
+        self.commit_tracker.clone()
+    }
+
     /// Test-only override of the commit-watermark tracking that the testing
     /// writer disables, mirroring `MasterMonitor::set_role_for_test`.
     #[doc(hidden)]
@@ -176,7 +220,9 @@ impl JournalWriter {
     /// mutation it accompanies: a restore cannot slip in between the two.
     fn send(&self, fs_dir: &FsDir, entry: JournalEntry) -> FsResult<()> {
         if self.enable {
+            let op_id = entry.op_id();
             self.send_inner(entry, Some(fs_dir.preapply_epoch()))?;
+            JournalWaitScope::record_op(op_id);
             self.maybe_emit_snapshot(fs_dir)?;
         }
         Ok(())
@@ -557,6 +603,8 @@ impl JournalWriter {
             term,
             index,
         };
+        // The UFS watermark is advanced by the replayer, never by a handler
+        // mutation, so it must always be replayed and carries no epoch.
         self.send_inner(JournalEntry::UfsApplied(entry), None)?;
 
         Ok(())
@@ -590,16 +638,13 @@ impl JournalWriter {
 
     // for testing
     pub fn take_entries(&self) -> Vec<JournalEntry> {
-        let mut entries = vec![];
-        let Some(receiver) = self.receiver.as_ref() else {
+        let mut entries = Vec::new();
+        let receiver = self
+            .receiver
+            .lock()
+            .expect("journal receiver lock should not be poisoned");
+        let Some(receiver) = receiver.as_ref() else {
             return entries;
-        };
-        let receiver = match receiver.lock() {
-            Ok(receiver) => receiver,
-            Err(e) => {
-                log::error!("failed to take journal entries: {}", e);
-                return entries;
-            }
         };
         while let Ok(record) = receiver.try_recv() {
             entries.push(record.entry);
@@ -639,10 +684,7 @@ mod tests {
 
     fn build_writer(conf: &ClusterConf) -> FsResult<JournalWriter> {
         Master::init_test_metrics();
-
-        let rt = conf.journal.create_runtime();
-        let client = RaftClient::from_conf(rt, &conf.journal);
-        JournalWriter::new(true, client, &conf.journal)
+        JournalWriter::new(&conf.journal)
     }
 
     fn build_fs_dir(conf: &ClusterConf, writer: Arc<JournalWriter>) -> FsResult<FsDir> {
@@ -692,6 +734,7 @@ mod tests {
             fs_dir.mkdir(inp, curvine_model::MkdirOpts::with_create(recursive))?;
             let batch = JournalBatch {
                 seq_id: 1,
+                session_id: 0,
                 batch: writer.take_entries(),
             };
             let decoded = JournalBatch::decode(&batch.encode()?)?;
@@ -715,14 +758,13 @@ mod tests {
     #[test]
     fn removes_checkpoint_when_snapshot_enqueue_fails() -> FsResult<()> {
         let conf = test_conf("snapshot_enqueue_failure");
-        let mut writer = build_writer(&conf)?;
+        let writer = build_writer(&conf)?;
 
-        // The testing writer retains the only receiver. Dropping it makes
-        // std::sync::mpsc::Sender::send return an error before handoff.
+        // Dropping the only receiver makes the channel sender fail before
+        // handoff.
         let receiver = writer
-            .receiver
-            .take()
-            .expect("testing writer should retain its receiver");
+            .take_receiver()
+            .expect("a live writer should keep its receiver");
         drop(receiver);
 
         let writer = Arc::new(writer);
@@ -754,22 +796,21 @@ mod tests {
     #[test]
     fn keeps_checkpoint_when_snapshot_enqueue_succeeds() -> FsResult<()> {
         let conf = test_conf("snapshot_enqueue_success");
-        let writer = Arc::new(build_writer(&conf)?);
+        let writer = build_writer(&conf)?;
+        let receiver = writer
+            .take_receiver()
+            .expect("a live writer should keep its receiver");
+        let writer = Arc::new(writer);
         let fs_dir = build_fs_dir(&conf, writer.clone())?;
 
         writer.maybe_emit_snapshot(&fs_dir)?;
 
-        let record = writer
-            .receiver
-            .as_ref()
-            .expect("testing writer should retain its receiver")
-            .lock()
-            .expect("testing receiver lock should not be poisoned")
+        let record = receiver
             .recv_timeout(Duration::from_secs(1))
             .expect("snapshot entry should be enqueued");
 
         assert_eq!(
-            record.preapply_epoch,
+            record.epoch,
             Some(fs_dir.preapply_epoch()),
             "a snapshot entry must carry the restore epoch it captures"
         );
@@ -791,12 +832,11 @@ mod tests {
     fn retries_snapshot_after_failure_without_waiting_for_entries() -> FsResult<()> {
         let mut conf = test_conf("snapshot_failure_retry");
         conf.journal.snapshot_entries = 2;
-        let mut writer = build_writer(&conf)?;
+        let writer = build_writer(&conf)?;
 
         let receiver = writer
-            .receiver
-            .take()
-            .expect("testing writer should retain its receiver");
+            .take_receiver()
+            .expect("a live writer should keep its receiver");
         drop(receiver);
 
         let writer = Arc::new(writer);
@@ -920,16 +960,14 @@ mod tests {
         let info = writer.create_snapshot(&fs_dir, false)?;
 
         assert!(Path::new(&info.dir).exists(), "checkpoint should be kept");
-        let record = writer
-            .receiver
-            .as_ref()
-            .expect("testing writer should retain its receiver")
-            .lock()
-            .expect("testing receiver lock should not be poisoned")
-            .recv_timeout(Duration::from_secs(1))
-            .expect("snapshot entry should be enqueued");
+        let entries = writer.take_entries();
+        assert_eq!(
+            entries.len(),
+            1,
+            "only the snapshot entry should be enqueued"
+        );
 
-        match record.entry {
+        match &entries[0] {
             JournalEntry::Snapshot(entry) => {
                 assert_eq!(entry.dir, info.dir);
                 assert_eq!(entry.node_id, conf.journal.node_id()?);
@@ -1047,6 +1085,115 @@ mod tests {
             writer.last_snapshot_ms.get() <= LocalTime::mills(),
             "a snapshot must never push the throttle clock into the future"
         );
+        Ok(())
+    }
+
+    fn confirmation_conf(name: &str) -> ClusterConf {
+        let mut conf = test_conf(name);
+        conf.journal.backend = JournalBackend::OpenRaft;
+        conf.journal.snapshot_entries = 0;
+        conf.journal.writer_channel_size = 16;
+        conf
+    }
+
+    #[test]
+    fn confirmation_writer_tracks_the_highest_op_id_recorded_in_the_scope() -> FsResult<()> {
+        let conf = confirmation_conf("confirm_tracks_highest_op");
+        let writer = Arc::new(build_writer(&conf)?);
+        assert!(writer.confirmation_enabled());
+        let receiver = writer
+            .take_receiver()
+            .expect("a live writer should keep its receiver");
+        let mut fs_dir = build_fs_dir(&conf, writer.clone())?;
+
+        let (result, ticket) = writer.track_request(|| -> FsResult<()> {
+            for path in ["/confirm-a", "/confirm-b"] {
+                let inp = InodePath::resolve(fs_dir.root_ptr(), path, &fs_dir.store)?;
+                fs_dir.mkdir(inp, curvine_model::MkdirOpts::with_create(false))?;
+            }
+            Ok(())
+        });
+        result?;
+        let ticket = ticket.expect("recorded journal ops must produce a ticket");
+        let max_op = [
+            receiver.recv_timeout(Duration::from_secs(1)).unwrap(),
+            receiver.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ]
+        .iter()
+        .map(|record| record.entry.op_id())
+        .max()
+        .unwrap();
+        assert_eq!(ticket.op_id(), max_op);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wait_confirmed_waits_for_the_watermark_and_fails_after_close() -> FsResult<()> {
+        let conf = confirmation_conf("confirm_wait_and_close");
+        let writer = build_writer(&conf)?;
+        let confirm = writer
+            .clone_confirm()
+            .expect("confirmation must be enabled for openraft quorum writes");
+
+        let waiter = writer.wait_confirmed(JournalTicket::new(7));
+        tokio::pin!(waiter);
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut waiter)
+            .await
+            .is_err());
+
+        confirm.confirm(7);
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+
+        confirm.close();
+        let err = writer
+            .wait_confirmed(JournalTicket::new(8))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("journal closed before write was confirmed"),
+            "unexpected error: {err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn confirmation_disabled_skips_wait_scope_tracking() -> FsResult<()> {
+        let conf = test_conf("confirm_disabled");
+        let writer = build_writer(&conf)?;
+        assert!(!writer.confirmation_enabled());
+
+        let mut ran = false;
+        let (value, ticket) = writer.track_request(|| {
+            ran = true;
+            42
+        });
+        assert!(ran);
+        assert_eq!(value, 42);
+        assert_eq!(ticket, None);
+        Ok(())
+    }
+
+    #[test]
+    fn confirmation_writer_returns_no_ticket_when_enqueue_fails() -> FsResult<()> {
+        let conf = confirmation_conf("confirm_enqueue_failure");
+        let writer = Arc::new(build_writer(&conf)?);
+        let receiver = writer
+            .take_receiver()
+            .expect("a live writer should keep its receiver");
+        drop(receiver);
+        let mut fs_dir = build_fs_dir(&conf, writer.clone())?;
+
+        let (result, ticket) = writer.track_request(|| -> FsResult<()> {
+            let inp = InodePath::resolve(fs_dir.root_ptr(), "/confirm-fail", &fs_dir.store)?;
+            fs_dir.mkdir(inp, curvine_model::MkdirOpts::with_create(false))?;
+            Ok(())
+        });
+        assert!(result.is_err(), "enqueue to a dropped receiver must fail");
+        assert_eq!(ticket, None);
         Ok(())
     }
 }

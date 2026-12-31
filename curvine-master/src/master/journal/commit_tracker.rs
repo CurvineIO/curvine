@@ -70,12 +70,18 @@ impl CommitTracker {
         }
     }
 
+    /// Turn tracking on once a raft-rs `SenderTask` owns the writer's receiver
+    /// and will publish commits for its records.
+    pub fn enable(&self) {
+        self.tracking.set(true);
+    }
+
     /// Test-only switch for the disabled testing writer: turn tracking on so
     /// waits observe publishes made by the test. Only reachable through the
     /// `#[doc(hidden)]` `JournalWriter::set_commit_tracking_for_test`, which
     /// integration tests outside this crate call, so it cannot be cfg(test).
     pub fn enable_for_test(&self) {
-        self.tracking.set(true);
+        self.enable();
     }
 
     /// Next queue sequence, assigned to a record that is about to enter the

@@ -4338,7 +4338,10 @@ mod tests {
         fn rpc_conf() -> ClusterConf {
             let mut conf = ClusterConf::default();
             // These tests run without a master; keep connect/RPC retries short
-            // so a delete attempt fails fast instead of blocking the suite.
+            // so a delete attempt fails fast instead of blocking the suite, and
+            // disable metrics so local writer I/O does not perturb process-global
+            // FuseMetrics assertions in parallel tests.
+            conf.fuse.metrics_enabled = false;
             conf.client.conn_retry_max_duration_ms = 100;
             conf.client.rpc_retry_max_duration_ms = 100;
             conf.client.conn_timeout_ms = 100;

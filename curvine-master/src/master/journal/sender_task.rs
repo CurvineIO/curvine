@@ -140,7 +140,7 @@ impl SenderTask {
         let force = if let Some(record) = record {
             let seq = record.seq;
             let entry = record.entry;
-            let epoch = record.preapply_epoch;
+            let epoch = record.epoch;
 
             // One propose, one origin: the receiver decides skip-or-replay for
             // the whole batch, so an entry carrying another restore epoch must
@@ -450,7 +450,7 @@ mod tests {
         // seq 0 keeps these batch-composition tests out of the watermark's way.
         Some(JournalRecord {
             entry,
-            preapply_epoch: None,
+            epoch: None,
             seq: 0,
         })
     }
@@ -502,13 +502,13 @@ mod tests {
         // Two ops of one inode fold; the merged record carries the newer seq.
         task.handle(Some(JournalRecord {
             entry: add_block(1, vec![a.clone()], Vec::new()),
-            preapply_epoch: None,
+            epoch: None,
             seq: 3,
         }))
         .expect("handle");
         task.handle(Some(JournalRecord {
             entry: add_block(2, vec![a.clone(), prealloc(1)], Vec::new()),
-            preapply_epoch: None,
+            epoch: None,
             seq: 5,
         }))
         .expect("handle");
@@ -520,7 +520,7 @@ mod tests {
         // high-water mark, never the incoming record's sequence.
         task.handle(Some(JournalRecord {
             entry: add_block(3, vec![prealloc(2)], Vec::new()),
-            preapply_epoch: Some(9),
+            epoch: Some(9),
             seq: 7,
         }))
         .expect_err("the epoch change must flush the pending batch first");
@@ -546,7 +546,7 @@ mod tests {
         let mut task = idle_sender_with_tracker(true, 4 << 20, tracker.clone());
         task.handle(Some(JournalRecord {
             entry: add_block(1, vec![prealloc(0)], Vec::new()),
-            preapply_epoch: None,
+            epoch: None,
             seq: 2,
         }))
         .expect("handle");
@@ -558,7 +558,7 @@ mod tests {
         assert_eq!(tracker.next_seq(), 3);
         task.handle(Some(JournalRecord {
             entry: add_block(2, vec![prealloc(1)], Vec::new()),
-            preapply_epoch: Some(9),
+            epoch: Some(9),
             seq: 3,
         }))
         .expect_err("the failed flush must surface");
@@ -815,13 +815,13 @@ mod tests {
 
         task.handle(Some(JournalRecord {
             entry: add_block(10, vec![b0.clone()], Vec::new()),
-            preapply_epoch: Some(3),
+            epoch: Some(3),
             seq: 0,
         }))
         .expect("handle");
         task.handle(Some(JournalRecord {
             entry: add_block(20, vec![b0.clone(), b1.clone()], Vec::new()),
-            preapply_epoch: Some(3),
+            epoch: Some(3),
             seq: 0,
         }))
         .expect("handle");
@@ -834,7 +834,7 @@ mod tests {
         let err = task
             .handle(Some(JournalRecord {
                 entry: add_block(30, vec![b1.clone()], Vec::new()),
-                preapply_epoch: Some(4),
+                epoch: Some(4),
                 seq: 0,
             }))
             .expect_err("the epoch change must flush the pending batch first");
