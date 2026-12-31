@@ -39,6 +39,12 @@ impl RaftUtils {
                 root.display()
             );
         }
+        if dir == root {
+            return err_box!(
+                "snapshot directory {} is the checkpoint root",
+                dir.display()
+            );
+        }
         Ok(dir.display().to_string())
     }
 
@@ -145,6 +151,10 @@ mod tests {
         assert!(Path::new(&resolved).starts_with(&root_abs));
 
         assert!(RaftUtils::confined_dir(&root, "").is_err());
+        assert!(
+            RaftUtils::confined_dir(&root, &root).is_err(),
+            "the checkpoint root itself must be rejected"
+        );
         assert!(
             RaftUtils::confined_dir(&root, "/etc/passwd").is_err(),
             "a directory outside the root must be rejected"

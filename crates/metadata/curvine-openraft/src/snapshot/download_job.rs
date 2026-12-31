@@ -375,7 +375,7 @@ mod tests {
         let group = LabGroup::new(nodes);
 
         let rt = Arc::new(Runtime::new("openraft-download-test", 2, 4));
-        RaftClientFactory::new(rt, conf.new_client_conf(), group).unwrap()
+        RaftClientFactory::new(rt, &conf, group).unwrap()
     }
 
     #[test]

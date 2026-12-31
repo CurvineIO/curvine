@@ -129,7 +129,7 @@ mod tests {
         nodes.insert(NODE_ID, LabNode::new("127.0.0.1", 9000));
         let group = LabGroup::new(nodes);
         let rt = Arc::new(Runtime::new("openraft-fetch-test", 2, 4));
-        RaftClientFactory::new(rt, conf.new_client_conf(), group).unwrap()
+        RaftClientFactory::new(rt, conf, group).unwrap()
     }
 
     /// A peer can claim this node as the snapshot owner, so the local branch

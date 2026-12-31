@@ -20,7 +20,7 @@ use crate::master::fs::full_block_report::{
     FullReportInventory, FullReportProgress, FullReportTracker,
 };
 use crate::master::fs::policy::{ChooseContext, NoAvailableWorker};
-use crate::master::journal::JournalSystem;
+use crate::master::journal::{JournalSystem, JournalTicket, JournalWriter};
 use crate::master::meta::inode::{
     InodeFile, InodePath, InodePtr, InodeView, ViewAlias, PATH_SEPARATOR, ROOT_INODE_ID,
 };
@@ -48,7 +48,6 @@ use curvine_runtime::sync::ArcRwLock;
 use log::{error, info, warn};
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(test)]
 use std::sync::mpsc;
@@ -74,17 +73,6 @@ pub enum DeleteMode {
     /// object, so the entry is never trashed or staged: a staging rename would
     /// be replayed as a UFS rename.
     Mounted,
-}
-
-pub struct CvMetadataSnapshotEntry {
-    pub status: FileStatus,
-    pub blocks: Option<FileBlocks>,
-}
-
-pub struct CvMetadataSnapshotPage {
-    pub entries: Vec<CvMetadataSnapshotEntry>,
-    pub next_page_token: Option<String>,
-    pub epoch: u64,
 }
 
 /// One client session as reported by the master status surface (#1885).
@@ -159,6 +147,7 @@ pub struct CompleteFileOptions {
 #[derive(Clone)]
 pub struct MasterFilesystem {
     pub fs_dir: SyncFsDir,
+    journal_writer: Arc<JournalWriter>,
     /// Mount and bind-view records. Shared with `MountManager`; read paths
     /// canonicalize through it before taking `fs_dir` (lock order).
     pub mount_table: Arc<MountTable>,
@@ -262,23 +251,6 @@ pub(crate) enum BlockInodeState {
     File,
     Missing,
     NotFile,
-}
-
-fn child_snapshot_path(parent: &str, child_name: &str) -> String {
-    if parent == "/" {
-        format!("/{child_name}")
-    } else {
-        format!("{parent}/{child_name}")
-    }
-}
-
-fn snapshot_token_in_subtree(token: &str, subtree_path: &str) -> bool {
-    token == subtree_path
-        || (subtree_path != "/"
-            && token
-                .strip_prefix(subtree_path)
-                .map(|rest| rest.starts_with(PATH_SEPARATOR))
-                .unwrap_or(false))
 }
 
 // Independent best-effort eligibility policy, not worker liveness policy.
@@ -385,6 +357,19 @@ impl MasterFilesystem {
     // Max lost-worker block ids inspected under a single fs_dir write lock.
     const LOST_WORKER_INVALIDATION_CHUNK: usize = Self::BLOCK_REPORT_WRITE_CHUNK;
 
+    #[cfg(test)]
+    pub(crate) fn confirmation_enabled(&self) -> bool {
+        self.journal_writer.confirmation_enabled()
+    }
+
+    pub(crate) fn track_request<R>(&self, f: impl FnOnce() -> R) -> (R, Option<JournalTicket>) {
+        self.journal_writer.track_request(f)
+    }
+
+    pub(crate) async fn wait_journal_confirmed(&self, ticket: JournalTicket) -> FsResult<()> {
+        self.journal_writer.wait_confirmed(ticket).await
+    }
+
     fn validate_alloc_capacity(
         current_len: i64,
         replicas: u8,
@@ -418,8 +403,10 @@ impl MasterFilesystem {
             .follower_read_contact_timeout_ms()
             .unwrap_or_default();
         let mount_table = Arc::new(MountTable::new(fs_dir.clone()));
+        let journal_writer = fs_dir.read().journal_writer.clone();
         Self {
             fs_dir,
+            journal_writer,
             mount_table,
             worker_manager,
             master_monitor,
@@ -459,6 +446,7 @@ impl MasterFilesystem {
             .unwrap_or_default();
         Self {
             fs_dir: js.fs().fs_dir.clone(),
+            journal_writer: js.fs().journal_writer.clone(),
             mount_table: js.fs().mount_table.clone(),
             worker_manager: js.worker_manager(),
             master_monitor: js.master_monitor(),
@@ -2654,118 +2642,6 @@ impl MasterFilesystem {
             .collect();
 
         Ok(FileBlockDetails { status, blocks })
-    }
-
-    pub fn cv_metadata_snapshot_page(
-        &self,
-        page_token: Option<String>,
-        page_size: usize,
-    ) -> FsResult<CvMetadataSnapshotPage> {
-        if page_size == 0 {
-            return err_box!("cv metadata snapshot page_size must be greater than 0");
-        }
-
-        let fs_dir = self.fs_dir.read();
-        let epoch = fs_dir.op_id.get();
-        let start_after = page_token.filter(|token| !token.is_empty());
-        let mut entries = Vec::with_capacity(page_size.saturating_add(1));
-        self.collect_cv_metadata_snapshot_page(
-            &fs_dir,
-            fs_dir.root_dir(),
-            "/",
-            start_after.as_deref(),
-            page_size.saturating_add(1),
-            &mut entries,
-        )?;
-
-        let next_page_token = if entries.len() > page_size {
-            let token = entries
-                .get(page_size.saturating_sub(1))
-                .map(|entry| entry.status.path.clone());
-            entries.truncate(page_size);
-            token
-        } else {
-            None
-        };
-
-        Ok(CvMetadataSnapshotPage {
-            entries,
-            next_page_token,
-            epoch,
-        })
-    }
-
-    fn collect_cv_metadata_snapshot_page(
-        &self,
-        fs_dir: &FsDir,
-        inode: &InodeView,
-        path: &str,
-        start_after: Option<&str>,
-        limit: usize,
-        entries: &mut Vec<CvMetadataSnapshotEntry>,
-    ) -> FsResult<()> {
-        if entries.len() >= limit {
-            return Ok(());
-        }
-        if let Some(token) = start_after {
-            if path != "/" && token > path && !snapshot_token_in_subtree(token, path) {
-                return Ok(());
-            }
-        }
-
-        let resolved = self.resolve_snapshot_inode(fs_dir, inode)?;
-        if start_after.map(|token| path > token).unwrap_or(true) {
-            let status = resolved.to_file_status(path)?;
-            let blocks = if let Ok(file) = resolved.as_file_ref() {
-                Some(FileBlocks::new(
-                    status.clone(),
-                    self.get_block_locs(path, fs_dir, file)?,
-                ))
-            } else {
-                None
-            };
-            entries.push(CvMetadataSnapshotEntry { status, blocks });
-            if entries.len() >= limit {
-                return Ok(());
-            }
-        }
-
-        if let InodeView::Dir(dir) = resolved.as_ref() {
-            for child in dir.children_iter() {
-                let child_path = child_snapshot_path(path, child.name());
-                self.collect_cv_metadata_snapshot_page(
-                    fs_dir,
-                    child,
-                    &child_path,
-                    start_after,
-                    limit,
-                    entries,
-                )?;
-                if entries.len() >= limit {
-                    return Ok(());
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Directory children live only in the in-memory tree. Borrow that node.
-    /// `FileEntry` stores a name and id, so load the file inode for its blocks
-    /// and hard-link name. The caller holds the namespace read lock for the walk.
-    fn resolve_snapshot_inode<'a>(
-        &self,
-        fs_dir: &FsDir,
-        inode: &'a InodeView,
-    ) -> FsResult<Cow<'a, InodeView>> {
-        if let InodeView::FileEntry(entry) = inode {
-            let loaded = fs_dir
-                .store
-                .get_inode(entry.id, Some(&entry.name))?
-                .ok_or_else(|| FsError::file_not_found(entry.name.clone()))?;
-            return Ok(Cow::Owned(loaded));
-        }
-        Ok(Cow::Borrowed(inode))
     }
 
     pub fn filesystem_info(&self) -> FsResult<FilesystemInfo> {
@@ -8688,70 +8564,6 @@ mod tests {
         let sync_fs_dir = fs.fs_dir();
         let fs_dir = sync_fs_dir.read();
         assert_eq!(fs_dir.get_inode_path(status.id).unwrap(), "/dir/new.log");
-    }
-
-    #[test]
-    fn cv_metadata_snapshot_page_walks_live_children_and_loads_file_entries() {
-        let fs = test_fs("snapshot-page-borrow");
-        let source = fs.create("/a/b.txt", true).unwrap();
-        fs.create("/a/c/d.txt", true).unwrap();
-        fs.create("/z.txt", true).unwrap();
-        fs.link("/a/b.txt", "/a/b-link.txt").unwrap();
-
-        let mut token = None;
-        let mut paths = Vec::new();
-        let mut pages = 0;
-        loop {
-            let page = fs.cv_metadata_snapshot_page(token, 2).unwrap();
-            assert!(pages < 8, "snapshot pagination did not finish");
-            pages += 1;
-            assert!(page.entries.len() <= 2);
-            paths.extend(page.entries.iter().map(|entry| entry.status.path.clone()));
-            match page.next_page_token {
-                Some(next) => token = Some(next),
-                None => break,
-            }
-        }
-
-        assert_eq!(
-            paths,
-            vec![
-                "/".to_string(),
-                "/a".to_string(),
-                "/a/b-link.txt".to_string(),
-                "/a/b.txt".to_string(),
-                "/a/c".to_string(),
-                "/a/c/d.txt".to_string(),
-                "/z.txt".to_string(),
-            ]
-        );
-
-        let full = fs.cv_metadata_snapshot_page(None, 100).unwrap();
-        assert!(full.next_page_token.is_none());
-        let dir = full
-            .entries
-            .iter()
-            .find(|entry| entry.status.path == "/a")
-            .unwrap();
-        assert!(dir.status.is_dir);
-        assert!(dir.blocks.is_none());
-        assert_eq!(dir.status.children_num, 3);
-
-        let link = full
-            .entries
-            .iter()
-            .find(|entry| entry.status.path == "/a/b-link.txt")
-            .unwrap();
-        let file = full
-            .entries
-            .iter()
-            .find(|entry| entry.status.path == "/a/b.txt")
-            .unwrap();
-        assert_eq!(link.status.name, "b-link.txt");
-        assert_eq!(link.status.id, source.id);
-        assert_eq!(file.status.id, source.id);
-        assert!(link.blocks.is_some());
-        assert!(file.blocks.is_some());
     }
 
     #[test]

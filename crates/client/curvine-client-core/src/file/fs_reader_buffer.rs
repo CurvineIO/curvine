@@ -473,7 +473,7 @@ impl FsReaderBuffer {
         let diff = self.pos - chunk.off;
         let bytes = if diff == 0 {
             chunk.data
-        } else if diff > 0 && diff <= chunk.len() as i64 {
+        } else if diff > 0 && diff < chunk.len() as i64 {
             chunk.data.split_off(diff as usize)
         } else {
             return err_box!(
@@ -1482,6 +1482,98 @@ mod tests {
         assert!(
             matches!(err, FsError::NoAvailableWorker(_)),
             "expected the producer's error, got {err}"
+        );
+    }
+
+    #[test]
+    fn sequential_read_with_non_slice_aligned_blocks_does_not_truncate() {
+        use curvine_model::FileAllocOpts;
+
+        let block_len = 100 * 1024;
+        let block_count = 5;
+        let total_size = block_len * block_count;
+
+        for read_chunk_num in [1usize, 4usize] {
+            let mut conf = ClusterConf::default();
+            conf.client.read_parallel = 2;
+            conf.client.read_chunk_num = read_chunk_num;
+            conf.client.read_chunk_size_str = "128KB".to_string();
+            conf.client.read_slice_size_str = "256KB".to_string();
+            conf.client.large_file_size_str = "1GB".to_string();
+            conf.client.enable_smart_prefetch = false;
+            conf.client.init().unwrap();
+
+            let blocks = (1..=block_count)
+                .map(|id| {
+                    let mut block =
+                        ExtendedBlock::new(id, block_len, StorageType::Disk, FileType::File);
+                    block.alloc_opts = Some(FileAllocOpts::with_truncate(block_len));
+                    LocatedBlock::new(block, vec![])
+                })
+                .collect();
+            let file_blocks = FileBlocks::new(
+                FileStatus {
+                    id: 1,
+                    len: total_size,
+                    is_complete: true,
+                    ..Default::default()
+                },
+                blocks,
+            );
+
+            let path = Path::from_str("/non-aligned-seq-read").unwrap();
+            let read_detector = ReadDetector::with_conf(&conf.client, total_size);
+            let fs_context = Arc::new(FsContext::new(conf).unwrap());
+            let rt = fs_context.clone_runtime();
+            let mut reader =
+                FsReaderBuffer::new(path, fs_context, file_blocks, read_detector).unwrap();
+
+            let mut total_read = 0i64;
+            rt.block_on(async {
+                loop {
+                    let data = reader.read().await.unwrap();
+                    if data.is_empty() {
+                        break;
+                    }
+                    total_read += data.len() as i64;
+                }
+            });
+
+            assert_eq!(
+                total_read, total_size,
+                "read_chunk_num={read_chunk_num} truncated sequential read at {total_read}/{total_size}"
+            );
+            assert_eq!(reader.pos(), total_size);
+        }
+    }
+
+    #[test]
+    fn read_rejects_stale_chunk_ending_exactly_at_current_pos() {
+        let (mut reader, rt) = absorb_reader_conf(64 * 1024 * 1024, "0", "16MB", true);
+
+        if let ReaderAdapter::Buffer(channel) = &mut reader.readers[0] {
+            let tx = park_lane_producer(&rt, channel);
+            rt.block_on(tx.send(FileChunk::with_buf(0, BytesMut::from(&b"abcdefgh"[..]))))
+                .unwrap();
+            // A stale chunk ending exactly at pos=8 (diff == chunk.len()) must
+            // trip the alignment guard rather than returning DataSlice::Empty
+            // and silently signaling early EOF.
+            rt.block_on(tx.send(FileChunk::with_buf(0, BytesMut::from(&b"abcdefgh"[..]))))
+                .unwrap();
+        } else {
+            panic!("lane 0 must be a buffered channel");
+        }
+
+        let first = rt.block_on(reader.read()).unwrap();
+        assert_eq!(first.as_slice(), b"abcdefgh");
+        assert_eq!(reader.pos(), 8);
+
+        let err = rt.block_on(reader.read()).expect_err(
+            "chunk ending at current pos must error instead of returning empty early EOF",
+        );
+        assert!(
+            err.to_string().contains("read data error"),
+            "expected read data error, got: {err}"
         );
     }
 }
