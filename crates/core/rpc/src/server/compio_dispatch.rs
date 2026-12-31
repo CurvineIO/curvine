@@ -75,9 +75,10 @@ impl CompioConnectionIo {
     /// Waits for the shard's limits. `response_len` is what the response will
     /// hold, for a caller that pads the bytes read; the larger of the two counts
     /// against the byte budget until the response is sent, and the buffer has
-    /// room for it, so padding does not allocate again. Call it once for a
-    /// request: connections that each hold some budget and wait for more could
-    /// wait forever.
+    /// room for it, so padding does not allocate again. With a `len` of zero the
+    /// file is not read: the buffer is empty, and only the byte budget is waited
+    /// for. Call it once for a request: connections that each hold some budget
+    /// and wait for more could wait forever.
     pub async fn read_local_file(
         &self,
         offset: u64,
@@ -89,7 +90,10 @@ impl CompioConnectionIo {
 
         let bytes = self.reads.bytes(len.max(response_len)).await?;
         // Before the bytes are stored, so a read given up here returns them.
-        let _operation = self.reads.operation().await?;
+        let _operation = match len {
+            0 => None,
+            _ => Some(self.reads.operation().await?),
+        };
 
         let mut held = self.held.take();
         match &mut held {
@@ -98,6 +102,11 @@ impl CompioConnectionIo {
         }
         self.held.replace(held);
 
+        if len == 0 {
+            // The caller has the bytes already, or pads the whole response.
+            self.read_time.set(Duration::ZERO);
+            return Ok(BytesMut::new());
+        }
         let started = Instant::now();
         let data = file.read_exact(offset, len, response_len).await;
         self.read_time.set(started.elapsed());
@@ -164,12 +173,39 @@ mod tests {
         io.attach_file(File::open(&path).unwrap());
 
         runtime.block_on(async {
-            // The second read is entirely in the padding.
-            for len in [5, 0] {
-                let data = io.read_local_file(0, len, 100).await.unwrap();
-                assert_eq!(&data[..], &b"first"[..len]);
-                assert!(data.capacity() >= 100, "{}", data.capacity());
-            }
+            let data = io.read_local_file(0, 5, 100).await.unwrap();
+            assert_eq!(&data[..], b"first");
+            assert!(data.capacity() >= 100, "{}", data.capacity());
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_response_without_file_bytes_takes_only_the_byte_budget() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        const WAIT: Duration = Duration::from_millis(200);
+        let path = temp_file(b"first");
+        let reads = Rc::new(ReadAdmission::new(1, 100));
+        let io = CompioConnectionIo::new(reads.clone());
+        io.attach_file(File::open(&path).unwrap());
+
+        runtime.block_on(async {
+            io.read_local_file(0, 5, 5).await.unwrap();
+            io.release_reads();
+
+            // Every read slot is taken, as on a slow disk.
+            let _slot = reads.operation().await.unwrap();
+            let read = compio::time::timeout(WAIT, io.read_local_file(0, 0, 100));
+            let data = read.await.expect("waited for a read slot").unwrap();
+            assert_eq!((data.len(), data.capacity()), (0, 0));
+            assert_eq!(io.last_read_time(), Duration::ZERO);
+
+            // The response still counts until it is sent.
+            assert!(compio::time::timeout(WAIT, reads.bytes(1)).await.is_err());
+            io.release_reads();
+            let _all = reads.bytes(100).await.unwrap();
         });
         std::fs::remove_file(path).unwrap();
     }
