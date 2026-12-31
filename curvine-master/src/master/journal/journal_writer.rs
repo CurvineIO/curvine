@@ -28,7 +28,7 @@ use curvine_model::{
 use curvine_raft::conf::JournalConfExt;
 use curvine_runtime::common::{FileUtils, LocalTime, TimeSpent};
 use curvine_runtime::sync::channel::{BlockingChannel, BlockingReceiver, BlockingSender};
-use curvine_runtime::sync::{AtomicBool, AtomicCounter};
+use curvine_runtime::sync::{AtomicBool, AtomicCounter, StopSignal};
 use log::{debug, info, warn};
 use std::sync::Mutex;
 
@@ -57,6 +57,8 @@ pub struct JournalWriter {
     snapshot_min_interval_ms: u64,
     last_snapshot_ms: AtomicCounter,
     entries_since_snapshot: AtomicCounter,
+    /// Ends the detached sender thread; shared with it.
+    stop: StopSignal,
 }
 
 impl JournalWriter {
@@ -64,6 +66,7 @@ impl JournalWriter {
         let node_id = conf.node_id()?;
         let metrics = Master::get_metrics()?;
         let (sender, receiver) = BlockingChannel::new(conf.writer_channel_size).split();
+        let stop = StopSignal::new();
 
         let confirm = if conf.enable && conf.is_quorum() && conf.backend == JournalBackend::OpenRaft
         {
@@ -85,6 +88,7 @@ impl JournalWriter {
             snapshot_min_interval_ms: conf.snapshot_min_interval.as_millis(),
             last_snapshot_ms: AtomicCounter::new(0),
             entries_since_snapshot: AtomicCounter::new(0),
+            stop,
         };
         Ok(writer)
     }
@@ -120,6 +124,26 @@ impl JournalWriter {
             Some(confirm) => confirm.wait(ticket.op_id()).await,
             None => Ok(()),
         }
+    }
+
+    /// Ends the sender thread, flushing what is already batched, and releases
+    /// every request still waiting for a journal confirmation.
+    ///
+    /// Entries enqueued after the stop are dropped by the channel closing, as
+    /// they would be when the writer is dropped. A request that already holds a
+    /// ticket would otherwise wait for a watermark that no longer advances, so
+    /// the confirmation handle is closed: its waiters fail with a not-leader
+    /// error instead of pinning the handler's guard past the shutdown.
+    pub fn stop(&self) {
+        self.stop.stop();
+        if let Some(confirm) = &self.confirm {
+            confirm.close();
+        }
+    }
+
+    /// The signal the sender thread watches, for the code that spawns it.
+    pub(crate) fn stop_signal(&self) -> StopSignal {
+        self.stop.clone()
     }
 
     fn send_inner(&self, entry: JournalEntry, epoch: Option<u64>) -> FsResult<()> {
@@ -1089,6 +1113,43 @@ mod tests {
                 .contains("journal closed before write was confirmed"),
             "unexpected error: {err}"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_releases_a_request_waiting_for_confirmation() -> FsResult<()> {
+        let conf = confirmation_conf("confirm_stop_releases_waiter");
+        let writer = Arc::new(build_writer(&conf)?);
+        let confirm = writer
+            .clone_confirm()
+            .expect("confirmation must be enabled for openraft quorum writes");
+        confirm.confirm(3);
+
+        // A request whose write is in flight: its ticket is past the watermark,
+        // so nothing but the stop can ever complete it.
+        let pending = {
+            let writer = writer.clone();
+            tokio::spawn(async move { writer.wait_confirmed(JournalTicket::new(9)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!pending.is_finished(), "the wait must still be pending");
+
+        writer.stop();
+
+        let err = tokio::time::timeout(Duration::from_secs(1), pending)
+            .await
+            .expect("stop must release a waiter instead of leaving it pending")
+            .expect("waiter task should not panic")
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("journal closed before write was confirmed"),
+            "unexpected error: {err}"
+        );
+
+        // Confirmed tickets keep succeeding, and a second stop is harmless.
+        writer.wait_confirmed(JournalTicket::new(3)).await?;
+        writer.stop();
         Ok(())
     }
 

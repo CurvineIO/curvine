@@ -58,6 +58,19 @@ where
     }
 
     pub fn with_rt(rt: Arc<Runtime>, conf: ServerConf, service: S) -> Self {
+        Self::with_rt_and_stop(rt, conf, service, Arc::new(Notify::new()))
+    }
+
+    /// Builds a server whose accept loop also stops on a caller-owned handle.
+    ///
+    /// A component that hands its stop handle out before `start` can be shut
+    /// down by whoever holds the handle, even when it never sees the server.
+    pub fn with_rt_and_stop(
+        rt: Arc<Runtime>,
+        conf: ServerConf,
+        service: S,
+        stop: Arc<Notify>,
+    ) -> Self {
         let addr = InetAddr::new(conf.hostname.clone(), conf.port);
 
         RpcServer {
@@ -66,7 +79,7 @@ where
             conf,
             addr,
             monitor: ServerMonitor::new(),
-            stop: Arc::new(Notify::new()),
+            stop,
             shutdown_hook: Mutex::new(vec![]),
         }
     }

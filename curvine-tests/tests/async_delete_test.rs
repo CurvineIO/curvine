@@ -23,11 +23,12 @@ use curvine_tests::Testing;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-fn get_fs(trash_enabled: bool) -> UnifiedFileSystem {
-    get_fs_and_cluster(trash_enabled).0
+fn get_fs(trash_enabled: bool) -> (Testing, UnifiedFileSystem) {
+    let (testing, fs, _cluster) = get_fs_and_cluster(trash_enabled);
+    (testing, fs)
 }
 
-fn get_fs_and_cluster(trash_enabled: bool) -> (UnifiedFileSystem, Arc<MiniCluster>) {
+fn get_fs_and_cluster(trash_enabled: bool) -> (Testing, UnifiedFileSystem, Arc<MiniCluster>) {
     let testing = Testing::builder()
         .workers(1)
         .mutate_conf(move |conf| conf.master.trash_enabled = trash_enabled)
@@ -35,7 +36,8 @@ fn get_fs_and_cluster(trash_enabled: bool) -> (UnifiedFileSystem, Arc<MiniCluste
         .unwrap();
     let cluster = testing.start_cluster().unwrap();
     let rt = Arc::new(Runtime::new("async-delete-test", 2, 2));
-    (testing.get_unified_fs_with_rt(rt).unwrap(), cluster)
+    let fs = testing.get_unified_fs_with_rt(rt).unwrap();
+    (testing, fs, cluster)
 }
 
 /// True once `/.Trash/.pending` holds no staged entry. The staging tree is
@@ -65,7 +67,7 @@ fn seed(fs: &UnifiedFileSystem, root: &str, dirs: usize, per_dir: usize) {
 #[test]
 fn client_async_delete_stages_instead_of_walking() -> CommonResult<()> {
     for trash_enabled in [false, true] {
-        let fs = get_fs(trash_enabled);
+        let (_testing, fs) = get_fs(trash_enabled);
         let root = format!("/async-client-trash-{trash_enabled}");
         seed(&fs, &root, 4, 50);
         let path = Path::from_str(root.clone())?;
@@ -102,7 +104,7 @@ fn client_async_delete_stages_instead_of_walking() -> CommonResult<()> {
 /// live cluster and not only in unit tests.
 #[test]
 fn async_delete_space_is_reclaimed_by_the_purger() -> CommonResult<()> {
-    let (fs, cluster) = get_fs_and_cluster(false);
+    let (_testing, fs, cluster) = get_fs_and_cluster(false);
     let path = Path::from_str("/async-client-reclaim")?;
     seed(&fs, "/async-client-reclaim", 2, 20);
 
@@ -141,7 +143,7 @@ fn bench_sync_vs_async_delete() -> CommonResult<()> {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(5_000);
-    let (fs, cluster) = get_fs_and_cluster(false);
+    let (_testing, fs, cluster) = get_fs_and_cluster(false);
 
     // Warm the client and the master connection so the first call is not skewed.
     let warm = Path::from_str("/bench-warm")?;

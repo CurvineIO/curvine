@@ -229,6 +229,17 @@ impl MasterMonitor {
         self.monitor.advance_state(RoleState::Exit, true)
     }
 
+    /// Ends this node's journal and every loop gated on it.
+    ///
+    /// `journal_ctl` is a read-only handle on the raft role monitor's control,
+    /// so a state advance is ignored here and the state is stored directly.
+    /// This stops the raft driver and makes every `LoopTask` that reads
+    /// `is_stop` terminate. It does not notify the role listeners: the raft
+    /// driver publishes `Exit` itself when its loop ends.
+    pub fn request_exit(&self) {
+        self.journal_ctl.set_state(RoleState::Exit);
+    }
+
     pub fn new_listener(&self) -> StateListener {
         self.monitor.new_listener()
     }

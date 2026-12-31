@@ -323,6 +323,12 @@ impl EmbeddedTransfer {
         &self.rt
     }
 
+    /// The shared runtime handle, for a host that must keep routing work onto
+    /// it without holding the service itself.
+    pub fn runtime_arc(&self) -> &Arc<Runtime> {
+        &self.rt
+    }
+
     pub fn store_backend_label(&self) -> &'static str {
         self.store_backend
     }

@@ -27,6 +27,7 @@ use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use log::{error, info};
 use serde_json::json;
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 use tower::ServiceBuilder;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
@@ -46,6 +47,7 @@ pub struct WebServer<S> {
     conf: ServerConf,
     address: InetAddr,
     monitor: ServerMonitor,
+    stop: Arc<Notify>,
 }
 
 impl<S> WebServer<S>
@@ -62,6 +64,7 @@ where
             conf,
             address,
             monitor: ServerMonitor::new(),
+            stop: Arc::new(Notify::new()),
         }
     }
 
@@ -73,7 +76,17 @@ where
             conf,
             address,
             monitor: ServerMonitor::new(),
+            stop: Arc::new(Notify::new()),
         }
+    }
+
+    /// Stops the server when `notify_one` is called on the returned handle.
+    ///
+    /// `start` consumes the server, so callers that must shut it down later
+    /// take the handle first. A notify issued before the serve loop waits is
+    /// kept as a permit, so the stop cannot be lost.
+    pub fn stop_handle(&self) -> Arc<Notify> {
+        self.stop.clone()
     }
 
     pub fn bind_port(&self) -> u16 {
@@ -162,6 +175,7 @@ where
 
         server.monitor.advance_shutdown();
         server.monitor.advance_stop();
+        info!("WebServer [{}] stopped", server.conf.name);
 
         // Drop the server (and possibly its dedicated runtime) outside the async context
         // to avoid Tokio panics when WebServer::new() owns the only runtime reference.
@@ -215,7 +229,12 @@ where
                         )
                     })),
             );
-        axum::serve(listener, app).await?;
+        let stop = self.stop.clone();
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                stop.notified().await;
+            })
+            .await?;
         Ok(())
     }
 
