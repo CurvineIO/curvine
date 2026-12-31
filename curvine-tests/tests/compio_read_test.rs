@@ -159,6 +159,27 @@ fn tokio_client_reads_through_compio_worker_with_same_shard_local_file_io() -> C
         let open = open_block_files(data_dir);
         assert!(open.is_empty(), "left open after the read: {open:?}");
 
+        // A request with another id ends the session, and its file is closed.
+        let conf = testing.get_active_cluster_conf()?.client;
+        let blocks = fs.get_block_locations(&path).await?;
+        let located = &blocks.block_locs[0];
+        for complete in [false, true] {
+            let client = fs.fs_context().acquire_read(&located.locs[0]).await?;
+            client
+                .open_block(&conf, &located.block, 0, located.block.len, 1, 0, false)
+                .await?;
+            assert!(!open_block_files(data_dir).is_empty());
+            let error = if complete {
+                client.read_commit(&located.block, 2, 1).await.unwrap_err()
+            } else {
+                client.send_read(2, 1, None).await?;
+                client.receive_read(2, 1).await.unwrap_err()
+            };
+            assert!(error.to_string().contains("req_id mismatch"), "{error}");
+            let open = open_block_files(data_dir);
+            assert!(open.is_empty(), "left open after an error: {open:?}");
+        }
+
         // Only the logical length grows, so the Worker has no bytes for the tail.
         let sparse_len = expected.len() + 200_000;
         fs.resize(&path, FileAllocOpts::with_truncate(sparse_len as i64))
