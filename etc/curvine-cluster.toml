@@ -310,10 +310,11 @@ log = { level = "info", log_dir = "logs", file_name = "worker.log" }
 # command_capacity = 1024          # accepted connections waiting for a shard, at most 65536
 # ring_capacity = 4096             # at most 32768
 # event_interval = 128
-# Connections that read blocks, per shard. Each open remote reader holds one,
-# and so does each idle one a client keeps. Further connections are closed: the
-# read fails with "There is no available worker", and the Worker logs
-# "Compio shard connection limit reached". Raise this, or shards, for more readers.
+# Connections that read blocks, per shard. Each open block reader holds one, also
+# a short-circuit reader, and so does each idle read connection a client keeps.
+# Further connections are closed: the read fails with "There is no available
+# worker", and the Worker logs "Compio shard connection limit reached". Raise
+# this, or shards, for more readers.
 # max_connections_per_shard = 1024
 # max_frame_size = 67108864        # largest RPC frame, in bytes
 
