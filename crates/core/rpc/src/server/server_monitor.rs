@@ -75,7 +75,7 @@ impl ServerStateListener {
     }
 
     pub async fn wait_shutdown(&mut self) -> CommonResult<()> {
-        self.0.wait_state(ServerState::Shutdown).await
+        self.0.wait_progress(ServerState::Shutdown).await
     }
 
     pub async fn wait_stop(&mut self) -> CommonResult<()> {
@@ -116,6 +116,7 @@ impl ServerStateListener {
 mod tests {
     use super::*;
     use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+    use std::time::Duration;
 
     #[test]
     fn wait_startup_fails_when_shutdown_before_running() {
@@ -140,5 +141,129 @@ mod tests {
             monitor.advance_running();
             listener.wait_startup().await.unwrap();
         });
+    }
+
+    #[tokio::test]
+    async fn wait_shutdown_succeeds_when_shutdown() {
+        let monitor = ServerMonitor::new();
+        let mut listener = monitor.new_listener();
+        monitor.advance_shutdown();
+
+        tokio::time::timeout(Duration::from_secs(2), listener.wait_shutdown())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_shutdown_succeeds_after_stop() {
+        let monitor = ServerMonitor::new();
+        let mut listener = monitor.new_listener();
+        monitor.advance_running();
+        monitor.advance_shutdown();
+        monitor.advance_stop();
+
+        tokio::time::timeout(Duration::from_secs(2), listener.wait_shutdown())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_shutdown_succeeds_after_stop_and_monitor_drop() {
+        let monitor = ServerMonitor::new();
+        let mut listener = monitor.new_listener();
+        monitor.advance_running();
+        monitor.advance_shutdown();
+        monitor.advance_stop();
+        drop(monitor);
+
+        tokio::time::timeout(Duration::from_secs(2), listener.wait_shutdown())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_shutdown_pending_listener_survives_overwritten_notification() {
+        let monitor = ServerMonitor::new();
+        monitor.advance_running();
+        let mut listener = monitor.new_listener();
+        let wait = listener.wait_shutdown();
+        tokio::pin!(wait);
+        assert!(futures::poll!(wait.as_mut()).is_pending());
+
+        monitor.advance_shutdown();
+        monitor.advance_stop();
+        drop(monitor);
+
+        tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_shutdown_fails_when_channel_closes_before_shutdown() {
+        for state in [ServerState::Init, ServerState::Running] {
+            let monitor = ServerMonitor::new();
+            if state == ServerState::Running {
+                monitor.advance_running();
+            }
+            let mut listener = monitor.new_listener();
+            drop(monitor);
+
+            let result = tokio::time::timeout(Duration::from_secs(2), listener.wait_shutdown())
+                .await
+                .unwrap();
+            assert!(
+                result.is_err(),
+                "shutdown unexpectedly succeeded at {state:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_shutdown_pending_listener_fails_on_early_channel_close() {
+        let monitor = ServerMonitor::new();
+        monitor.advance_running();
+        let mut listener = monitor.new_listener();
+        let wait = listener.wait_shutdown();
+        tokio::pin!(wait);
+        assert!(futures::poll!(wait.as_mut()).is_pending());
+        drop(monitor);
+
+        let result = tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .unwrap();
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn wait_stop_succeeds_after_stop_and_monitor_drop() {
+        let monitor = ServerMonitor::new();
+        let mut listener = monitor.new_listener();
+        monitor.advance_shutdown();
+        monitor.advance_stop();
+        drop(monitor);
+
+        tokio::time::timeout(Duration::from_secs(2), listener.wait_stop())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_startup_fails_after_stop_and_monitor_drop() {
+        let monitor = ServerMonitor::new();
+        let mut listener = monitor.new_listener();
+        monitor.advance_shutdown();
+        monitor.advance_stop();
+        drop(monitor);
+
+        let result = tokio::time::timeout(Duration::from_secs(2), listener.wait_startup())
+            .await
+            .unwrap();
+        assert!(result.is_err());
     }
 }
