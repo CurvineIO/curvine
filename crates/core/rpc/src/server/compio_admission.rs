@@ -15,7 +15,7 @@
 //! Limits that the connections of one Compio shard share for their file reads.
 
 use curvine_io::{IOError, IOResult};
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
@@ -26,6 +26,8 @@ pub(super) struct ReadAdmission {
     operations: Semaphore,
     bytes: Arc<Semaphore>,
     max_bytes: usize,
+    /// Reads waiting for bytes.
+    waiting: Cell<usize>,
 }
 
 impl ReadAdmission {
@@ -34,6 +36,7 @@ impl ReadAdmission {
             operations: Semaphore::new(max_operations),
             bytes: Arc::new(Semaphore::new(max_bytes)),
             max_bytes,
+            waiting: Cell::new(0),
         }
     }
 
@@ -58,14 +61,36 @@ impl ReadAdmission {
                     self.max_bytes
                 ))
             })?;
+        let _waiting = Waiting::new(&self.waiting);
         let permit = self.bytes.clone().acquire_many_owned(permits).await;
         permit.map_err(|_| IOError::create("read admission is closed"))
+    }
+
+    /// Whether a read is waiting for bytes that unsent responses hold.
+    pub(super) fn is_waited_for(&self) -> bool {
+        self.waiting.get() > 0
     }
 
     /// Take one of the in-flight reads.
     pub(super) async fn operation(&self) -> IOResult<SemaphorePermit<'_>> {
         let permit = self.operations.acquire().await;
         permit.map_err(|_| IOError::create("read admission is closed"))
+    }
+}
+
+/// Counts a read as waiting until it is admitted or dropped.
+struct Waiting<'a>(&'a Cell<usize>);
+
+impl<'a> Waiting<'a> {
+    fn new(count: &'a Cell<usize>) -> Self {
+        count.set(count.get() + 1);
+        Self(count)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
     }
 }
 
@@ -107,7 +132,16 @@ mod tests {
             );
 
             // What the response holds counts, also beyond the bytes of the file.
-            assert!(waits(second.read_local_file(0, 1, 3)).await);
+            let waiting = async {
+                let waits = waits(second.read_local_file(0, 1, 3)).await;
+                (waits, reads.is_waited_for())
+            };
+            let during = async {
+                compio::time::sleep(Duration::from_millis(10)).await;
+                reads.is_waited_for()
+            };
+            // An abandoned wait no longer counts.
+            assert_eq!(futures::join!(waiting, during), ((true, false), true));
             assert_eq!(&second.read_local_file(0, 2, 2).await.unwrap()[..], b"01");
 
             second.release_reads();
