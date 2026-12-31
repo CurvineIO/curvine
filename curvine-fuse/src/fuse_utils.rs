@@ -50,9 +50,12 @@ pub struct FuseUtils;
 thread_local! {
     static PROC_STATUS_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PROC_STATUS_OVERRIDE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-    static NSS_UID_OVERRIDE: std::cell::RefCell<HashMap<String, Option<u32>>> =
+    static NSS_UID_OVERRIDE: std::cell::RefCell<HashMap<String, std::collections::VecDeque<Option<u32>>>> =
         std::cell::RefCell::new(HashMap::new());
     static NSS_UID_OVERRIDE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static NSS_GID_OVERRIDE: std::cell::RefCell<HashMap<String, std::collections::VecDeque<Option<u32>>>> =
+        std::cell::RefCell::new(HashMap::new());
+    static NSS_GID_OVERRIDE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -582,7 +585,7 @@ impl FuseUtils {
         }
     }
 
-    async fn resolve_status_uid_async(conf_uid: u32, owner: &str) -> u32 {
+    pub(crate) async fn resolve_status_uid_async(conf_uid: u32, owner: &str) -> u32 {
         if owner.is_empty() {
             return conf_uid;
         }
@@ -591,10 +594,14 @@ impl FuseUtils {
         }
         #[cfg(test)]
         if let Some(overridden) = NSS_UID_OVERRIDE.with(|overrides| {
-            let overrides = overrides.borrow();
-            overrides.get(owner).map(|value| {
+            let mut overrides = overrides.borrow_mut();
+            overrides.get_mut(owner).map(|values| {
                 NSS_UID_OVERRIDE_READS.with(|reads| reads.set(reads.get() + 1));
-                *value
+                if values.len() > 1 {
+                    values.pop_front().unwrap()
+                } else {
+                    *values.front().unwrap()
+                }
             })
         }) {
             return overridden.unwrap_or(conf_uid);
@@ -610,12 +617,26 @@ impl FuseUtils {
             .unwrap_or(conf_uid)
     }
 
-    async fn resolve_status_gid_async(conf_gid: u32, group: &str) -> u32 {
+    pub(crate) async fn resolve_status_gid_async(conf_gid: u32, group: &str) -> u32 {
         if group.is_empty() {
             return conf_gid;
         }
         if let Ok(numeric_gid) = group.parse::<u32>() {
             return numeric_gid;
+        }
+        #[cfg(test)]
+        if let Some(overridden) = NSS_GID_OVERRIDE.with(|overrides| {
+            let mut overrides = overrides.borrow_mut();
+            overrides.get_mut(group).map(|values| {
+                NSS_GID_OVERRIDE_READS.with(|reads| reads.set(reads.get() + 1));
+                if values.len() > 1 {
+                    values.pop_front().unwrap()
+                } else {
+                    *values.front().unwrap()
+                }
+            })
+        }) {
+            return overridden.unwrap_or(conf_gid);
         }
         if let Some(cached) = sys::peek_gid_by_name(group) {
             return cached.unwrap_or(conf_gid);
@@ -628,7 +649,7 @@ impl FuseUtils {
             .unwrap_or(conf_gid)
     }
 
-    fn cached_status_uid(conf_uid: u32, owner: &str) -> Option<u32> {
+    pub(crate) fn cached_status_uid(conf_uid: u32, owner: &str) -> Option<u32> {
         if owner.is_empty() {
             Some(conf_uid)
         } else if let Ok(numeric_uid) = owner.parse::<u32>() {
@@ -645,7 +666,7 @@ impl FuseUtils {
         }
     }
 
-    fn cached_status_gid(conf_gid: u32, group: &str) -> Option<u32> {
+    pub(crate) fn cached_status_gid(conf_gid: u32, group: &str) -> Option<u32> {
         if group.is_empty() {
             Some(conf_gid)
         } else if let Ok(numeric_gid) = group.parse::<u32>() {
@@ -660,16 +681,6 @@ impl FuseUtils {
                 Some(conf_gid)
             }
         }
-    }
-
-    pub(crate) fn cached_status_identities(
-        conf: &FuseConf,
-        status: &FileStatus,
-    ) -> Option<(u32, u32)> {
-        Some((
-            Self::cached_status_uid(conf.uid, &status.owner)?,
-            Self::cached_status_gid(conf.gid, &status.group)?,
-        ))
     }
 
     pub(crate) async fn resolve_status_identities_async(
@@ -883,7 +894,9 @@ impl FuseUtils {
     #[cfg(test)]
     pub(crate) fn set_nss_uid_lookup_override(name: &str, value: Option<u32>) {
         NSS_UID_OVERRIDE.with(|overrides| {
-            overrides.borrow_mut().insert(name.to_owned(), value);
+            overrides
+                .borrow_mut()
+                .insert(name.to_owned(), std::collections::VecDeque::from([value]));
         });
     }
 
@@ -896,6 +909,36 @@ impl FuseUtils {
     #[cfg(test)]
     pub(crate) fn nss_uid_lookup_override_reads() -> usize {
         NSS_UID_OVERRIDE_READS.with(|reads| reads.get())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_nss_identity_sequences(owner: &str, group: &str) {
+        NSS_UID_OVERRIDE.with(|overrides| {
+            overrides.borrow_mut().insert(
+                owner.to_owned(),
+                std::collections::VecDeque::from([None, Some(1000)]),
+            );
+        });
+        NSS_GID_OVERRIDE.with(|overrides| {
+            overrides.borrow_mut().insert(
+                group.to_owned(),
+                std::collections::VecDeque::from([None, Some(2000)]),
+            );
+        });
+        NSS_UID_OVERRIDE_READS.with(|reads| reads.set(0));
+        NSS_GID_OVERRIDE_READS.with(|reads| reads.set(0));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_nss_identity_sequences() {
+        Self::clear_nss_uid_lookup_overrides();
+        NSS_GID_OVERRIDE.with(|overrides| overrides.borrow_mut().clear());
+        NSS_GID_OVERRIDE_READS.with(|reads| reads.set(0));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn nss_gid_lookup_override_reads() -> usize {
+        NSS_GID_OVERRIDE_READS.with(|reads| reads.get())
     }
 
     async fn try_caller_process_status(pid: u32) -> Option<CallerProcessStatus> {
@@ -1633,8 +1676,11 @@ mod tests {
             .unwrap();
         assert_eq!((async_attr.uid, async_attr.gid), (conf.uid, conf.gid));
         assert_eq!(
-            FuseUtils::cached_status_identities(&conf, &status),
-            Some((conf.uid, conf.gid))
+            (
+                FuseUtils::cached_status_uid(conf.uid, &status.owner),
+                FuseUtils::cached_status_gid(conf.gid, &status.group),
+            ),
+            (Some(conf.uid), Some(conf.gid))
         );
 
         let sync_attr = FuseUtils::status_to_attr(&conf, &status).unwrap();

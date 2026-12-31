@@ -62,23 +62,59 @@ struct ReaddirEntry {
 
 const READDIR_MAX_IDENTITY_RESOLUTION_ROUNDS: usize = 4;
 
+#[derive(Default)]
+struct ReaddirIdentities {
+    uids: HashMap<String, u32>,
+    gids: HashMap<String, u32>,
+}
+
+impl ReaddirIdentities {
+    fn cached(&mut self, conf: &FuseConf, status: &FileStatus) -> Option<(u32, u32)> {
+        if !self.uids.contains_key(&status.owner) {
+            if let Some(uid) = FuseUtils::cached_status_uid(conf.uid, &status.owner) {
+                self.uids.insert(status.owner.clone(), uid);
+            }
+        }
+        if !self.gids.contains_key(&status.group) {
+            if let Some(gid) = FuseUtils::cached_status_gid(conf.gid, &status.group) {
+                self.gids.insert(status.group.clone(), gid);
+            }
+        }
+        Some((
+            *self.uids.get(&status.owner)?,
+            *self.gids.get(&status.group)?,
+        ))
+    }
+
+    async fn resolve(&mut self, conf: &FuseConf, status: &FileStatus) -> (u32, u32) {
+        let uid = self.uids.get(&status.owner).copied();
+        let gid = self.gids.get(&status.group).copied();
+        let (uid, gid) = tokio::join!(
+            async {
+                match uid {
+                    Some(uid) => uid,
+                    None => FuseUtils::resolve_status_uid_async(conf.uid, &status.owner).await,
+                }
+            },
+            async {
+                match gid {
+                    Some(gid) => gid,
+                    None => FuseUtils::resolve_status_gid_async(conf.gid, &status.group).await,
+                }
+            }
+        );
+        self.uids.insert(status.owner.clone(), uid);
+        self.gids.insert(status.group.clone(), gid);
+        (uid, gid)
+    }
+}
+
 async fn status_to_attr_with_request_identities(
     conf: &FuseConf,
     status: &FileStatus,
-    identities: &mut HashMap<(String, String), (u32, u32)>,
+    identities: &mut ReaddirIdentities,
 ) -> FuseResult<fuse_attr> {
-    let key = (status.owner.clone(), status.group.clone());
-    let (uid, gid) = match identities.get(&key).copied() {
-        Some(ids) => ids,
-        None => {
-            let ids = match FuseUtils::cached_status_identities(conf, status) {
-                Some(ids) => ids,
-                None => FuseUtils::resolve_status_identities_async(conf, status).await,
-            };
-            identities.insert(key, ids);
-            ids
-        }
-    };
+    let (uid, gid) = identities.resolve(conf, status).await;
     FuseUtils::status_to_attr_with_identities(conf, status, uid, gid)
 }
 
@@ -542,7 +578,7 @@ impl CurvineFileSystem {
         // the smallest dirent header bounds the number of entries the reply can hold.
         let max_fit = budget / std::mem::size_of::<fuse_dirent>();
         let mut pending = Vec::with_capacity(batch.len().min(max_fit));
-        let mut identities: HashMap<(String, String), (u32, u32)> = HashMap::new();
+        let mut identities = ReaddirIdentities::default();
         while let Some(status) = batch.pop_front() {
             let len = FuseDirentList::dirent_len(plus, &status.name);
             if len > budget {
@@ -576,17 +612,7 @@ impl CurvineFileSystem {
                         &entry.status.name,
                         entry.status.as_ref(),
                     )?;
-                    let key = (display_status.owner.clone(), display_status.group.clone());
-                    let resolved = if let Some(ids) = identities.get(&key).copied() {
-                        Some(ids)
-                    } else {
-                        let cached =
-                            FuseUtils::cached_status_identities(&self.conf, &display_status);
-                        if let Some(ids) = cached {
-                            identities.insert(key, ids);
-                        }
-                        cached
-                    };
+                    let resolved = identities.cached(&self.conf, &display_status);
                     if let Some((uid, gid)) = resolved {
                         entry.attr = FuseUtils::status_to_attr_with_identities(
                             &self.conf,
@@ -626,8 +652,7 @@ impl CurvineFileSystem {
                 );
             }
             for status in unresolved {
-                let ids = FuseUtils::resolve_status_identities_async(&self.conf, &status).await;
-                identities.insert((status.owner, status.group), ids);
+                identities.resolve(&self.conf, &status).await;
             }
         }
 
@@ -4676,6 +4701,121 @@ mod tests {
             dir.get_inode(FUSE_ROOT_ID, Some("c")).is_none(),
             "an entry the kernel never received must not take a lookup ref"
         );
+    }
+
+    fn check_readdir_shared_identity_snapshot(shared_owner: bool) {
+        use super::CurvineFileSystem;
+        use crate::fs::state::DirHandle;
+        use crate::raw::fuse_abi::{fuse_attr, fuse_direntplus, fuse_entry_out, fuse_read_in};
+        use crate::raw::FuseDirentList;
+        use crate::{FuseUtils, FUSE_ROOT_ID};
+        use curvine_config::ClusterConf;
+        use curvine_fs_api::ListStream;
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use std::mem::offset_of;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        let mut conf = ClusterConf::default();
+        conf.fuse.metrics_enabled = false;
+        conf.fuse.uid = 4321;
+        conf.fuse.gid = 4322;
+        let fs = CurvineFileSystem::new(conf, rt.clone()).unwrap();
+        let owner = "curvine-sequenced-nss-owner-3196";
+        let group = "curvine-sequenced-nss-group-3196";
+        let children = ["a", "b"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let mut status = FileStatus::with_name(800 + i as i64, name.to_string(), false);
+                status.owner = if shared_owner {
+                    owner.to_string()
+                } else {
+                    (100 + i).to_string()
+                };
+                status.group = if shared_owner {
+                    (200 + i).to_string()
+                } else {
+                    group.to_string()
+                };
+                status
+            })
+            .collect();
+        let path = fs.state.get_path(FUSE_ROOT_ID).unwrap();
+        fs.state.insert_dir_handle(Arc::new(DirHandle::new(
+            FUSE_ROOT_ID,
+            12,
+            &path,
+            16,
+            ListStream::from_vec(children),
+        )));
+        let stride = FuseDirentList::dirent_len(true, "a");
+        let arg = fuse_read_in {
+            fh: 12,
+            size: (stride * 2) as u32,
+            ..Default::default()
+        };
+        let mut header = hdr(0, 0, 0);
+        header.nodeid = FUSE_ROOT_ID;
+        FuseUtils::set_nss_identity_sequences(owner, group);
+        let result = rt.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                fs.read_dir_common_inner(&header, &arg, true),
+            )
+            .await
+            .expect("READDIR identity resolution must remain bounded")
+            .unwrap()
+        });
+        let (reply, emitted) = result;
+        assert_eq!(emitted, 2);
+        let reply = reply.take();
+        let attr_offset = offset_of!(fuse_direntplus, entry_out) + offset_of!(fuse_entry_out, attr);
+        let field_offset = attr_offset
+            + if shared_owner {
+                offset_of!(fuse_attr, uid)
+            } else {
+                offset_of!(fuse_attr, gid)
+            };
+        let ids: Vec<u32> = reply
+            .chunks_exact(stride)
+            .map(|entry| {
+                u32::from_ne_bytes(entry[field_offset..field_offset + 4].try_into().unwrap())
+            })
+            .collect();
+        assert_eq!(ids, vec![if shared_owner { 4321 } else { 4322 }; 2]);
+        if shared_owner {
+            assert_eq!(FuseUtils::nss_uid_lookup_override_reads(), 1);
+            assert_eq!(
+                rt.block_on(FuseUtils::resolve_status_uid_async(4321, owner)),
+                1000
+            );
+        } else {
+            assert_eq!(FuseUtils::nss_gid_lookup_override_reads(), 1);
+            assert_eq!(
+                rt.block_on(FuseUtils::resolve_status_gid_async(4322, group)),
+                2000
+            );
+        }
+        FuseUtils::clear_nss_identity_sequences();
+        let tree = fs.state.dir_read();
+        for name in ["a", "b"] {
+            assert_eq!(
+                tree.get_inode(FUSE_ROOT_ID, Some(name)).unwrap().n_lookup(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn readdir_same_owner_different_groups_share_uid_snapshot() {
+        check_readdir_shared_identity_snapshot(true);
+    }
+
+    #[test]
+    fn readdir_same_group_different_owners_share_gid_snapshot() {
+        check_readdir_shared_identity_snapshot(false);
     }
 
     #[test]
