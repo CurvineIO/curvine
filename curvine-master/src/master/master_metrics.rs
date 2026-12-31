@@ -19,7 +19,8 @@ use crate::master::meta::inode::ttl::TtlBucket;
 use crate::master::Master;
 use curvine_core_error::CommonResult;
 use curvine_metrics::{
-    Counter, CounterVec, Gauge, GaugeVec, HistogramVec, MetricFamilyType, Metrics, Metrics as m,
+    Counter, CounterVec, Gauge, GaugeVec, Histogram, HistogramVec, MetricFamilyType, Metrics,
+    Metrics as m,
 };
 use curvine_model::{
     MetricType, MetricValue, ReadCacheReservationEvents, ReadCacheSkipReason, WorkerInfo,
@@ -239,6 +240,8 @@ pub struct MasterMetrics {
     // expire every session and release its lock ownership.
     pub(crate) rpc_queue_duration: HistogramVec,
 
+    pub(crate) rpc_wait_journal_duration: Histogram,
+
     // for quota eviction (LRU)
     pub(crate) eviction_lru_cache_size: Gauge,
     pub(crate) eviction_trigger_count: Counter,
@@ -444,6 +447,12 @@ impl MasterMetrics {
                 "rpc_queue_duration",
                 "Latency(us) from request receipt to handler execution start, by executor pool (main/actor)",
                 &["executor"],
+                &buckets,
+            )?,
+
+            rpc_wait_journal_duration: m::new_histogram_with_buckets(
+                "rpc_wait_journal_duration",
+                "Latency(us) waiting for journal confirmation before reply",
                 &buckets,
             )?,
 

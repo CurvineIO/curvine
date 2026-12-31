@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::mock_endpoint::flush_pending_recvs;
 use super::mock_ep::MockEp;
 use super::mock_shared::{lock, MockShared};
 use std::sync::Arc;
@@ -44,15 +45,32 @@ impl Drop for ConnectGuard {
             return;
         }
         let _conn = lock(&self.shared.conn);
-        let mut state = lock(&self.ep.state);
-        if state.connecting != Some(self.target_id) {
-            return;
+        {
+            let mut state = lock(&self.ep.state);
+            let was_connecting = state.connecting == Some(self.target_id);
+            let was_connected = state.remote == Some(self.target_id);
+            if !was_connecting && !was_connected {
+                return;
+            }
+            if was_connecting {
+                state.connecting = None;
+            }
+            if was_connected {
+                state.remote = None;
+                if !state.closed {
+                    flush_pending_recvs(&mut state);
+                }
+            }
         }
-        state.connecting = None;
-        drop(state);
         if let Ok(target) = self.shared.ep(self.target_id) {
             let mut target_state = lock(&target.state);
             target_state.pending_conn.retain(|id| *id != self.ep.id);
+            if target_state.remote == Some(self.ep.id) {
+                target_state.remote = None;
+                if !target_state.closed {
+                    flush_pending_recvs(&mut target_state);
+                }
+            }
         }
     }
 }

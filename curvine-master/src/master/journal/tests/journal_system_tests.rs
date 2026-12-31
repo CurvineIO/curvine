@@ -125,6 +125,12 @@ mod data_dir_tests {
             conf.journal.worker_threads = 2;
             conf.format_master = stage == "format";
             let master = JournalSystem::from_conf(&conf)?;
+            // Shutdown does not join the UFS replayer task, which can still hold
+            // the last handles to the journal and meta RocksDB. If it closes them
+            // while this process runs its exit handlers, RocksDB aborts with
+            // `pthread lock: Invalid argument`. Keep both open until exit, as they
+            // already are whenever the replayer is still asleep.
+            let open_stores = (master.log_store(), master.fs());
             if stage == "write" {
                 let store = master.raft_journal.log_store();
                 store.append(&[raft::eraftpb::Entry {
@@ -141,6 +147,7 @@ mod data_dir_tests {
                 assert_eq!(master.raft_journal.log_store().scan_entries(1, 2)?.len(), 1);
             }
             master.shutdown();
+            std::mem::forget(open_stores);
             return Ok(());
         }
         for backend in ["rocksdb", "engine"] {

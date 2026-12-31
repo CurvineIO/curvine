@@ -1298,33 +1298,31 @@ impl OpendalFileSystem {
         .await
     }
 
-    fn probe_paths(&self, path: &Path, prefer_dir: bool) -> FsResult<(String, String)> {
-        if prefer_dir {
-            Ok((self.get_dir_path(path)?, self.get_object_path(path)?))
-        } else {
-            Ok((self.get_object_path(path)?, self.get_dir_path(path)?))
-        }
-    }
-
     async fn get_file_status_ordered(
         &self,
         path: &Path,
         prefer_dir: bool,
     ) -> FsResult<Option<FileStatus>> {
-        let (first_path, second_path) = self.probe_paths(path, prefer_dir)?;
+        let object_path = self.get_object_path(path)?;
+        let dir_path = self.get_dir_path(path)?;
 
-        let mut metadata = self.get_object_status(&first_path).await?;
-
-        if metadata.is_none() {
-            metadata = self.get_object_status(&second_path).await?;
-        }
+        let metadata = if prefer_dir {
+            match self.get_object_status(&dir_path).await? {
+                Some(m) => Some(m),
+                None => self.get_object_status(&object_path).await?,
+            }
+        } else {
+            match self.get_object_status(&object_path).await? {
+                Some(m) => Some(m),
+                None => self.get_object_status(&dir_path).await?,
+            }
+        };
 
         Ok(metadata.map(|m| Self::read_status(path, &m)))
     }
 
     pub async fn get_file_status(&self, path: &Path) -> FsResult<Option<FileStatus>> {
-        self.get_file_status_ordered(path, !path.likely_file())
-            .await
+        self.get_file_status_ordered(path, false).await
     }
 
     /// Stat `path`, probing the shape `is_dir` picks first and falling back to the other on NotFound.
@@ -1617,7 +1615,7 @@ impl FileSystem<OpendalWriter, OpendalReader> for OpendalFileSystem {
     }
 
     async fn get_status(&self, path: &Path) -> FsResult<FileStatus> {
-        self.get_status_hinted(path, !path.likely_file()).await
+        self.get_status_hinted(path, false).await
     }
 
     async fn list_status(&self, path: &Path) -> FsResult<Vec<FileStatus>> {
