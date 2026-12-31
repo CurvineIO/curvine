@@ -34,7 +34,7 @@ fn main() -> CommonResult<()> {
 
     match &cli.cmd {
         None | Some(FuseSubcommand::Mount(_)) => run_mount(cli.resolve_runtime_args()),
-        Some(FuseSubcommand::ValidateConfig(_)) => run_validate_config(cli.resolve_runtime_args()),
+        Some(FuseSubcommand::ValidateConfig(args)) => run_validate_config(args.clone()),
         Some(FuseSubcommand::ListConfigFlags(args)) => run_list_config_flags(args.clone()),
     }
 }

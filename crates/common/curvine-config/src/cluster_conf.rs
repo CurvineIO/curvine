@@ -106,8 +106,13 @@ impl ClusterConf {
     /// See [`crate::pipeline`] for layer semantics.
     pub fn from<T: AsRef<str>>(path: T) -> CommonResult<Self> {
         let text = pipeline::read_file_text(path.as_ref())?;
-        validation::warn_unknown_keys(&text);
-        let doc = pipeline::build_document(&text, &[])?;
+        Self::from_toml(&text)
+    }
+
+    /// Apply the file loader's pipeline to an already-read configuration.
+    pub fn from_toml(text: &str) -> CommonResult<Self> {
+        validation::warn_unknown_keys(text);
+        let doc = pipeline::build_document(text, &[])?;
         let mut conf: Self = doc.try_into()?;
         conf.normalize_whitespace();
         conf.validate()?;

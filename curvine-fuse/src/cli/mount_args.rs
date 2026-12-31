@@ -70,7 +70,10 @@ pub struct FuseMountArgs {
 impl FuseMountArgs {
     /// Parses the cluster configuration file and applies CLI overrides.
     pub fn get_conf(&self) -> CommonResult<ClusterConf> {
-        let mut conf = ClusterConf::from(&self.conf)?;
+        self.apply_to(ClusterConf::from(&self.conf)?)
+    }
+
+    fn apply_to(&self, mut conf: ClusterConf) -> CommonResult<ClusterConf> {
         println!("Loaded configuration from {}", self.conf);
 
         // Generated [fuse] overrides — one apply_to instead of ~30 branches.
@@ -134,14 +137,17 @@ pub struct FuseRuntimeArgs {
 impl FuseRuntimeArgs {
     /// Loads cluster config from mount flags and applies `--client.*` overrides.
     pub fn get_conf(&self) -> CommonResult<ClusterConf> {
-        let mut conf = self.mount.get_conf()?;
+        self.apply_to(ClusterConf::from(self.conf_path())?)
+    }
+
+    pub(super) fn apply_to(&self, conf: ClusterConf) -> CommonResult<ClusterConf> {
+        let mut conf = self.mount.apply_to(conf)?;
         self.client.apply_to(&mut conf.client)?;
         conf.client.init()?;
         Ok(conf)
     }
 
-    /// Path to the configuration file that `get_conf` loads from. Used by
-    /// `validate-config` to re-read the raw TOML for unknown-key detection.
+    /// Path to the configuration file that `get_conf` loads from.
     pub fn conf_path(&self) -> &str {
         &self.mount.conf
     }

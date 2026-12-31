@@ -12,26 +12,35 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::cli::FuseRuntimeArgs;
-use curvine_config::FuseConf;
-use curvine_core_error::CommonResult;
-use std::fs::read_to_string;
+use crate::cli::ValidateConfigArgs;
+use curvine_config::{pipeline, ClusterConf, FuseConf};
+use curvine_core_error::{err_box, CommonResult};
 
 /// Validates configuration by loading and initializing cluster settings without mounting.
 ///
-/// Beyond `get_conf`'s hard load/parse checks, surfaces four runtime-only problems:
+/// Checks the original TOML for ignored FUSE keys, then validates runtime settings:
 ///   - `fuse.state_dir` must be a writable (or creatable) directory — hard error,
 ///     since a bad value fails the SIGUSR1 persist/restore path, often mid-upgrade;
 ///   - `fuse.state_dir` writable by other users without the sticky bit — warning
 ///     only: another user can delete or rename the state file before restore;
 ///   - `fuse.meta_cache_timeout` longer than `fuse.attr_timeout` — warning only:
 ///     there is no master-to-client invalidation push, so the userspace window may
-///     serve metadata the kernel has already dropped;
-///   - unrecognized `[fuse]` TOML keys — warning only, since `FuseConf` ignores
-///     unknown keys (`#[serde(default)]`, no `deny_unknown_fields`): a misspelled
-///     key is silently dropped, so surfacing it lets the user verify intent.
-pub fn run_validate_config(args: FuseRuntimeArgs) -> CommonResult<()> {
-    let conf = args.get_conf()?;
+///     serve metadata the kernel has already dropped.
+pub fn run_validate_config(args: ValidateConfigArgs) -> CommonResult<()> {
+    // Check the same bytes we load, before CLI overrides or state directory creation.
+    let raw = pipeline::read_file_text(args.runtime.conf_path())?;
+    let unknown = FuseConf::unrecognized_fuse_keys_from_toml(&raw)?;
+    if !unknown.is_empty() {
+        let keys = unknown.join(", ");
+        if !args.allow_unknown {
+            return err_box!(
+                "unrecognized [fuse] config keys: {}. Use --allow-unknown to warn instead",
+                keys
+            );
+        }
+        eprintln!("Warning: unrecognized [fuse] config keys: {}", keys);
+    }
+    let conf = args.runtime.apply_to(ClusterConf::from_toml(&raw)?)?;
 
     // (a) state_dir must be a writable directory (create if missing).
     conf.fuse.validate_state_dir()?;
@@ -56,34 +65,6 @@ pub fn run_validate_config(args: FuseRuntimeArgs) -> CommonResult<()> {
         );
     }
 
-    // (d) Warn on unrecognized [fuse] keys. Re-read the raw TOML because the
-    // typed load already discarded them. A read failure here is non-fatal: the
-    // typed load above already succeeded, so we simply skip the key audit.
-    match read_to_string(args.conf_path()) {
-        Ok(raw) => match FuseConf::unrecognized_fuse_keys_from_toml(&raw) {
-            Ok(unknown) if !unknown.is_empty() => {
-                for key in &unknown {
-                    eprintln!(
-                        "Warning: unrecognized [fuse] config key '{}' — possible typo or a \
-                         deprecated/renamed setting; please verify it is still valid",
-                        key
-                    );
-                }
-            }
-            Ok(_) => {}
-            Err(e) => {
-                eprintln!("Warning: could not audit [fuse] keys: {}", e);
-            }
-        },
-        Err(e) => {
-            eprintln!(
-                "Warning: could not re-read config file '{}' for [fuse] key audit: {}",
-                args.conf_path(),
-                e
-            );
-        }
-    }
-
     Ok(())
 }
 
@@ -94,9 +75,9 @@ mod tests {
     use clap::Parser;
     use std::io::Write;
 
-    // Builds FuseRuntimeArgs pointing at a real config file on disk, the same
+    // Builds ValidateConfigArgs pointing at a real config file on disk, the same
     // way the CLI does (`curvine-fuse validate-config --conf <path>`).
-    fn args_for(conf_path: &str) -> FuseRuntimeArgs {
+    fn args_for(conf_path: &str) -> ValidateConfigArgs {
         let cli = FuseCli::try_parse_from(["curvine-fuse", "validate-config", "--conf", conf_path])
             .expect("parse validate-config");
         match cli.cmd {
@@ -134,6 +115,25 @@ state_dir = "{}"
 
         let _ = std::fs::remove_file(&conf);
         let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn validate_config_accepts_aliases_and_only_checks_unknown_keys_in_fuse() {
+        let conf = write_temp_toml(
+            "aliases",
+            "[fuse]\nmnt_per_task = 2\nattr_timeout_ms = 1000\n[worker]\nother_key = true\n",
+        );
+        run_validate_config(args_for(conf.to_str().unwrap())).unwrap();
+        let _ = std::fs::remove_file(conf);
+    }
+
+    #[test]
+    fn allow_unknown_still_rejects_invalid_values() {
+        let conf = write_temp_toml("bad_type", "[fuse]\nio_threads = false\n");
+        let mut args = args_for(conf.to_str().unwrap());
+        args.allow_unknown = true;
+        run_validate_config(args).expect_err("a known field must still have the correct type");
+        let _ = std::fs::remove_file(conf);
     }
 
     #[test]
@@ -184,9 +184,7 @@ state_dir = "{}"
     }
 
     #[test]
-    fn validate_config_ok_but_warns_on_unrecognized_key() {
-        // An unrecognized key does NOT fail validation (warning only); the run
-        // still returns Ok. The warning itself goes to stderr via eprintln.
+    fn validate_config_rejects_unknown_keys_unless_explicitly_allowed() {
         let state_dir = std::env::temp_dir().join(format!("cv_vc_warn_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&state_dir);
         let body = format!(
@@ -195,13 +193,26 @@ state_dir = "{}"
 io_threads = 8
 state_dir = "{}"
 direct_iox = true
+fuse_optz = ["ro"]
 "#,
             state_dir.to_string_lossy()
         );
         let conf = write_temp_toml("warn", &body);
 
-        run_validate_config(args_for(conf.to_str().unwrap()))
-            .expect("unrecognized key must warn, not fail");
+        let mut args = args_for(conf.to_str().unwrap());
+        let err = run_validate_config(args.clone()).unwrap_err().to_string();
+        assert!(
+            err.contains("direct_iox") && err.contains("fuse_optz"),
+            "{err}"
+        );
+        assert!(
+            !state_dir.exists(),
+            "invalid config must not create state_dir"
+        );
+
+        args.allow_unknown = true;
+        run_validate_config(args).expect("compatibility mode should warn and continue");
+        assert!(state_dir.is_dir());
 
         let _ = std::fs::remove_file(&conf);
         let _ = std::fs::remove_dir_all(&state_dir);
