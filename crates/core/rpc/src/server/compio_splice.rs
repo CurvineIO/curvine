@@ -149,11 +149,12 @@ pub(super) fn splice_prefix(
 }
 
 /// Whether a read into a buffer may still serve what `error` stopped: the file
-/// or its filesystem cannot be spliced, or the pipe took less than expected.
+/// or its filesystem cannot be spliced, the pipe took less than expected, or the
+/// splice was interrupted.
 pub(super) fn can_fall_back(error: &io::Error) -> bool {
     matches!(
         error.raw_os_error(),
-        Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP | libc::EAGAIN)
+        Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP | libc::EAGAIN | libc::EINTR)
     )
 }
 
@@ -737,7 +738,13 @@ mod tests {
 
     #[test]
     fn recoverable_splice_errors_are_classified_as_fallback() {
-        for code in [libc::EINVAL, libc::ENOSYS, libc::EOPNOTSUPP, libc::EAGAIN] {
+        for code in [
+            libc::EINVAL,
+            libc::ENOSYS,
+            libc::EOPNOTSUPP,
+            libc::EAGAIN,
+            libc::EINTR,
+        ] {
             assert!(can_fall_back(&io::Error::from_raw_os_error(code)), "{code}");
         }
         for code in [libc::EIO, libc::EBADF, libc::ENOMEM] {
