@@ -128,6 +128,36 @@ impl CompioReadProgress {
     }
 }
 
+/// How far one response has been sent.
+pub(super) struct SendProgress {
+    started: Instant,
+    last: Cell<Instant>,
+}
+
+impl SendProgress {
+    pub(super) fn new() -> Self {
+        let started = Instant::now();
+        Self {
+            started,
+            last: Cell::new(started),
+        }
+    }
+
+    /// The socket has taken some bytes.
+    pub(super) fn sent(&self) {
+        self.last.set(Instant::now());
+    }
+
+    /// Since the socket last took bytes, or since the start.
+    pub(super) fn stalled_for(&self) -> Duration {
+        self.last.get().elapsed()
+    }
+
+    pub(super) fn sending_for(&self) -> Duration {
+        self.started.elapsed()
+    }
+}
+
 /// One encoded response, owned for the whole vectored write.
 ///
 /// The protocol prefix has a fixed size and stays inline, so no allocation is
@@ -164,6 +194,7 @@ impl CompioWriteBuffer {
 async fn write_buffers<W: AsyncWrite>(
     writer: &mut W,
     mut buffers: CompioWriteBuffer,
+    progress: &SendProgress,
 ) -> BufResult<(), CompioWriteBuffer> {
     let total = buffers.total_len();
     let mut written = 0;
@@ -180,7 +211,10 @@ async fn write_buffers<W: AsyncWrite>(
         };
         match result {
             Ok(0) => return BufResult(Err(ErrorKind::WriteZero.into()), buffers),
-            Ok(len) => written += len,
+            Ok(len) => {
+                written += len;
+                progress.sent();
+            }
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
             Err(error) if error.kind() == ErrorKind::WouldBlock && vectored => vectored = false,
             Err(error) => return BufResult(Err(error), buffers),
@@ -304,12 +338,13 @@ impl CompioRpcFrame {
         &self,
         writer: &mut W,
         message: Message,
+        progress: &SendProgress,
     ) -> (IOResult<()>, Option<BytesMut>) {
         let buffers = match self.write_buffer(message) {
             Ok(buffers) => buffers,
             Err(error) => return (Err(error), None),
         };
-        let BufResult(result, buffers) = write_buffers(writer, buffers).await;
+        let BufResult(result, buffers) = write_buffers(writer, buffers, progress).await;
         (
             result.map_err(|error| IOError::with_msg(error, "Compio write RPC frame")),
             buffers.into_reusable_buffer(),
@@ -391,7 +426,7 @@ fn unexpected_eof(expected: usize, received: usize, operation: &'static str) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{CompioReadProgress, CompioRpcFrame, ReceiveTimeoutKind};
+    use super::{CompioReadProgress, CompioRpcFrame, ReceiveTimeoutKind, SendProgress};
     use crate::message::{Builder, Message, HEAD_SIZE, PROTOCOL_USIZE};
     use crate::server::compio_test_util::ring_runtime;
     use bytes::BytesMut;
@@ -668,7 +703,11 @@ mod tests {
                 limit,
                 written: Vec::new(),
             };
-            let (result, _) = block_on(frame.write(&mut writer, request(5, b"header", b"payload")));
+            let (result, _) = block_on(frame.write(
+                &mut writer,
+                request(5, b"header", b"payload"),
+                &SendProgress::new(),
+            ));
             result.unwrap();
             assert_eq!(writer.written, expected, "limit {limit}");
         }
@@ -686,7 +725,11 @@ mod tests {
                     written: Vec::new(),
                 },
             };
-            let (result, _) = block_on(frame.write(&mut writer, request(5, b"header", b"payload")));
+            let (result, _) = block_on(frame.write(
+                &mut writer,
+                request(5, b"header", b"payload"),
+                &SendProgress::new(),
+            ));
             result.unwrap();
             assert_eq!(writer.plain.written, expected, "{sent} bytes sent first");
         }
@@ -702,7 +745,7 @@ mod tests {
             written: Vec::new(),
         };
 
-        let (result, buffer) = block_on(frame.write(&mut writer, message));
+        let (result, buffer) = block_on(frame.write(&mut writer, message, &SendProgress::new()));
 
         result.unwrap();
         assert_eq!(buffer.unwrap().as_ptr(), payload_ptr);
@@ -835,8 +878,9 @@ mod tests {
             let response =
                 received.success_with_data(None, DataSlice::Buffer(BytesMut::from(&payload[..])));
             let response_progress = CompioReadProgress::new();
+            let sent = SendProgress::new();
             let ((written, _), echoed) = futures::join!(
-                frame.write(&mut server_tx, response),
+                frame.write(&mut server_tx, response, &sent),
                 frame.read(&mut client_rx, &response_progress, TIMEOUT, false)
             );
             written.unwrap();

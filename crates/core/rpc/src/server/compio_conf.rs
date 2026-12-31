@@ -60,7 +60,9 @@ pub struct CompioConf {
     /// File reads a shard has in flight at once. Further reads wait.
     pub max_read_ops_per_shard: usize,
     /// Memory a shard's read buffers may hold, from the read until the response
-    /// is sent, such as "256MB". Further reads wait.
+    /// is sent, such as "256MB". Further reads wait. While they do, a client that
+    /// takes nothing of its response for 30 seconds is disconnected, and so is
+    /// one that needs longer than the server's timeout for a whole response.
     pub max_read_bytes_per_shard: String,
 }
 
