@@ -75,7 +75,15 @@ impl ServerStateListener {
     }
 
     pub async fn wait_shutdown(&mut self) -> CommonResult<()> {
-        self.0.wait_state(ServerState::Shutdown).await
+        let shutdown: i8 = ServerState::Shutdown.into();
+        if self.0.current() >= shutdown {
+            return Ok(());
+        }
+        match self.0.wait_progress(shutdown).await {
+            Ok(()) => Ok(()),
+            Err(_) if self.0.current() >= shutdown => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn wait_stop(&mut self) -> CommonResult<()> {
@@ -139,6 +147,36 @@ mod tests {
         rt.block_on(async {
             monitor.advance_running();
             listener.wait_startup().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn wait_shutdown_succeeds_after_stop_when_sender_dropped() {
+        let monitor = ServerMonitor::new();
+        let mut listener = monitor.new_listener();
+        let rt = AsyncRuntime::single();
+
+        rt.block_on(async {
+            monitor.advance_running();
+            monitor.advance_shutdown();
+            monitor.advance_stop();
+            drop(monitor);
+            tokio::time::timeout(std::time::Duration::from_secs(1), listener.wait_shutdown())
+                .await
+                .unwrap()
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn wait_shutdown_fails_when_sender_dropped_before_shutdown() {
+        let monitor = ServerMonitor::new();
+        let mut listener = monitor.new_listener();
+        let rt = AsyncRuntime::single();
+
+        rt.block_on(async {
+            drop(monitor);
+            assert!(listener.wait_shutdown().await.is_err());
         });
     }
 }
