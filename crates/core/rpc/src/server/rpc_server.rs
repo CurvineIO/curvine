@@ -16,7 +16,7 @@ use crate::handler::{HandlerService, MessageHandler, RpcFrame};
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
 use crate::server::compio_server;
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
-use crate::server::compio_shard::{CompioShards, ShardsStopped};
+use crate::server::compio_shard::{CompioShards, ShardsStopped, STOP_LIMIT};
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
 use crate::server::NetworkBackend;
 use crate::server::{ServerConf, ServerMonitor, ServerStateListener};
@@ -160,12 +160,18 @@ where
         self.monitor.advance_shutdown();
 
         // Leaving `run` dropped the shards; wait for their connections to end
-        // before the hooks release what the handlers use.
+        // before the hooks release what the handlers use. A thread blocked by a
+        // disk may never end, and must not keep the hooks from running.
         #[cfg(all(feature = "compio-net", target_os = "linux"))]
         {
             let stopped = self.shards_stopped.lock().unwrap().take();
             if let Some(stopped) = stopped {
-                stopped.wait().await;
+                if !stopped.wait_at_most(STOP_LIMIT).await {
+                    warn!(
+                        "{}: a Compio shard has not stopped after {:?}, shutting down without it",
+                        self.conf.name, STOP_LIMIT
+                    );
+                }
             }
         }
 
