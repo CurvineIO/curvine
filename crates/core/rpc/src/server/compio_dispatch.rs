@@ -108,6 +108,11 @@ impl CompioConnectionIo {
         self.read_time.get()
     }
 
+    /// Whether the response being sent keeps other reads of the shard waiting.
+    pub(super) fn holds_up_reads(&self) -> bool {
+        self.held.borrow().is_some() && self.reads.is_waited_for()
+    }
+
     /// Return the byte budget, once the response is sent or given up.
     pub(super) fn release_reads(&self) {
         self.held.take();
