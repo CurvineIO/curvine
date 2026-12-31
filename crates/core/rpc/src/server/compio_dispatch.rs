@@ -74,7 +74,8 @@ impl CompioConnectionIo {
     ///
     /// Waits for the shard's limits. `response_len` is what the response will
     /// hold, for a caller that pads the bytes read; the larger of the two counts
-    /// against the byte budget until the response is sent. Call it once for a
+    /// against the byte budget until the response is sent, and the buffer has
+    /// room for it, so padding does not allocate again. Call it once for a
     /// request: connections that each hold some budget and wait for more could
     /// wait forever.
     pub async fn read_local_file(
@@ -96,7 +97,7 @@ impl CompioConnectionIo {
 
         let _operation = self.reads.operation().await?;
         let started = Instant::now();
-        let data = file.read_exact(offset, len).await;
+        let data = file.read_exact(offset, len, response_len).await;
         self.read_time.set(started.elapsed());
         data
     }
@@ -144,6 +145,26 @@ mod tests {
 
         std::fs::remove_file(first).unwrap();
         std::fs::remove_file(second).unwrap();
+    }
+
+    #[test]
+    fn the_read_buffer_has_room_for_the_padded_response() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let path = temp_file(b"first");
+        let io = CompioConnectionIo::new(Rc::new(ReadAdmission::new(1, 1024)));
+        io.attach_file(File::open(&path).unwrap());
+
+        runtime.block_on(async {
+            // The second read is entirely in the padding.
+            for len in [5, 0] {
+                let data = io.read_local_file(0, len, 100).await.unwrap();
+                assert_eq!(&data[..], &b"first"[..len]);
+                assert!(data.capacity() >= 100, "{}", data.capacity());
+            }
+        });
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

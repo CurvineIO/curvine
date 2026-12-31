@@ -917,7 +917,7 @@ mod tests {
                     let events = events.clone();
                     async move {
                         events.send("started").unwrap();
-                        let read = CompioLocalFile::new(file).read_exact(0, 4).await;
+                        let read = CompioLocalFile::new(file).read_exact(0, 4, 4).await;
                         assert_eq!(&read.unwrap()[..], b"data");
                         events.send("read").unwrap();
                         futures::future::pending::<()>().await;
