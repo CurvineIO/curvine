@@ -58,6 +58,7 @@ pub struct CompioConnectionIo {
     /// The shard's pipes, when splice is enabled.
     splice: Option<Rc<SplicePool>>,
     linked_splice: bool,
+    cached_splice: bool,
     metrics: Option<ShardMetrics>,
 }
 
@@ -70,6 +71,7 @@ impl CompioConnectionIo {
             read_time: Cell::new(Duration::ZERO),
             splice: None,
             linked_splice: false,
+            cached_splice: false,
             metrics: None,
         }
     }
@@ -81,6 +83,11 @@ impl CompioConnectionIo {
 
     pub(super) fn with_linked_splice(mut self, linked: bool) -> Self {
         self.linked_splice = linked;
+        self
+    }
+
+    pub(super) fn with_cached_splice(mut self, cached: bool) -> Self {
+        self.cached_splice = cached;
         self
     }
 
@@ -172,6 +179,18 @@ impl CompioConnectionIo {
         let Some(splice) = self.admit_splice(response, offset, len).await? else {
             return Ok(None);
         };
+        let cached = self.cached_splice && splice.file.is_cached(offset, len);
+        self.stage_admitted(splice, offset, len, cached).await
+    }
+
+    /// Splice the file range of an admitted read into its pipe.
+    async fn stage_admitted(
+        &self,
+        splice: Admitted,
+        offset: u64,
+        len: usize,
+        cached: bool,
+    ) -> IOResult<Option<CompioSpliceResponse>> {
         let Admitted {
             file,
             prefix,
@@ -185,7 +204,7 @@ impl CompioConnectionIo {
         let _in_flight = metrics.map(|metrics| InFlight::new(&metrics.read_ops));
         let _reading = StageTimer::start(metrics.map(|metrics| &metrics.io));
         let started = Instant::now();
-        let staged = CompioSpliceResponse::stage(pipe, &prefix, &file, offset, len).await;
+        let staged = CompioSpliceResponse::stage(pipe, &prefix, &file, offset, len, cached).await;
         self.read_time.set(started.elapsed());
         match staged {
             Ok(staged) => {
@@ -203,10 +222,14 @@ impl CompioConnectionIo {
     ///
     /// `None` if splice is not enabled, or no pipe is free or can hold the read.
     /// A file that does not support splice is read into a buffer while the
-    /// response is sent. The file is read during the send, so a file that cannot
-    /// be read fails it, which closes the connection:
-    /// [`CompioSpliceResponse::file_report`] tells that apart from a peer that is
-    /// gone. Call it once for a request, as [`Self::splice_local_file`].
+    /// response is sent. The file is read during the send, so only that finds
+    /// out that it cannot be read. The client gets an error response then, and
+    /// `MessageHandler::compio_abort_pending` is called. Call it once for a
+    /// request, as [`Self::splice_local_file`].
+    ///
+    /// With cached splice, a range that the page cache holds is staged here
+    /// instead, as [`Self::splice_local_file`] does: the file has been read
+    /// then, and there is no report.
     pub async fn link_local_file(
         &self,
         response: &Message,
@@ -216,6 +239,10 @@ impl CompioConnectionIo {
         let Some(splice) = self.admit_splice(response, offset, len).await? else {
             return Ok(None);
         };
+        // A pair would hand both splices to a kernel worker thread.
+        if self.cached_splice && splice.file.is_cached(offset, len) {
+            return self.stage_admitted(splice, offset, len, true).await;
+        }
         let range = LinkedRange {
             file: splice.file,
             offset,

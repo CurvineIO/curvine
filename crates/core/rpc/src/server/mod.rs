@@ -28,6 +28,8 @@ pub use self::compio_dispatch::{CompioConnectionIo, CompioDispatch};
 
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
 mod compio_file;
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+pub use self::compio_file::compio_cached_splice_usable;
 
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
 mod compio_frame;

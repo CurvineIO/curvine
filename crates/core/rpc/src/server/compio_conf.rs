@@ -83,6 +83,20 @@ pub struct CompioConf {
     /// block file that cannot be spliced is read into a buffer, as with
     /// `splice_read` alone.
     pub linked_splice_read: bool,
+    /// Splice a range that the page cache holds into the pipe with a direct call,
+    /// which saves the hand-off to a kernel worker thread. Off by default, and
+    /// needs `splice_read`.
+    ///
+    /// Needs Linux 6.5 to see what is cached, and a filesystem whose pages it
+    /// sees: tmpfs, or one with non-blocking reads, such as ext4 and XFS, but
+    /// not overlayfs. The Worker warns at startup about a data directory where
+    /// it cannot work. Other reads go through the ring as before.
+    ///
+    /// Known limitation: only the last page of a range is checked to be loaded.
+    /// An earlier page that is still loading, or any page dropped just after
+    /// the check, makes the shard thread wait for the disk, and with it every
+    /// connection of the shard.
+    pub cached_splice_read: bool,
 }
 
 impl Default for CompioConf {
@@ -99,6 +113,7 @@ impl Default for CompioConf {
             max_read_bytes_per_shard: "256MB".to_string(),
             splice_read: false,
             linked_splice_read: false,
+            cached_splice_read: false,
         }
     }
 }
@@ -172,6 +187,9 @@ impl CompioConf {
         self.read_bytes()?;
         if self.linked_splice_read && !self.splice_read {
             return err_box!("compio.linked_splice_read needs compio.splice_read");
+        }
+        if self.cached_splice_read && !self.splice_read {
+            return err_box!("compio.cached_splice_read needs compio.splice_read");
         }
         if !(PROTOCOL_USIZE..=MAX_FRAME_SIZE as usize).contains(&self.max_frame_size) {
             return err_box!(
@@ -312,6 +330,18 @@ mod tests {
             conf.max_frame_size = invalid;
             assert!(error(&conf).contains("compio.max_frame_size"));
         }
+    }
+
+    #[test]
+    fn cached_splice_read_requires_the_splice_route() {
+        let mut conf = CompioConf {
+            cached_splice_read: true,
+            ..Default::default()
+        };
+        assert!(error(&conf).contains("needs compio.splice_read"));
+
+        conf.splice_read = true;
+        conf.validate().unwrap();
     }
 
     #[test]

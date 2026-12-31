@@ -18,9 +18,14 @@
 
 mod compio_read_common;
 
+use compio_read_common::Run;
 use curvine_core_error::CommonResult;
 
 #[test]
 fn compio_linked_splice_read_preserves_exact_bytes_counts_and_path() -> CommonResult<()> {
-    compio_read_common::run(false, true, true)
+    compio_read_common::run(Run {
+        splice: true,
+        linked: true,
+        ..Run::default()
+    })
 }

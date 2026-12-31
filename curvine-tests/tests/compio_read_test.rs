@@ -18,9 +18,10 @@
 
 mod compio_read_common;
 
+use compio_read_common::Run;
 use curvine_core_error::CommonResult;
 
 #[test]
 fn tokio_client_reads_through_compio_worker_with_same_shard_local_file_io() -> CommonResult<()> {
-    compio_read_common::run(false, false, false)
+    compio_read_common::run(Run::default())
 }

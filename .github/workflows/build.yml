@@ -282,8 +282,10 @@ jobs:
 
       - name: Run compio-net unit tests
         env:
-          # A test that cannot create a ring fails here instead of skipping.
+          # A test that cannot create a ring, or see the page cache, fails here
+          # instead of skipping.
           CURVINE_REQUIRE_IO_URING: "1"
+          CURVINE_REQUIRE_CACHESTAT: "1"
         run: |
           cargo test --locked -p curvine-rpc --features compio-net --lib --jobs ${{ env.CARGO_BUILD_JOBS }}
           cargo test --locked -p curvine-config --features curvine-rpc/compio-net --lib --jobs ${{ env.CARGO_BUILD_JOBS }}
@@ -291,6 +293,7 @@ jobs:
       - name: Run compio-net Worker read tests
         env:
           CURVINE_REQUIRE_IO_URING: "1"
+          CURVINE_REQUIRE_CACHESTAT: "1"
         run: |
           cargo test --locked -p curvine-tests --features compio-net --test 'compio_*' --jobs ${{ env.CARGO_BUILD_JOBS }}
 

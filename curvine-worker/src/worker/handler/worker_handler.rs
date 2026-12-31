@@ -289,18 +289,24 @@ impl WorkerHandler {
                 io.splice_local_file(&response, offset, len).await
             };
             match staged {
-                Ok(Some(spliced)) if linked => {
-                    state.linked = Some(LinkedRead {
-                        file: spliced.file_report().unwrap_or_default(),
-                        request,
-                        read,
-                    });
-                    return Ok(CompioDispatch::Splice(spliced));
-                }
                 Ok(Some(spliced)) => {
-                    self.with_reader(msg, |reader| {
-                        reader.finish_sent_read(msg, read, used_us(), true)
-                    })?;
+                    if spliced.from_cache() {
+                        Worker::get_metrics()?.compio_cached_splice_read_count.inc();
+                    }
+                    // A linked response reads the file while it is sent. Any
+                    // other one, also from `link_local_file`, has read it.
+                    match spliced.file_report() {
+                        Some(file) => {
+                            state.linked = Some(LinkedRead {
+                                request,
+                                read,
+                                file,
+                            })
+                        }
+                        None => self.with_reader(msg, |reader| {
+                            reader.finish_sent_read(msg, read, used_us(), true)
+                        })?,
+                    }
                     return Ok(CompioDispatch::Splice(spliced));
                 }
                 Ok(None) => Worker::get_metrics()?.compio_splice_read_fallbacks.inc(),
