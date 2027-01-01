@@ -20,9 +20,7 @@ use crate::master::fs::full_block_report::{
     FullReportInventory, FullReportProgress, FullReportTracker,
 };
 use crate::master::fs::policy::{ChooseContext, NoAvailableWorker};
-use crate::master::journal::{
-    JournalSystem, JournalTicket, JournalWriter, UfsReplayControl,
-};
+use crate::master::journal::{JournalSystem, JournalTicket, JournalWriter, UfsReplayControl};
 use crate::master::meta::inode::{
     InodeFile, InodePath, InodePtr, InodeView, ViewAlias, PATH_SEPARATOR, ROOT_INODE_ID,
 };

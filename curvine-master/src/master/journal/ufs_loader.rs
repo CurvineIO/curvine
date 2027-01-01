@@ -945,7 +945,7 @@ impl UfsLoader {
                             next,
                             Instant::now(),
                             format!("scanning journal entry {} failed: {}", next, e),
-                            || Vec::new(),
+                            Vec::new,
                         );
                         warn!(
                             "ufs replay: scanning journal entry {} failed, retrying: {}",
