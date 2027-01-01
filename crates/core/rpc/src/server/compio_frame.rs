@@ -229,7 +229,8 @@ impl CompioRpcFrame {
         })
     }
 
-    /// Read the next non-heartbeat message. `None` is a clean EOF between frames.
+    /// Read the next non-heartbeat message. `None` is a clean EOF between frames,
+    /// or a connection that a heartbeat showed to be idle for too long.
     ///
     /// A message is returned even if its deadline passed while it was being
     /// received. Callers must check [`CompioReadProgress::is_expired`] before
@@ -256,6 +257,12 @@ impl CompioRpcFrame {
             if message.is_heartbeat() {
                 // As on the Tokio path, a heartbeat does not extend the idle deadline.
                 progress.state.set(waiting);
+                // That deadline can have passed while the heartbeat was read,
+                // and the watchdog then sleeps past it.
+                if progress.is_expired() || progress.timeout_kind(timeout, close_idle).is_some() {
+                    progress.expire();
+                    return Ok(None);
+                }
                 continue;
             }
             progress.handling();
@@ -608,6 +615,26 @@ mod tests {
             .unwrap();
 
         assert!(progress.is_expired());
+    }
+
+    #[test]
+    fn heartbeat_read_across_the_idle_deadline_ends_the_connection() {
+        let frame = CompioRpcFrame::new(1024).unwrap();
+        let heartbeat = encode(&Message::heartbeat());
+        let (first, rest) = heartbeat.split_at(heartbeat.len() / 2);
+        for (close_idle, ends) in [(true, true), (false, false)] {
+            let mut reader = ScriptedReader::default()
+                .then_after(Duration::from_millis(120), first.to_vec())
+                .then_after(Duration::from_millis(120), rest.to_vec())
+                .then_after(Duration::ZERO, encode(&request(5, b"", b"")));
+            let progress = CompioReadProgress::new();
+            let timeout = Duration::from_millis(200);
+
+            let message = block_on(frame.read(&mut reader, &progress, timeout, close_idle));
+
+            assert_eq!(message.unwrap().is_none(), ends);
+            assert_eq!(progress.is_expired(), ends);
+        }
     }
 
     #[test]

@@ -207,7 +207,8 @@ async fn expired_receive(
     settings: ConnectionSettings,
 ) -> ReceiveTimeoutKind {
     loop {
-        // Deadlines only move later, so sleeping to the current one is exact.
+        // Sleeping to the current deadline is exact: only a heartbeat moves one
+        // back, and the codec checks that one itself.
         match progress.deadline(settings.timeout, settings.close_idle) {
             Some(deadline) => compio::time::sleep_until(deadline).await,
             None => compio::time::sleep(settings.timeout.min(MAX_WATCHDOG_PAUSE)).await,
@@ -232,7 +233,7 @@ mod tests {
     use curvine_io::DataSlice;
     use curvine_net::net::{ConnState, NetUtils};
     use curvine_runtime::runtime::RpcRuntime;
-    use std::io::{Read, Write};
+    use std::io::{ErrorKind, Read, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -561,6 +562,40 @@ mod tests {
         assert_closed(&mut client);
         assert!(idle_since.elapsed() >= SHORT_TIMEOUT / 2);
         assert!(idle_since.elapsed() < WAIT / 2);
+    }
+
+    #[test]
+    fn split_heartbeats_do_not_keep_an_idle_connection_open() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let mut conf = compio_conf();
+        conf.close_idle = true;
+        conf.timeout_ms = SHORT_TIMEOUT.as_millis() as u64;
+        let server = TestServer::start(conf);
+        let mut client = server.connect();
+        client.set_nodelay(true).unwrap();
+        assert!(call(&mut client, &request(ECHO, 1, b"x")).is_success());
+
+        // Each heartbeat is part way through whenever the watchdog wakes.
+        let mut heartbeat = BytesMut::new();
+        Message::heartbeat().encode(&mut heartbeat).unwrap();
+        let (first, rest) = heartbeat.split_at(heartbeat.len() / 2);
+        thread::sleep(SHORT_TIMEOUT / 2);
+        for _ in 0..4 {
+            thread::sleep(SHORT_TIMEOUT / 5);
+            // Fails once the server has closed the connection.
+            let _ = client.write_all(first);
+            thread::sleep(SHORT_TIMEOUT * 3 / 5);
+            let _ = client.write_all(rest);
+        }
+
+        client
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let read = client.read(&mut [0]);
+        let open = matches!(&read, Err(e) if e.kind() == ErrorKind::WouldBlock);
+        assert!(!open, "the idle connection is still open");
     }
 
     #[test]
