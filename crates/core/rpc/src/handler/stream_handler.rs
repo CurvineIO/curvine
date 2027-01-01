@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::handler::{Frame, MessageHandler};
-use crate::message::{Builder, Message, MAX_FRAME_SIZE};
+use crate::message::{Builder, Message, HEAD_SIZE, MAX_FRAME_SIZE};
 use crate::ServerConf;
 use curvine_core_error::CommonErrorExt;
 use curvine_io::IOResult;
@@ -154,14 +154,18 @@ pub(crate) async fn dispatch_with_guard<M: MessageHandler, G: Send + 'static>(
 }
 
 /// Replaces a response whose frame is over `limit` bytes with an error response.
+///
+/// As in the codecs, a frame's size is the length it declares, which does not
+/// count the length field itself.
 pub(crate) fn limit_response(response: Message, limit: usize) -> Message {
-    if response.total_len() <= limit {
+    let frame_size = HEAD_SIZE as usize + response.header_len() + response.data_len();
+    if frame_size <= limit {
         return response;
     }
     let err = CommonErrorExt::from(format!(
         "request({}) response frame is {} bytes, over the {} byte limit",
         response.req_id(),
-        response.total_len(),
+        frame_size,
         limit
     ));
     response.error_ext(&err)

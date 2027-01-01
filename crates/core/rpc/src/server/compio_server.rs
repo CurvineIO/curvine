@@ -224,7 +224,7 @@ async fn expired_receive(
 mod tests {
     use super::{serve_requests, CompioReadProgress, ConnectionSettings};
     use crate::handler::{HandlerService, LimitConf, MessageHandler};
-    use crate::message::{Builder, Message, ResponseStatus, PROTOCOL_USIZE};
+    use crate::message::{Builder, Message, ResponseStatus, HEAD_SIZE, PROTOCOL_USIZE};
     use crate::server::compio_shard::allowed_cpus;
     use crate::server::compio_test_util::ring_runtime;
     use crate::server::{NetworkBackend, RpcServer, ServerConf};
@@ -506,6 +506,30 @@ mod tests {
             assert!(error.contains(expected), "{error}");
         }
         assert!(call(&mut client, &request(ECHO, 8, b"after")).is_success());
+    }
+
+    #[test]
+    fn smallest_frame_limit_carries_a_full_response_and_an_error() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let mut conf = compio_conf();
+        conf.compio.max_frame_size = 1024;
+        let server = TestServer::start(conf);
+        let mut client = server.connect();
+
+        // The echoed frame is exactly as large as the limit.
+        let mut full = request(ECHO, 1, b"");
+        let data = vec![1; 1024 - HEAD_SIZE as usize - full.header_len()];
+        full.data = DataSlice::Buffer(BytesMut::from(&data[..]));
+        let response = call(&mut client, &full);
+        assert!(response.is_success());
+        assert_eq!(response.data.as_slice(), data);
+
+        let response = call(&mut client, &request(BIG, 2, b""));
+        assert_eq!(response.response_status(), ResponseStatus::Error);
+        let error = response.to_error_msg();
+        assert!(error.contains("over the 1024 byte limit"), "{error}");
     }
 
     #[test]
