@@ -313,8 +313,9 @@ fn build_runtime(config: ShardConfig) -> std::io::Result<Runtime> {
         .with_proactor(proactor)
         .thread_affinity(HashSet::from([config.cpu]))
         .event_interval(config.event_interval)
-        // Wakes from other threads. A task queues at most one, so room for every
-        // connection plus the accepting task means a waking thread never spins.
+        // Wakes from other threads. A connection task queues at most one, so with
+        // room for every connection a waking thread does not spin. The accepting
+        // future is not a task and uses no slot: the extra one is only spare.
         .sync_queue_size(config.max_connections + 1)
         .local_queue_size(config.command_capacity)
         .build()

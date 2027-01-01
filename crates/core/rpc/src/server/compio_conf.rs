@@ -23,7 +23,7 @@ const MAX_RING_CAPACITY: u32 = 32768;
 /// unbounded value can exhaust memory and abort the process.
 const MAX_COMMAND_CAPACITY: usize = 1 << 16;
 /// A shard's queue of wakes from other threads is preallocated with a slot for
-/// every connection and one for the accepting task, 65536 in all.
+/// every connection and a spare one, 65536 in all.
 const MAX_CONNECTIONS: usize = (1 << 16) - 1;
 
 /// Settings of the Compio (io_uring) transport.
