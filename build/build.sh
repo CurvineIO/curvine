@@ -958,6 +958,10 @@ fi
 if [ $BUILD_JAVA_SDK -eq 1 ]; then
   build_curvine_libsdk "java-sdk"
   # Copy JNI native before Python SDK build (if any) overwrites target/.
+  # pom.xml bundles every file under java/native/ into the jars, so clear the
+  # directory first; otherwise a library left from another platform/arch would
+  # be packaged next to the one built here.
+  rm -rf "$FS_HOME"/curvine-libsdk/java/native
   mkdir -p "$FS_HOME"/curvine-libsdk/java/native
   if [ -e "$FS_HOME/target/${TARGET_DIR}/curvine_libsdk.dll" ]; then
     cp -f "$FS_HOME/target/${TARGET_DIR}/curvine_libsdk.dll" "$FS_HOME/curvine-libsdk/java/native/curvine_libsdk.dll"
@@ -998,7 +1002,9 @@ if [ $BUILD_JAVA_SDK -eq 1 ]; then
     set_pom_version "$FS_HOME/curvine-libsdk/java/pom.xml" "$BUILD_VERSION"
   fi
   cd "$FS_HOME"/curvine-libsdk/java
-  mvn protobuf:compile package -DskipTests -P${TARGET_DIR}
+  # `clean` drops target/ so jars left from an older project version cannot be
+  # picked up by the wildcard copy below (mvn package alone leaves them there).
+  mvn clean protobuf:compile package -DskipTests -P${TARGET_DIR}
   if [ $? -ne 0 ]; then
     echo "Java build failed. Exiting..."
     exit 1

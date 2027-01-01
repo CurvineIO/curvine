@@ -15,38 +15,36 @@
 #![allow(clippy::needless_range_loop)]
 
 use crate::common::UfsFactory;
-use crate::master::fs::MasterFilesystem;
 use crate::master::journal::master_transfer_client;
 use crate::master::journal::*;
-use crate::master::meta::inode::InodeView::File;
-use crate::master::meta::inode::{InodePath, InodeView, EMPTY_PARENT_ID};
-use crate::master::meta::InodeId;
+#[cfg(test)]
+use crate::master::meta::inode::{InodePath, EMPTY_PARENT_ID};
 use crate::master::{Master, MasterMetrics, MountManager, SyncFsDir};
 use curvine_config::{ClusterConf, JournalConf};
 use curvine_core_error::{err_box, CommonResult};
+#[cfg(test)]
 use curvine_error::FsError;
 use curvine_metrics::GaugeVec;
-use curvine_model::RenameFlags;
 use curvine_raft::conf::JournalConfExt;
 use curvine_raft::proto::raft::{AppliedIndex, FsmState, SnapshotData, SnapshotFileInfo};
 use curvine_raft::raft::storage::{AppStorage, ApplyMsg, LogStorage, RocksLogStorage};
 use curvine_raft::raft::{
-    FollowerReadinessMonitor, OwedEntriesWriter, RaftClient, RaftResult, RaftUtils,
-    OWED_ENTRIES_FILE, OWED_ENTRIES_PAGE,
+    FollowerReadinessMonitor, OwedEntriesWriter, RaftResult, RaftUtils, OWED_ENTRIES_FILE,
+    OWED_ENTRIES_PAGE,
 };
 use curvine_runtime::common::{FileUtils, TimeSpent};
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use curvine_runtime::sync::channel::{AsyncChannel, AsyncReceiver, AsyncSender, CallChannel};
 use curvine_runtime::sync::AtomicCounter;
-use log::{debug, error, info, warn};
+use log::{error, info, warn};
 use raft::eraftpb::{Entry, EntryType};
 use raft::StateRole;
+use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 #[cfg(test)]
 use std::time::Duration;
-use std::{fs, mem};
 
 /// `journal_ufs` kinds for the journal range the last snapshot created on this
 /// member carries for UFS replay: its entries and the bytes of its payload file.
@@ -58,7 +56,7 @@ const UFS_SNAPSHOT_OWED_BYTES: &str = "snapshot_owed_bytes";
 pub struct JournalLoader {
     node_id: u64,
     fs_dir: SyncFsDir,
-    mnt_mgr: Arc<MountManager>,
+    applier: JournalApplier,
     ufs_loader: UfsLoader,
     log_store: RocksLogStorage,
     sender: AsyncSender<ApplyMsg>,
@@ -83,8 +81,7 @@ impl JournalLoader {
         cluster_conf: &ClusterConf,
     ) -> CommonResult<Self> {
         let rt = conf.create_runtime();
-        let client = RaftClient::from_conf(rt.clone(), conf);
-        let journal_writer = Arc::new(JournalWriter::new(true, client, conf)?);
+        let journal_writer = Arc::new(JournalWriter::new(conf)?);
         let log_store = RocksLogStorage::from_conf(conf, false);
         Self::build(
             rt,
@@ -148,6 +145,7 @@ impl JournalLoader {
         // dispatched to the transfer service, looped back to this master's own
         // RPC endpoint when transfer runs embedded.
         let fsm_state = Arc::new(Mutex::new(FsmState::default()));
+        let applier = JournalApplier::new(fs_dir.clone(), mnt_mgr.clone(), fsm_state.clone())?;
         let ufs_factory = Arc::new(UfsFactory::with_rt(&cluster_conf.client, rt.clone()));
         let transfer = master_transfer_client(cluster_conf, rt.clone())?;
         let ufs_loader = UfsLoader::new(
@@ -156,15 +154,15 @@ impl JournalLoader {
             transfer,
             fs_dir.clone(),
             conf,
-            log_store.clone(),
+            JournalStore::RaftRs(log_store.clone()),
             journal_writer.clone(),
-            fsm_state.clone(),
+            applier.clone(),
         )?;
         let (sender, receiver) = AsyncChannel::new(conf.writer_channel_size).split();
         let loader = Self {
             node_id: conf.node_id()?,
             fs_dir,
-            mnt_mgr,
+            applier,
             ufs_loader,
             log_store,
             sender,
@@ -219,11 +217,10 @@ impl JournalLoader {
     /// own schedule so a slow object store can never stall raft apply. It polls
     /// the watermarks, so there is no wake-up to send here.
     fn set_applied(&self, applied: AppliedIndex) -> CommonResult<()> {
-        let mut state = self.fsm_state()?;
         let applied_index = applied.index;
-        state.applied = applied;
-        self.refresh_fsm_metrics(&state);
-        drop(state);
+        let term = applied.term;
+        self.applier.set_applied(applied)?;
+        self.observe_applied_term(term);
         self.follower_readiness.observe_applied(applied_index);
         self.hard_state_changed(&self.log_store.hard_state());
         Ok(())
@@ -238,18 +235,14 @@ impl JournalLoader {
         Ok(())
     }
 
-    fn refresh_fsm_metrics(&self, state: &FsmState) {
-        self.metrics.journal_applied.set(state.applied.index as i64);
-        self.metrics
-            .journal_ufs_applied
-            .set(state.ufs_applied.index as i64);
+    fn observe_applied_term(&self, term: u64) {
         let previous = self.applied_term.get();
-        self.applied_term.set(state.applied.term);
+        self.applied_term.set(term);
         let raft_term = self.term.load(Ordering::Acquire);
-        if state.applied.term != previous && state.applied.term == raft_term && raft_term > 0 {
+        if term != previous && term == raft_term && raft_term > 0 {
             info!(
                 "term replay caught up, applied_term={} raft_term={}",
-                state.applied.term, raft_term
+                term, raft_term
             );
         }
     }
@@ -257,7 +250,8 @@ impl JournalLoader {
     /// Refresh gauges only: never advance metadata/UFS replay watermarks just
     /// to make monitoring appear caught up.
     fn refresh_metrics(&self) -> CommonResult<()> {
-        self.refresh_fsm_metrics(&*self.fsm_state()?);
+        self.applier.refresh_metrics()?;
+        self.observe_applied_term(self.fsm_state_snapshot()?.applied.term);
         self.hard_state_changed(&self.log_store.hard_state());
         Ok(())
     }
@@ -301,14 +295,7 @@ impl JournalLoader {
             description: "Before one journal operation is replayed",
             context: {"op_id" => entry.op_id() as i64},
         }
-        {
-            let fs_dir = self.fs_dir.read();
-            fs_dir.update_op_id(entry.op_id());
-            if let Some(inode_id) = entry.inode_id() {
-                fs_dir.update_last_inode_id(inode_id)?;
-            }
-        }
-
+        self.applier.advance_op_ids(entry)?;
         let result = self.apply_entry(entry.clone());
         crate::fault_point! {
             sync,
@@ -652,10 +639,7 @@ impl JournalLoader {
         let fsm_state = self.fsm_state_snapshot()?;
         let dir = match dir_option {
             Some(dir) => dir,
-            None => {
-                let fs_dir = self.fs_dir.read();
-                fs_dir.create_checkpoint(fsm_state.applied.index)?
-            }
+            None => self.applier.create_checkpoint(fsm_state.applied.index)?,
         };
 
         let mut data = RaftUtils::create_file_snapshot(&dir, self.node_id, fsm_state)?;
@@ -813,13 +797,7 @@ impl JournalLoader {
             context: {"node" => self.node_id as i64},
         }
         self.follower_readiness.set_replay_ready(false);
-        {
-            let mut fs_dir = self.fs_dir.write();
-            fs_dir.reset_storage()?;
-        }
-        *self.fsm_state()? = FsmState::default();
-        // The mount table is derived from the metadata store; rebuild it too.
-        self.mnt_mgr.restore_best_effort();
+        self.applier.reset_storage()?;
         self.refresh_metrics()?;
         crate::fault_point! {
             sync,
@@ -831,8 +809,6 @@ impl JournalLoader {
     }
 
     fn apply_snapshot0(&self, snapshot: SnapshotData) -> RaftResult<()> {
-        let mut spend = TimeSpent::new();
-
         crate::fault_point! {
             sync,
             name: "master.snapshot.apply.before",
@@ -876,53 +852,28 @@ impl JournalLoader {
                 0
             })
             .saturating_sub(payload_size);
-        let checkpoint_size = if log::log_enabled!(log::Level::Info) {
-            actual_size
-        } else {
-            0
-        };
 
-        // Never wipe populated metadata with an empty checkpoint. Harness
-        // daily failures showed FileNotFound after restore from checkpoint_size=0
-        // following raft quorum loss (CurvineIO/curvine#1207).
-        // get_file_counts() returns (dir_count, file_count).
-        {
-            let fs_dir = self.fs_dir.read();
-            let (dir_count, file_count) = fs_dir.get_file_counts();
-            if actual_size == 0 && (dir_count > 0 || file_count > 0) {
-                return err_box!(
-                    "refusing to apply empty snapshot {} at {} ({} bytes) over filesystem with {} files and {} dirs",
-                    snapshot.snapshot_id,
-                    restore_path,
-                    actual_size,
-                    file_count,
-                    dir_count
-                );
-            }
-        }
-
-        let mut fs_dir = self.fs_dir.write();
-        fs_dir.restore(&restore_path, checkpoint_size)?;
-        fs_dir.update_op_id(snapshot.fsm_state.op_id());
-        drop(fs_dir);
-        let restore_ms = spend.used_ms();
-        spend.reset();
-
-        self.mnt_mgr.restore_best_effort();
-        let mount_ms = spend.used_ms();
+        let snapshot_state = snapshot.fsm_state;
+        let op_id = snapshot_state.op_id();
+        let (fs_ms, mount_ms) = self.applier.restore_checkpoint(
+            snapshot.snapshot_id,
+            &restore_path,
+            actual_size,
+            op_id,
+        )?;
 
         // Restore both watermarks as the snapshot recorded them. `ufs_applied`
         // may lag `applied`, and that owed range is replayed from the entries
         // the log store keeps, so it must not be clamped to the snapshot index.
-        *self.fsm_state()? = snapshot.fsm_state;
+        self.applier.set_fsm_state(snapshot_state)?;
         self.refresh_metrics()?;
         self.refresh_replay_readiness()?;
 
         info!(
             "apply_snapshot: fs_dir_restore={} ms, mount_restore={} ms, total={} ms",
-            restore_ms,
+            fs_ms,
             mount_ms,
-            restore_ms + mount_ms
+            fs_ms + mount_ms
         );
         crate::fault_point! {
             sync,
@@ -938,376 +889,55 @@ impl JournalLoader {
     }
 
     pub fn apply_entry(&self, entry: JournalEntry) -> CommonResult<()> {
-        debug!("replay entry: {:?}", entry);
-
-        match entry {
-            JournalEntry::Mkdir(e) => self.mkdir(e),
-
-            JournalEntry::CreateFile(e) => self.create_file(e),
-
-            JournalEntry::OverWriteFile(e) => self.overwrite_file(e),
-
-            JournalEntry::AddBlock(e) => self.add_block(e),
-
-            JournalEntry::CompleteFile(e) => self.complete_file(e),
-
-            JournalEntry::Rename(e) => self.rename(e),
-
-            JournalEntry::Delete(e) => self.delete(e),
-
-            JournalEntry::Free(e) => self.free(e),
-
-            JournalEntry::CacheInvalidation(e) => self.cache_invalidation(e),
-
-            JournalEntry::ReopenFile(e) => self.reopen_file(e),
-
-            JournalEntry::Mount(e) => self.mount(e),
-
-            JournalEntry::UnMount(e) => self.unmount(e),
-
-            JournalEntry::SetAttr(e) => self.set_attr(e),
-
-            JournalEntry::Symlink(e) => self.symlink(e),
-
-            JournalEntry::Link(e) => self.link(e),
-
-            JournalEntry::SetLocks(e) => self.set_locks(e),
-            JournalEntry::ReleaseWriter(e) => self.release_writer(e),
-
-            JournalEntry::BindMount(e) => self.bind_mount(e),
-
-            JournalEntry::UfsApplied(e) => self.ufs_applied(e),
-
-            JournalEntry::TrashPurge(e) => self.trash_purge(e),
-
-            _ => Ok(()),
-        }
+        self.applier.apply_entry(entry)
     }
 
-    fn trash_purge(&self, entry: TrashPurgeEntry) -> CommonResult<()> {
-        debug!(
-            "TrashPurge: entry={} paths={}",
-            entry.entry,
-            entry.paths.len()
-        );
-
-        let mut fs_dir = self.fs_dir.write();
-        let res = fs_dir.purge_paths(&entry.paths, entry.mtime)?;
-        debug!(
-            "TrashPurge: entry={} removed inodes={} bytes={}",
-            entry.entry, res.inodes, res.bytes
-        );
-        Ok(())
-    }
-
-    fn cache_invalidation(&self, entry: CacheInvalidationEntry) -> CommonResult<()> {
-        let fs_dir = self.fs_dir.write();
-        fs_dir.store.apply_cache_invalidations(entry.inodes)
-    }
-
-    fn mkdir(&self, entry: MkdirEntry) -> CommonResult<()> {
-        self.replay_create(entry.op_id, &entry.path, entry.dir.parent_id, |name| {
-            InodeView::new_dir(name, entry.dir)
-        })
-    }
-
-    fn create_file(&self, entry: CreateFileEntry) -> CommonResult<()> {
-        self.replay_create(entry.op_id, &entry.path, entry.file.parent_id, |name| {
-            InodeView::new_file(name, entry.file)
-        })
-    }
-
-    fn replay_create(
-        &self,
-        op_id: u64,
-        path: &str,
-        expected_parent: i64,
-        make_child: impl FnOnce(String) -> InodeView,
-    ) -> CommonResult<()> {
-        let mut fs_dir = self.fs_dir.write();
-        let inp = InodePath::resolve(fs_dir.root_ptr(), path, &fs_dir.store)?;
-        // add_child assigns the resolved parent's ID and apply_add persists the
-        // edge. Check the journal identity before either can change the tree.
-        let parent = inp.get_inode(-2);
-        let valid_parent = match &parent {
-            Some(parent) => {
-                parent.is_dir()
-                    && (expected_parent == EMPTY_PARENT_ID || parent.id() == expected_parent)
-            }
-            None => inp.is_root() && expected_parent == EMPTY_PARENT_ID,
-        };
-        if !valid_parent {
-            return err_box!(
-                "Cannot replay create op_id={} path={}: expected_parent={} resolved_parent={:?} resolved_depth={}/{} first_missing={:?}",
-                op_id, path, expected_parent, parent.as_ref().map(|p| p.id()),
-                inp.existing_len(), inp.len(), inp.get_components().get(inp.existing_len())
-            );
-        }
-        let child = make_child(inp.name().to_string());
-        if let Some(existing) = inp.get_last_inode() {
-            if existing.id() == child.id() && existing.is_dir() == child.is_dir() {
-                return Ok(());
-            }
-            return err_box!(
-                "Conflicting replay create op_id={} path={}: recorded inode={} dir={}, existing inode={} dir={}",
-                op_id, path, child.id(), child.is_dir(), existing.id(), existing.is_dir()
-            );
-        }
-        fs_dir.add_last_inode(inp, child)?;
-        Ok(())
-    }
-
-    fn reopen_file(&self, entry: ReopenFileEntry) -> CommonResult<()> {
-        let fs_dir = self.fs_dir.write();
-        let inp = InodePath::resolve(fs_dir.root_ptr(), &entry.path, &fs_dir.store)?;
-
-        let mut inode = match inp.get_last_inode() {
-            Some(v) => v,
-            None => {
-                warn!("reopen_file: file not found: {:?}", entry);
-                return Ok(());
-            }
-        };
-        let file = inode.as_file_mut()?;
-        let writers_before = file.writer_clients();
-        let _ = mem::replace(file, entry.file);
-
-        fs_dir
-            .store
-            .apply_reopen_file(inode.as_ref(), &writers_before)?;
-
-        Ok(())
-    }
-
-    fn overwrite_file(&self, entry: OverWriteFileEntry) -> CommonResult<()> {
-        let fs_dir = self.fs_dir.write();
-        let inp = InodePath::resolve(fs_dir.root_ptr(), &entry.path, &fs_dir.store)?;
-
-        let mut inode = match inp.get_last_inode() {
-            Some(v) => v,
-            None => {
-                warn!("overwrite_file: file not found: {:?}", entry);
-                return Ok(());
-            }
-        };
-        let file = inode.as_file_mut()?;
-        let writers_before = file.writer_clients();
-        let _ = mem::replace(file, entry.file);
-
-        fs_dir
-            .store
-            .apply_overwrite_file(inode.as_ref(), &writers_before)?;
-
-        Ok(())
-    }
-
-    fn add_block(&self, entry: AddBlockEntry) -> CommonResult<()> {
-        let fs_dir = self.fs_dir.write();
-
-        let inode_id = entry.blocks.first().map(|v| InodeId::get_id(v.id));
-
-        let mut inode = match MasterFilesystem::resolve_file_inode(&fs_dir, &entry.path, inode_id) {
-            Ok(v) => v,
-            Err(e) => {
-                warn!("add_block: file not found: {:?} {}", entry, e);
-                return Ok(());
-            }
-        };
-        let file = inode.as_file_mut()?;
-        let _ = mem::replace(&mut file.blocks, entry.blocks);
-        fs_dir
-            .store
-            .apply_new_block(inode.as_ref(), &entry.commit_block)?;
-
-        Ok(())
-    }
-
-    fn complete_file(&self, entry: CompleteFileEntry) -> CommonResult<()> {
-        let fs_dir = self.fs_dir.write();
-
-        let mut inode =
-            match MasterFilesystem::resolve_file_inode(&fs_dir, &entry.path, Some(entry.file.id)) {
-                Ok(v) => v,
-                Err(e) => {
-                    warn!("complete_file: file not found: {:?} {}", entry, e);
-                    return Ok(());
-                }
-            };
-        let file = inode.as_file_mut()?;
-        let writers_before = file.writer_clients();
-
-        let _ = mem::replace(file, entry.file);
-        // Update block location
-        fs_dir
-            .store
-            .apply_complete_file(inode.as_ref(), &writers_before, &entry.commit_blocks)?;
-
-        Ok(())
-    }
     pub fn rename(&self, entry: RenameEntry) -> CommonResult<()> {
-        let mut fs_dir = self.fs_dir.write();
-        let entry_src = entry.src;
-        let src_inp = InodePath::resolve(fs_dir.root_ptr(), &entry_src, &fs_dir.store)?;
-        let dst_inp = InodePath::resolve(fs_dir.root_ptr(), entry.dst, &fs_dir.store)?;
-        if src_inp.get_last_inode().is_none() {
-            warn!("Rename: source path not found: {}", entry_src);
-            return Ok(());
-        }
-        fs_dir.unprotected_rename(
-            &src_inp,
-            &dst_inp,
-            entry.mtime,
-            RenameFlags::new(entry.flags),
-            if RenameFlags::new(entry.flags).exchange_mode()
-                && entry.src_inode_id != 0
-                && entry.dst_inode_id != 0
-            {
-                Some((entry.src_inode_id, entry.dst_inode_id))
-            } else {
-                None
-            },
-        )?;
-
-        Ok(())
+        self.applier.rename(entry)
     }
 
     pub fn delete(&self, entry: DeleteEntry) -> CommonResult<()> {
-        let mut fs_dir = self.fs_dir.write();
-        let entry_path = entry.path;
-        let inp = InodePath::resolve(fs_dir.root_ptr(), &entry_path, &fs_dir.store)?;
-        if inp.get_last_inode().is_none() {
-            warn!("Delete: path not found: {}", entry_path);
-            return Ok(());
-        }
-        fs_dir.unprotected_delete(&inp, entry.mtime)?;
-        Ok(())
+        self.applier.delete(entry)
     }
 
     pub fn free(&self, entry: FreeEntry) -> CommonResult<()> {
-        let mut fs_dir = self.fs_dir.write();
-        let inp = InodePath::resolve(fs_dir.root_ptr(), &entry.path, &fs_dir.store)?;
-        let Some(inode) = inp.get_last_inode() else {
-            warn!("Free: path not found: {:?}", entry);
-            return Ok(());
-        };
-        fs_dir.unprotected_free(inode, entry.mtime, entry.recursive)?;
-        Ok(())
+        self.applier.free(entry)
     }
 
     pub fn mount(&self, entry: MountEntry) -> CommonResult<()> {
-        self.mnt_mgr.unprotected_add_mount(entry.info.clone())?;
-
-        let mut fs_dir = self.fs_dir.write();
-        fs_dir.unprotected_store_mount(entry.info)?;
-        Ok(())
+        self.applier.mount(entry)
     }
 
     pub fn bind_mount(&self, entry: MountEntry) -> CommonResult<()> {
-        self.mnt_mgr
-            .unprotected_add_bind_mount(entry.info.clone())?;
-
-        let mut fs_dir = self.fs_dir.write();
-        fs_dir.unprotected_store_bind_mount(entry.info)?;
-        Ok(())
+        self.applier.bind_mount(entry)
     }
 
     pub fn unmount(&self, entry: UnMountEntry) -> CommonResult<()> {
-        if !self.mnt_mgr.has_mounted(entry.id)? {
-            warn!("Unmount: id already unmounted: {:?}", entry);
-            return Ok(());
-        }
-        self.mnt_mgr.unprotected_umount_by_id(entry.id)?;
-        let mut fs_dir = self.fs_dir.write();
-        fs_dir.unprotected_unmount(entry.id)?;
-        Ok(())
+        self.applier.unmount(entry)
     }
 
     pub fn set_attr(&self, entry: SetAttrEntry) -> CommonResult<()> {
-        let mut fs_dir = self.fs_dir.write();
-        let inp = InodePath::resolve(fs_dir.root_ptr(), &entry.path, &fs_dir.store)?;
-        let last_inode = match inp.get_last_inode() {
-            Some(v) => v,
-            None => {
-                warn!("SetAttr: path not found: {:?}", entry);
-                return Ok(());
-            }
-        };
-
-        fs_dir.unprotected_set_attr(last_inode, entry.opts)?;
-        Ok(())
+        self.applier.set_attr(entry)
     }
 
     pub fn symlink(&self, entry: SymlinkEntry) -> CommonResult<()> {
-        let link_path = entry.link;
-        let mut fs_dir = self.fs_dir.write();
-        let inp = InodePath::resolve(fs_dir.root_ptr(), &link_path, &fs_dir.store)?;
-        match fs_dir.unprotected_symlink(inp, entry.new_inode, entry.force) {
-            Ok(_) => Ok(()),
-            Err(FsError::FileAlreadyExists(_)) => {
-                warn!("Symlink: file already exists: {:?}", link_path);
-                Ok(())
-            }
-            Err(e) => Err(e.into()),
-        }
+        self.applier.symlink(entry)
     }
 
     pub fn link(&self, entry: LinkEntry) -> CommonResult<()> {
-        let mut fs_dir = self.fs_dir.write();
-        let old_path = InodePath::resolve(fs_dir.root_ptr(), &entry.src_path, &fs_dir.store)?;
-        let new_path = InodePath::resolve(fs_dir.root_ptr(), &entry.dst_path, &fs_dir.store)?;
-
-        // Get the original inode ID
-        let original_inode_id = match old_path.get_last_inode() {
-            Some(inode) => inode.id(),
-            None => {
-                warn!("Link: source path not found: {:?}", entry);
-                return Ok(());
-            }
-        };
-
-        if let Some(mut inode_ptr) = old_path.get_last_inode() {
-            if let File(_) = inode_ptr.as_mut() {
-                inode_ptr.incr_nlink(entry.mtime);
-            }
-        }
-
-        match fs_dir.unprotected_link(new_path, original_inode_id, entry.mtime as u64) {
-            Ok(_) => Ok(()),
-            Err(FsError::FileAlreadyExists(_)) => {
-                warn!("Link: dst_path already exists: {:?}", entry);
-                Ok(())
-            }
-            Err(e) => Err(e.into()),
-        }
+        self.applier.link(entry)
     }
 
     pub fn set_locks(&self, entry: SetLocksEntry) -> CommonResult<()> {
-        let fs_dir = self.fs_dir.write();
-        let before = fs_dir.store.get_locks(entry.ino)?.session_owned_clients();
-        fs_dir
-            .store
-            .apply_set_locks(entry.ino, &before, &entry.locks)
+        self.applier.set_locks(entry)
     }
 
     pub fn release_writer(&self, entry: ReleaseWriterEntry) -> CommonResult<()> {
-        let mut fs_dir = self.fs_dir.write();
-        fs_dir.release_writer(entry.ino, &entry.client)?;
-        Ok(())
+        self.applier.release_writer(entry)
     }
 
     pub fn ufs_applied(&self, entry: UfsAppliedEntry) -> CommonResult<()> {
-        let mut lock = self.fsm_state()?;
-        if entry.index <= lock.ufs_applied.index {
-            return Ok(());
-        }
-        lock.ufs_applied = AppliedIndex {
-            op_id: entry.op_id,
-            rpc_id: entry.rpc_id,
-            term: entry.term,
-            index: entry.index,
-        };
-        self.refresh_fsm_metrics(&lock);
-        Ok(())
+        self.applier.ufs_applied_observed(entry)
     }
 
     /// The UFS side-effect loader. It carries the replay wiring, so tests replay
@@ -1700,6 +1330,103 @@ mod tests {
         drop(loader);
         js.shutdown();
         fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn apply_snapshot0_restores_metadata_and_reserves_op_id() -> FsResult<()> {
+        let (conf, root) = ignore_reply_error_conf("snapshot-apply", false);
+        let js = JournalSystem::from_conf(&conf)?;
+        let fs = js.fs();
+        let loader = js.journal_loader();
+
+        loader.apply_entry(JournalEntry::Mkdir(MkdirEntry {
+            op_id: 1,
+            rpc_id: 0,
+            path: "/keep".to_string(),
+            dir: InodeDir::new(200, 1),
+        }))?;
+        let checkpoint = loader.applier.create_checkpoint(1001)?;
+        loader.apply_entry(JournalEntry::Mkdir(MkdirEntry {
+            op_id: 2,
+            rpc_id: 0,
+            path: "/gone".to_string(),
+            dir: InodeDir::new(201, 1),
+        }))?;
+        assert!(fs.exists("/gone")?);
+
+        let state = FsmState {
+            applied: AppliedIndex {
+                term: 5,
+                index: 10,
+                op_id: 500,
+                rpc_id: 7,
+            },
+            ..Default::default()
+        };
+        let snapshot = RaftUtils::create_file_snapshot(&checkpoint, 1, state.clone())?;
+        loader.apply_snapshot0(snapshot)?;
+
+        assert!(fs.exists("/keep")?);
+        assert!(!fs.exists("/gone")?);
+        let current = loader.get_fsm_state();
+        assert_eq!(current.applied, state.applied);
+        assert_eq!(fs.fs_dir().read().next_op_id(), 501);
+
+        drop(loader);
+        drop(fs);
+        js.shutdown();
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn apply_snapshot0_refuses_empty_checkpoint_over_populated_metadata() -> FsResult<()> {
+        let (conf, root) = ignore_reply_error_conf("snapshot-empty", false);
+        let js = JournalSystem::from_conf(&conf)?;
+        let fs = js.fs();
+        let loader = js.journal_loader();
+
+        loader.apply_entry(JournalEntry::Mkdir(MkdirEntry {
+            op_id: 1,
+            rpc_id: 0,
+            path: "/keep".to_string(),
+            dir: InodeDir::new(200, 1),
+        }))?;
+        let empty_dir = root.join("empty-checkpoint");
+        fs::create_dir_all(&empty_dir)?;
+
+        let state = FsmState {
+            applied: AppliedIndex {
+                term: 5,
+                index: 10,
+                op_id: 500,
+                rpc_id: 0,
+            },
+            ..Default::default()
+        };
+        let snapshot = RaftUtils::create_file_snapshot(empty_dir.to_str().unwrap(), 1, state)?;
+        let err = loader
+            .apply_snapshot0(snapshot)
+            .expect_err("empty checkpoint over populated metadata must be refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("refusing to apply empty snapshot 10 at"),
+            "unexpected error: {}",
+            msg
+        );
+        assert!(
+            msg.contains("(0 bytes)") && msg.contains("files") && msg.contains("dirs"),
+            "unexpected error: {}",
+            msg
+        );
+        assert!(fs.exists("/keep")?);
+        assert_eq!(loader.get_fsm_state().applied.index, 0);
+
+        drop(loader);
+        drop(fs);
+        js.shutdown();
+        let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 

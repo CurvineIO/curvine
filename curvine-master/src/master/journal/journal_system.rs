@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::master::fs::{MasterFilesystem, WorkerManager};
-use crate::master::journal::{JournalLoader, JournalWriter};
+use crate::master::journal::{JournalLoader, JournalWriter, SenderTask};
 use crate::master::meta::inode::ttl::TtlBucketList;
 use crate::master::meta::store::InodeStore;
 use crate::master::meta::FsDir;
@@ -23,7 +23,7 @@ use crate::master::quota::eviction::EvictionConf;
 use crate::master::{
     MasterMonitor, MetaRaftJournal, MountManager, QuotaManager, SyncFsDir, SyncWorkerManager,
 };
-use curvine_config::ClusterConf;
+use curvine_config::{ClusterConf, JournalBackend};
 use curvine_core_error::err_box;
 use curvine_error::FsResult;
 use curvine_raft::conf::JournalConfExt;
@@ -90,14 +90,35 @@ impl JournalSystem {
         }
     }
 
+    /// Creates the shared journal writer and, unless `testing`, starts the
+    /// raft-rs sender that ships its records to the leader.
+    fn create_raft_rs_journal_writer(
+        conf: &ClusterConf,
+        rt: Arc<Runtime>,
+    ) -> FsResult<JournalWriter> {
+        let writer = JournalWriter::new(&conf.journal)?;
+        if conf.testing {
+            return Ok(writer);
+        }
+
+        let node_id = conf.journal.node_id()?;
+        let receiver = writer
+            .take_receiver()
+            .expect("a non-testing journal writer yields a receiver");
+
+        let client = RaftClient::from_conf(rt, &conf.journal);
+        let task = SenderTask::new(client, &conf.journal, 0, node_id)?;
+        task.spawn(receiver)?;
+        Ok(writer)
+    }
+
     fn build_fs_parts(
         conf: &ClusterConf,
         rt: Arc<Runtime>,
         master_monitor: MasterMonitor,
+        journal_writer: Arc<JournalWriter>,
     ) -> FsResult<FsInitParts> {
         let worker_manager = SyncWorkerManager::new(WorkerManager::new(conf)?);
-        let client = RaftClient::from_conf(rt.clone(), &conf.journal);
-        let journal_writer = Arc::new(JournalWriter::new(conf.testing, client, &conf.journal)?);
 
         let ttl_bucket_list = Arc::new(TtlBucketList::new(
             conf.master.ttl_bucket_interval_ms() as i64
@@ -272,6 +293,11 @@ impl JournalSystem {
     }
 
     pub fn from_conf(conf: &ClusterConf) -> FsResult<Self> {
+        if conf.journal.backend == JournalBackend::OpenRaft {
+            return err_box!(
+                "journal.backend=\"openraft\" is not wired yet; set journal.backend=\"raft-rs\""
+            );
+        }
         // Check the persistent marker before any directory formatting, even if
         // the configuration flag was removed during an interrupted recovery.
         let local_id = conf.journal.node_id()?;
@@ -305,7 +331,9 @@ impl JournalSystem {
             follower_readiness.clone(),
         )
         .with_applied_term(applied_term.clone());
-        let parts = Self::build_fs_parts(conf, rt.clone(), master_monitor.clone())?;
+        let writer = Self::create_raft_rs_journal_writer(conf, rt.clone())?;
+        let parts =
+            Self::build_fs_parts(conf, rt.clone(), master_monitor.clone(), Arc::new(writer))?;
 
         let raft_journal = MetaRaftJournal::new(
             rt.clone(),
@@ -348,7 +376,14 @@ impl JournalSystem {
         // a follower, or a leader still replaying its inherited tail, set the
         // role and term explicitly.
         master_monitor.set_role_for_test(curvine_raft::raft::RoleState::Leader);
-        Ok(Self::build_fs_parts(conf, rt, master_monitor)?.fs)
+        let writer_rt = rt.clone();
+        Ok(Self::build_fs_parts(
+            conf,
+            rt,
+            master_monitor,
+            Arc::new(Self::create_raft_rs_journal_writer(conf, writer_rt)?),
+        )?
+        .fs)
     }
 
     pub async fn start(self) -> FsResult<RoleStateListener> {

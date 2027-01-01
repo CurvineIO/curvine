@@ -35,7 +35,6 @@ serde_json = { workspace = true }
 dashmap = { workspace = true }
 futures = { workspace = true }
 async-stream = { workspace = true }
-moka = { workspace = true }
 fxhash = { workspace = true }
 linked-hash-map = { workspace = true }
 rand = { workspace = true }

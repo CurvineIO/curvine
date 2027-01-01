@@ -908,18 +908,6 @@ impl FsClient {
         Ok(ProtoUtils::file_block_details_from_pb(response))
     }
 
-    pub async fn get_cv_metadata_snapshot_page(
-        &self,
-        page_token: Option<String>,
-        page_size: Option<u32>,
-    ) -> FsResult<GetCvMetadataSnapshotPageResponse> {
-        let header = GetCvMetadataSnapshotPageRequest {
-            page_token,
-            page_size,
-        };
-        self.rpc(RpcCode::GetCvMetadataSnapshotPage, header).await
-    }
-
     pub async fn get_filesystem_info(&self) -> FsResult<FilesystemInfo> {
         // Attach this client's component_info only on the first
         // GetFilesystemInfo per session (the handshake). GetFilesystemInfo
@@ -1289,6 +1277,34 @@ impl FsClient {
         };
 
         let rep: AssignWorkerResponse = self.rpc(RpcCode::AssignWorker, req).await?;
+        Ok(ProtoUtils::located_block_from_pb(rep.block))
+    }
+
+    /// Asks the master to replace `failed_workers` on a freshly allocated,
+    /// still empty block (#2966). The response carries the block's full new
+    /// replica list.
+    pub async fn request_replacement_worker(
+        &self,
+        path: &Path,
+        inode_id: Option<i64>,
+        block_id: i64,
+        failed_workers: Vec<u32>,
+    ) -> FsResult<LocatedBlock> {
+        let _mutation_guard = self.mutation_guard([path]);
+        let req = RequestReplacementWorkerRequest {
+            block_id,
+            exclude_workers: self.context.exclude_workers(),
+            path: path.encode(),
+            client_address: self.context.client_addr_pb(),
+            inode_id,
+            failed_workers,
+        };
+
+        let rep: RequestReplacementWorkerResponse = FsContext::metrics_track(
+            "RequestReplacementWorker",
+            self.rpc(RpcCode::RequestReplacementWorker, req),
+        )
+        .await?;
         Ok(ProtoUtils::located_block_from_pb(rep.block))
     }
 

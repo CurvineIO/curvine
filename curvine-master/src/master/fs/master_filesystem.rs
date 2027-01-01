@@ -19,8 +19,8 @@ use crate::master::fs::follower_block_report::{
 use crate::master::fs::full_block_report::{
     FullReportInventory, FullReportProgress, FullReportTracker,
 };
-use crate::master::fs::policy::ChooseContext;
-use crate::master::journal::JournalSystem;
+use crate::master::fs::policy::{ChooseContext, NoAvailableWorker};
+use crate::master::journal::{JournalSystem, JournalTicket, JournalWriter};
 use crate::master::meta::inode::{
     InodeFile, InodePath, InodePtr, InodeView, ViewAlias, PATH_SEPARATOR, ROOT_INODE_ID,
 };
@@ -31,7 +31,7 @@ use crate::master::meta::{
 use crate::master::mount::MountTable;
 
 use crate::master::fs::state::{monotonic_ms, ClientSession, SessionHeartbeat, SessionMap};
-use crate::master::fs::worker_manager::WorkerManager;
+use crate::master::fs::worker_manager::{SettleEntry, WorkerManager};
 use crate::master::fs::{DeleteResult, PurgeStop};
 use crate::master::meta::store::OwnerKind;
 use crate::master::replication::master_replication_handler::MasterReplicationHandler;
@@ -48,7 +48,6 @@ use curvine_runtime::sync::ArcRwLock;
 use log::{error, info, warn};
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(test)]
 use std::sync::mpsc;
@@ -74,17 +73,6 @@ pub enum DeleteMode {
     /// object, so the entry is never trashed or staged: a staging rename would
     /// be replayed as a UFS rename.
     Mounted,
-}
-
-pub struct CvMetadataSnapshotEntry {
-    pub status: FileStatus,
-    pub blocks: Option<FileBlocks>,
-}
-
-pub struct CvMetadataSnapshotPage {
-    pub entries: Vec<CvMetadataSnapshotEntry>,
-    pub next_page_token: Option<String>,
-    pub epoch: u64,
 }
 
 /// One client session as reported by the master status surface (#1885).
@@ -159,6 +147,7 @@ pub struct CompleteFileOptions {
 #[derive(Clone)]
 pub struct MasterFilesystem {
     pub fs_dir: SyncFsDir,
+    journal_writer: Arc<JournalWriter>,
     /// Mount and bind-view records. Shared with `MountManager`; read paths
     /// canonicalize through it before taking `fs_dir` (lock order).
     pub mount_table: Arc<MountTable>,
@@ -262,23 +251,6 @@ pub(crate) enum BlockInodeState {
     File,
     Missing,
     NotFile,
-}
-
-fn child_snapshot_path(parent: &str, child_name: &str) -> String {
-    if parent == "/" {
-        format!("/{child_name}")
-    } else {
-        format!("{parent}/{child_name}")
-    }
-}
-
-fn snapshot_token_in_subtree(token: &str, subtree_path: &str) -> bool {
-    token == subtree_path
-        || (subtree_path != "/"
-            && token
-                .strip_prefix(subtree_path)
-                .map(|rest| rest.starts_with(PATH_SEPARATOR))
-                .unwrap_or(false))
 }
 
 // Independent best-effort eligibility policy, not worker liveness policy.
@@ -385,6 +357,19 @@ impl MasterFilesystem {
     // Max lost-worker block ids inspected under a single fs_dir write lock.
     const LOST_WORKER_INVALIDATION_CHUNK: usize = Self::BLOCK_REPORT_WRITE_CHUNK;
 
+    #[cfg(test)]
+    pub(crate) fn confirmation_enabled(&self) -> bool {
+        self.journal_writer.confirmation_enabled()
+    }
+
+    pub(crate) fn track_request<R>(&self, f: impl FnOnce() -> R) -> (R, Option<JournalTicket>) {
+        self.journal_writer.track_request(f)
+    }
+
+    pub(crate) async fn wait_journal_confirmed(&self, ticket: JournalTicket) -> FsResult<()> {
+        self.journal_writer.wait_confirmed(ticket).await
+    }
+
     fn validate_alloc_capacity(
         current_len: i64,
         replicas: u8,
@@ -418,8 +403,10 @@ impl MasterFilesystem {
             .follower_read_contact_timeout_ms()
             .unwrap_or_default();
         let mount_table = Arc::new(MountTable::new(fs_dir.clone()));
+        let journal_writer = fs_dir.read().journal_writer.clone();
         Self {
             fs_dir,
+            journal_writer,
             mount_table,
             worker_manager,
             master_monitor,
@@ -459,6 +446,7 @@ impl MasterFilesystem {
             .unwrap_or_default();
         Self {
             fs_dir: js.fs().fs_dir.clone(),
+            journal_writer: js.fs().journal_writer.clone(),
             mount_table: js.fs().mount_table.clone(),
             worker_manager: js.worker_manager(),
             master_monitor: js.master_monitor(),
@@ -2392,7 +2380,6 @@ impl MasterFilesystem {
         let mut fs_dir = self.fs_dir.write();
         self.check_mount_write(path)?;
         let mut inode = self.resolve_file_inode_at(&fs_dir, path, inode_id)?;
-        let canonical_path = fs_dir.get_inode_path(inode.id())?;
         if self.conf.read_cache_reservation_enabled {
             let mut tracker = self.cache_creation_tracker();
             // Complete/flush can update block metadata even on a closed inode.
@@ -2412,7 +2399,7 @@ impl MasterFilesystem {
             .release_block_id
             .filter(|id| self.pre_alloc.lock().contains_key(id));
         let released = fs_dir.complete_file(
-            &canonical_path,
+            path,
             &mut inode,
             len,
             commit_blocks,
@@ -2655,118 +2642,6 @@ impl MasterFilesystem {
             .collect();
 
         Ok(FileBlockDetails { status, blocks })
-    }
-
-    pub fn cv_metadata_snapshot_page(
-        &self,
-        page_token: Option<String>,
-        page_size: usize,
-    ) -> FsResult<CvMetadataSnapshotPage> {
-        if page_size == 0 {
-            return err_box!("cv metadata snapshot page_size must be greater than 0");
-        }
-
-        let fs_dir = self.fs_dir.read();
-        let epoch = fs_dir.op_id.get();
-        let start_after = page_token.filter(|token| !token.is_empty());
-        let mut entries = Vec::with_capacity(page_size.saturating_add(1));
-        self.collect_cv_metadata_snapshot_page(
-            &fs_dir,
-            fs_dir.root_dir(),
-            "/",
-            start_after.as_deref(),
-            page_size.saturating_add(1),
-            &mut entries,
-        )?;
-
-        let next_page_token = if entries.len() > page_size {
-            let token = entries
-                .get(page_size.saturating_sub(1))
-                .map(|entry| entry.status.path.clone());
-            entries.truncate(page_size);
-            token
-        } else {
-            None
-        };
-
-        Ok(CvMetadataSnapshotPage {
-            entries,
-            next_page_token,
-            epoch,
-        })
-    }
-
-    fn collect_cv_metadata_snapshot_page(
-        &self,
-        fs_dir: &FsDir,
-        inode: &InodeView,
-        path: &str,
-        start_after: Option<&str>,
-        limit: usize,
-        entries: &mut Vec<CvMetadataSnapshotEntry>,
-    ) -> FsResult<()> {
-        if entries.len() >= limit {
-            return Ok(());
-        }
-        if let Some(token) = start_after {
-            if path != "/" && token > path && !snapshot_token_in_subtree(token, path) {
-                return Ok(());
-            }
-        }
-
-        let resolved = self.resolve_snapshot_inode(fs_dir, inode)?;
-        if start_after.map(|token| path > token).unwrap_or(true) {
-            let status = resolved.to_file_status(path)?;
-            let blocks = if let Ok(file) = resolved.as_file_ref() {
-                Some(FileBlocks::new(
-                    status.clone(),
-                    self.get_block_locs(path, fs_dir, file)?,
-                ))
-            } else {
-                None
-            };
-            entries.push(CvMetadataSnapshotEntry { status, blocks });
-            if entries.len() >= limit {
-                return Ok(());
-            }
-        }
-
-        if let InodeView::Dir(dir) = resolved.as_ref() {
-            for child in dir.children_iter() {
-                let child_path = child_snapshot_path(path, child.name());
-                self.collect_cv_metadata_snapshot_page(
-                    fs_dir,
-                    child,
-                    &child_path,
-                    start_after,
-                    limit,
-                    entries,
-                )?;
-                if entries.len() >= limit {
-                    return Ok(());
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Directory children live only in the in-memory tree. Borrow that node.
-    /// `FileEntry` stores a name and id, so load the file inode for its blocks
-    /// and hard-link name. The caller holds the namespace read lock for the walk.
-    fn resolve_snapshot_inode<'a>(
-        &self,
-        fs_dir: &FsDir,
-        inode: &'a InodeView,
-    ) -> FsResult<Cow<'a, InodeView>> {
-        if let InodeView::FileEntry(entry) = inode {
-            let loaded = fs_dir
-                .store
-                .get_inode(entry.id, Some(&entry.name))?
-                .ok_or_else(|| FsError::file_not_found(entry.name.clone()))?;
-            return Ok(Cow::Owned(loaded));
-        }
-        Ok(Cow::Borrowed(inode))
     }
 
     pub fn filesystem_info(&self) -> FsResult<FilesystemInfo> {
@@ -4767,6 +4642,122 @@ impl MasterFilesystem {
         })
     }
 
+    /// Replaces the `failed` replicas of a freshly allocated, still empty
+    /// last block with newly chosen workers (#2966).
+    ///
+    /// The client calls this when a replica fails to open before any byte is
+    /// written, so the block keeps its replication factor instead of
+    /// degrading. New workers exclude the current replicas, the failed ones
+    /// and the client's `exclude_workers`. Duplicate `failed` ids and ids
+    /// that are not replicas of the block are ignored. At most
+    /// min(distinct stale replicas, file replicas - surviving replicas)
+    /// workers are added, so the pending locations never exceed the
+    /// replication factor; when the survivors already meet it, the stale
+    /// replicas are only removed. A retry whose failed workers are already
+    /// gone returns the current locations unchanged. When no worker can be
+    /// chosen the error is `FsError::NoAvailableWorker`; any other worker
+    /// selection error is returned as is. Errors (no worker,
+    /// block already written) leave the block as it was and leak no
+    /// scheduled bytes.
+    ///
+    /// The guard is block state (last block, empty, uncommitted, not
+    /// fallocated), not writer ownership. With two writers on one path
+    /// (`add_block` can hand the same pending block to a second writer), a
+    /// delayed replacement request from one writer can make the pending
+    /// `locs` and the scheduled-bytes binding diverge from the replicas
+    /// actually being written until commit. Commit stays correct because
+    /// `CommitBlock` carries the writer's own replica ids and the location
+    /// store is built from them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn replace_block_workers<T: AsRef<str>>(
+        &self,
+        path: T,
+        inode_id: Option<i64>,
+        block_id: i64,
+        failed: Vec<u32>,
+        client_addr: ClientAddress,
+        exclude_workers: Vec<u32>,
+    ) -> FsResult<LocatedBlock> {
+        let path = path.as_ref();
+        let mut fs_dir = self.fs_dir.write();
+        self.check_mount_write(path)?;
+        let mut inode = self.resolve_file_inode_at(&fs_dir, path, inode_id)?;
+        let journal_path = fs_dir.get_inode_path(inode.id())?;
+
+        let file = inode.as_file_ref()?;
+        let block_size = file.block_size as i64;
+        let current = file.unwritten_block_locs(block_id)?.to_vec();
+        let mut stale: Vec<u32> = Vec::with_capacity(failed.len());
+        for id in &failed {
+            if current.iter().any(|loc| loc.worker_id == *id) && !stale.contains(id) {
+                stale.push(*id);
+            }
+        }
+        let survivors = current.len() - stale.len();
+        let need = stale
+            .len()
+            .min((file.replicas as usize).saturating_sub(survivors));
+
+        let (block, locs, chosen) = if stale.is_empty() {
+            let block = ExtendedBlock {
+                id: block_id,
+                len: 0,
+                alloc_opts: None,
+                storage_type: file.storage_policy.storage_type,
+                file_type: file.file_type,
+            };
+            (block, current, vec![])
+        } else {
+            let mut exclude: Vec<u32> = exclude_workers;
+            exclude.extend(current.iter().map(|loc| loc.worker_id));
+            exclude.extend(failed.iter().copied());
+            let chosen = if need == 0 {
+                vec![]
+            } else {
+                let validate = Self::validate_add_block(file, &client_addr, None)?;
+                let mut ctx = ChooseContext::with_block(validate, exclude);
+                ctx.replicas = need as u16;
+                // Typed so the client can tell "no spare worker" from an
+                // RPC failure without matching the message. Any other
+                // selection error is internal and propagates unchanged.
+                self.worker_manager
+                    .write()
+                    .choose_worker(ctx)
+                    .map_err(NoAvailableWorker::into_fs_error)?
+            };
+            match fs_dir.replace_block_workers_inode(
+                &journal_path,
+                &mut inode,
+                block_id,
+                &stale,
+                &chosen,
+            ) {
+                Ok((block, locs)) => (block, locs, chosen),
+                Err(e) => {
+                    self.worker_manager
+                        .write()
+                        .unschedule_chosen_workers(&chosen, block_size);
+                    return Err(e);
+                }
+            }
+        };
+
+        // The block's replica set changed, so its creator may no longer
+        // release it as an unwritten pre-allocation.
+        self.forget_pre_alloc([block_id]);
+        let mut wm = self.worker_manager.write();
+        if !stale.is_empty() {
+            let settles: Vec<SettleEntry> = stale.iter().map(|id| (block_id, 0, *id)).collect();
+            wm.settle_committed_blocks(&settles);
+        }
+        if !chosen.is_empty() {
+            wm.bind_scheduled_blocks(&chosen, block_id, block_size);
+        }
+        let mut located = wm.create_locate_block(&journal_path, block, &locs)?;
+        located.has_spdk = wm.workers_have_spdk(&located.locs);
+        Ok(located)
+    }
+
     pub fn get_lock<T: AsRef<str>>(&self, path: T, lock: FileLock) -> FsResult<Option<FileLock>> {
         let path = path.as_ref();
 
@@ -4794,10 +4785,10 @@ impl MasterFilesystem {
     /// Hint counts come from the ownership index, so a session that owns a lot of
     /// state is visible *before* it expires.
     ///
-    /// Cost: one `fs_dir.read()` and one unbounded ownership-index prefix scan per
+    /// Cost: one `fs_dir.read()` and one in-memory ownership-index lookup per
     /// session, on every call. That suits polling with fleets of hundreds of
     /// mounts; a caller that needs more must page or cap. The read guard is taken
-    /// per session on purpose, so metadata writers can run between scans instead
+    /// per session on purpose, so metadata writers can run between lookups instead
     /// of waiting for the whole fleet.
     pub fn session_summary(&self) -> FsResult<Vec<SessionSummary>> {
         // Session times are `monotonic_ms` values: judge `live` on that clock and
@@ -4870,8 +4861,24 @@ impl MasterFilesystem {
             .get_client_owners_limited(client_id, kind, limit)?)
     }
 
+    /// At most `limit` highest-inode hints of `client_id`, optionally of one
+    /// `kind`. The reaper drains from the tail so each sorted `Vec` removal is
+    /// an O(1) pop instead of a shift.
+    pub fn get_client_owners_tail_limited(
+        &self,
+        client_id: &str,
+        kind: Option<OwnerKind>,
+        limit: usize,
+    ) -> FsResult<Vec<(OwnerKind, i64)>> {
+        Ok(self
+            .fs_dir
+            .read()
+            .store
+            .get_client_owners_tail_limited(client_id, kind, limit)?)
+    }
+
     /// One bounded slice of the lock hints of every client, for the reaper's
-    /// orphan pass. See `RocksInodeStore::scan_lock_owners`.
+    /// orphan pass. See `ClientOwnerIndex::scan_lock_owners`.
     #[allow(clippy::type_complexity)]
     pub fn scan_lock_owners(
         &self,
@@ -8560,70 +8567,6 @@ mod tests {
     }
 
     #[test]
-    fn cv_metadata_snapshot_page_walks_live_children_and_loads_file_entries() {
-        let fs = test_fs("snapshot-page-borrow");
-        let source = fs.create("/a/b.txt", true).unwrap();
-        fs.create("/a/c/d.txt", true).unwrap();
-        fs.create("/z.txt", true).unwrap();
-        fs.link("/a/b.txt", "/a/b-link.txt").unwrap();
-
-        let mut token = None;
-        let mut paths = Vec::new();
-        let mut pages = 0;
-        loop {
-            let page = fs.cv_metadata_snapshot_page(token, 2).unwrap();
-            assert!(pages < 8, "snapshot pagination did not finish");
-            pages += 1;
-            assert!(page.entries.len() <= 2);
-            paths.extend(page.entries.iter().map(|entry| entry.status.path.clone()));
-            match page.next_page_token {
-                Some(next) => token = Some(next),
-                None => break,
-            }
-        }
-
-        assert_eq!(
-            paths,
-            vec![
-                "/".to_string(),
-                "/a".to_string(),
-                "/a/b-link.txt".to_string(),
-                "/a/b.txt".to_string(),
-                "/a/c".to_string(),
-                "/a/c/d.txt".to_string(),
-                "/z.txt".to_string(),
-            ]
-        );
-
-        let full = fs.cv_metadata_snapshot_page(None, 100).unwrap();
-        assert!(full.next_page_token.is_none());
-        let dir = full
-            .entries
-            .iter()
-            .find(|entry| entry.status.path == "/a")
-            .unwrap();
-        assert!(dir.status.is_dir);
-        assert!(dir.blocks.is_none());
-        assert_eq!(dir.status.children_num, 3);
-
-        let link = full
-            .entries
-            .iter()
-            .find(|entry| entry.status.path == "/a/b-link.txt")
-            .unwrap();
-        let file = full
-            .entries
-            .iter()
-            .find(|entry| entry.status.path == "/a/b.txt")
-            .unwrap();
-        assert_eq!(link.status.name, "b-link.txt");
-        assert_eq!(link.status.id, source.id);
-        assert_eq!(file.status.id, source.id);
-        assert!(link.blocks.is_some());
-        assert!(file.blocks.is_some());
-    }
-
-    #[test]
     fn file_status_by_id_after_rename_resolves_inode_keeps_request_path() {
         // By-id status resolves the inode (id/name) but keeps the request path.
         let fs = test_fs("file-status-by-id-stale-path");
@@ -8675,7 +8618,9 @@ mod tests {
 
     #[test]
     fn complete_file_by_id_keeps_request_path() {
-        let fs = test_fs("complete-by-id-stale-path");
+        let fs = test_fs_with_conf("complete-by-id-stale-path", |conf| {
+            conf.journal.enable = true;
+        });
         let created = fs.create("/b/old.log", true).unwrap();
         fs.rename("/b/old.log", "/b/new.log", RenameFlags::empty())
             .unwrap();
@@ -8696,6 +8641,17 @@ mod tests {
         assert_eq!(blocks.status.id, created.id);
         assert_eq!(blocks.status.path, "/b/old.log");
         assert_eq!(blocks.status.name, "new.log");
+
+        let entries = fs.fs_dir.read().take_entries();
+        let complete = entries
+            .iter()
+            .find_map(|e| match e {
+                crate::master::journal::JournalEntry::CompleteFile(c) => Some(c),
+                _ => None,
+            })
+            .expect("complete must be journaled");
+        assert_eq!(complete.path, "/b/old.log");
+        assert_eq!(complete.file.id, created.id);
     }
 
     fn worker_with_status(
@@ -8908,6 +8864,345 @@ mod tests {
                 .scheduled_bytes,
             0
         );
+    }
+
+    fn replacement_fixture(name: &str, workers: &[u32]) -> (MasterFilesystem, LocatedBlock, i64) {
+        let fs = test_fs(name);
+        for id in workers {
+            fs.add_test_worker(worker_with_status(
+                *id,
+                WorkerStatus::Live,
+                1 << 40,
+                1 << 40,
+            ));
+        }
+        let opts = CreateFileOptsBuilder::new()
+            .create_parent(true)
+            .replicas(3)
+            .client_name("client-1".to_string())
+            .build();
+        let status = fs
+            .create_with_opts("/replace.log", opts, OpenFlags::new_create())
+            .unwrap();
+        let located = fs
+            .add_block(
+                "/replace.log",
+                None,
+                ClientAddress::default(),
+                vec![],
+                vec![],
+                0,
+                None,
+            )
+            .unwrap();
+        assert_eq!(located.locs.len(), 3);
+        (fs, located, status.block_size)
+    }
+
+    fn scheduled(fs: &MasterFilesystem, worker_id: u32) -> i64 {
+        fs.worker_manager
+            .read()
+            .get_worker(worker_id)
+            .unwrap()
+            .scheduled_bytes
+    }
+
+    fn pending_loc_ids(fs: &MasterFilesystem) -> Vec<u32> {
+        // Read the stored inode: pending locations live in `BlockMeta::locs`.
+        let fs_dir = fs.fs_dir.read();
+        let inode = MasterFilesystem::resolve_file_inode(&fs_dir, "/replace.log", None).unwrap();
+        let file = inode.as_file_ref().unwrap();
+        file.blocks[0]
+            .locs
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|loc| loc.worker_id)
+            .collect()
+    }
+
+    #[test]
+    fn replace_block_workers_swaps_the_failed_replica_and_moves_its_credit() {
+        let (fs, located, block_size) = replacement_fixture("replace-swaps-failed", &[1, 2, 3, 4]);
+        let ids: Vec<u32> = located.locs.iter().map(|w| w.worker_id).collect();
+        let spare = *[1, 2, 3, 4].iter().find(|id| !ids.contains(id)).unwrap();
+        let failed = ids[1];
+        assert_eq!(scheduled(&fs, failed), block_size);
+        assert_eq!(scheduled(&fs, spare), 0);
+
+        let replaced = fs
+            .replace_block_workers(
+                "/replace.log",
+                None,
+                located.block.id,
+                vec![failed],
+                ClientAddress::default(),
+                vec![],
+            )
+            .unwrap();
+        let new_ids: Vec<u32> = replaced.locs.iter().map(|w| w.worker_id).collect();
+        assert_eq!(new_ids, vec![ids[0], ids[2], spare]);
+        assert_eq!(replaced.block.id, located.block.id);
+        assert_eq!(replaced.block.len, 0);
+        // The pending block's stored locations follow the replacement, so
+        // release and delete target the new replica set.
+        assert_eq!(pending_loc_ids(&fs), new_ids);
+        // The reservation moves from the failed worker to the new one.
+        assert_eq!(scheduled(&fs, failed), 0);
+        assert_eq!(scheduled(&fs, spare), block_size);
+
+        // A retry of the same request changes nothing and stacks no credit.
+        let retried = fs
+            .replace_block_workers(
+                "/replace.log",
+                None,
+                located.block.id,
+                vec![failed],
+                ClientAddress::default(),
+                vec![],
+            )
+            .unwrap();
+        let retried_ids: Vec<u32> = retried.locs.iter().map(|w| w.worker_id).collect();
+        assert_eq!(retried_ids, new_ids);
+        assert_eq!(scheduled(&fs, spare), block_size);
+    }
+
+    #[test]
+    fn replace_block_workers_ignores_duplicate_and_unknown_failed_ids() {
+        let (fs, located, block_size) = replacement_fixture("replace-dedupe", &[1, 2, 3, 4]);
+        let ids: Vec<u32> = located.locs.iter().map(|w| w.worker_id).collect();
+        let spare = *[1, 2, 3, 4].iter().find(|id| !ids.contains(id)).unwrap();
+
+        // Repeats and non-replica ids would ask for three workers with only
+        // one spare if they were counted.
+        let replaced = fs
+            .replace_block_workers(
+                "/replace.log",
+                None,
+                located.block.id,
+                vec![ids[1], ids[1], ids[1], 9001, 9002],
+                ClientAddress::default(),
+                vec![],
+            )
+            .unwrap();
+        let new_ids: Vec<u32> = replaced.locs.iter().map(|w| w.worker_id).collect();
+        assert_eq!(new_ids, vec![ids[0], ids[2], spare]);
+        assert_eq!(pending_loc_ids(&fs), new_ids);
+        assert_eq!(scheduled(&fs, spare), block_size);
+        assert_eq!(scheduled(&fs, ids[1]), 0);
+    }
+
+    #[test]
+    fn replace_block_workers_excludes_failed_ids_already_replaced() {
+        let (fs, located, block_size) = replacement_fixture("replace-keeps-out", &[1, 2, 3, 4]);
+        let ids: Vec<u32> = located.locs.iter().map(|w| w.worker_id).collect();
+        let spare = *[1, 2, 3, 4].iter().find(|id| !ids.contains(id)).unwrap();
+        let replace = |failed: Vec<u32>| {
+            fs.replace_block_workers(
+                "/replace.log",
+                None,
+                located.block.id,
+                failed,
+                ClientAddress::default(),
+                vec![],
+            )
+        };
+
+        let first = replace(vec![ids[1]]).unwrap();
+        let first_ids: Vec<u32> = first.locs.iter().map(|w| w.worker_id).collect();
+        assert_eq!(first_ids, vec![ids[0], ids[2], spare]);
+
+        // The spare fails too. The client lists every failure for the block,
+        // since its breaker may still allow ids[1] (#2967). ids[1] is no
+        // longer a replica, but listing it keeps it out: no worker is left.
+        let err = replace(vec![ids[1], spare]).unwrap_err();
+        assert!(matches!(err, FsError::NoAvailableWorker(_)), "{err:?}");
+        assert_eq!(pending_loc_ids(&fs), first_ids);
+        assert_eq!(scheduled(&fs, ids[1]), 0);
+        assert_eq!(scheduled(&fs, spare), block_size);
+    }
+
+    #[test]
+    fn replace_block_workers_adds_no_worker_beyond_the_replication_factor() {
+        let (fs, located, block_size) = replacement_fixture("replace-cap", &[1, 2, 3, 4, 5]);
+        let ids: Vec<u32> = located.locs.iter().map(|w| w.worker_id).collect();
+        let spares: Vec<u32> = [1, 2, 3, 4, 5]
+            .into_iter()
+            .filter(|id| !ids.contains(id))
+            .collect();
+        // Lower the stored replication factor so the two survivors meet it.
+        // SetAttr does not change replicas, so write the inode directly.
+        {
+            let fs_dir = fs.fs_dir.write();
+            let mut inode =
+                MasterFilesystem::resolve_file_inode(&fs_dir, "/replace.log", None).unwrap();
+            inode.as_file_mut().unwrap().replicas = 2;
+            fs_dir.store.apply_new_block(inode.as_ref(), &[]).unwrap();
+        }
+
+        let replaced = fs
+            .replace_block_workers(
+                "/replace.log",
+                None,
+                located.block.id,
+                vec![ids[1]],
+                ClientAddress::default(),
+                vec![],
+            )
+            .unwrap();
+        let new_ids: Vec<u32> = replaced.locs.iter().map(|w| w.worker_id).collect();
+        assert_eq!(new_ids, vec![ids[0], ids[2]]);
+        assert_eq!(pending_loc_ids(&fs), new_ids);
+        // The stale replica leaves and its credit is settled, but no spare
+        // worker is chosen or reserved.
+        assert_eq!(scheduled(&fs, ids[1]), 0);
+        assert_eq!(scheduled(&fs, ids[0]), block_size);
+        for id in spares {
+            assert_eq!(scheduled(&fs, id), 0);
+        }
+    }
+
+    #[test]
+    fn replace_block_workers_without_a_free_worker_leaves_the_block_unchanged() {
+        let (fs, located, block_size) = replacement_fixture("replace-no-free", &[1, 2, 3]);
+        let ids: Vec<u32> = located.locs.iter().map(|w| w.worker_id).collect();
+
+        let err = fs
+            .replace_block_workers(
+                "/replace.log",
+                None,
+                located.block.id,
+                vec![ids[0]],
+                ClientAddress::default(),
+                vec![],
+            )
+            .unwrap_err();
+        // The message depends on the worker policy; the block must not change.
+        assert!(matches!(err, FsError::NoAvailableWorker(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("No available worker")
+                || err.to_string().contains("No eligible workers"),
+            "{err}"
+        );
+        assert_eq!(pending_loc_ids(&fs), ids);
+        for id in ids {
+            assert_eq!(scheduled(&fs, id), block_size);
+        }
+    }
+
+    #[test]
+    fn replace_block_workers_honours_client_exclude_workers() {
+        let (fs, located, _) = replacement_fixture("replace-exclude", &[1, 2, 3, 4]);
+        let ids: Vec<u32> = located.locs.iter().map(|w| w.worker_id).collect();
+        let spare = *[1, 2, 3, 4].iter().find(|id| !ids.contains(id)).unwrap();
+
+        // The only spare is on the client's exclude list.
+        let err = fs
+            .replace_block_workers(
+                "/replace.log",
+                None,
+                located.block.id,
+                vec![ids[0]],
+                ClientAddress::default(),
+                vec![spare],
+            )
+            .unwrap_err();
+        // The message depends on the worker policy; the block must not change.
+        assert!(matches!(err, FsError::NoAvailableWorker(_)), "{err:?}");
+        assert!(
+            err.to_string().contains("No available worker")
+                || err.to_string().contains("No eligible workers"),
+            "{err}"
+        );
+        assert_eq!(pending_loc_ids(&fs), ids);
+    }
+
+    #[test]
+    fn replace_block_workers_maps_only_the_no_worker_case_to_no_available_worker() {
+        let (fs, located, _) = replacement_fixture("replace-error-kind", &[1, 2, 3]);
+        let ids: Vec<u32> = located.locs.iter().map(|w| w.worker_id).collect();
+
+        // Every worker excluded: the real "no spare worker" case.
+        let no_worker = fs
+            .worker_manager
+            .write()
+            .choose_worker(ChooseContext::with_num(1, 0, ids.clone()))
+            .unwrap_err();
+        let err = NoAvailableWorker::into_fs_error(no_worker);
+        assert!(matches!(err, FsError::NoAvailableWorker(_)), "{err:?}");
+
+        // Any other selection error is internal: it must stay an ordinary
+        // error so the client counts it as `rpc_error`, not `degraded`.
+        let internal = fs
+            .worker_manager
+            .write()
+            .choose_worker(ChooseContext::with_num(0, 0, vec![]))
+            .unwrap_err();
+        let msg = internal.to_string();
+        let err = NoAvailableWorker::into_fs_error(internal);
+        assert!(matches!(err, FsError::Common(_)), "{err:?}");
+        assert!(err.to_string().contains(&msg), "{err}");
+    }
+
+    #[test]
+    fn replace_block_workers_rejects_written_or_earlier_blocks() {
+        let (fs, located, block_size) = replacement_fixture("replace-rejects", &[1, 2, 3, 4]);
+        let ids: Vec<u32> = located.locs.iter().map(|w| w.worker_id).collect();
+        let commit = |len: i64| CommitBlock {
+            block_id: located.block.id,
+            block_len: len,
+            locations: ids
+                .iter()
+                .map(|id| BlockLocation::new(*id, StorageType::Disk))
+                .collect(),
+        };
+
+        // A flushed block has data on its replicas.
+        fs.complete_file(
+            "/replace.log",
+            None,
+            10,
+            vec![commit(10)],
+            "client-1",
+            true,
+            None,
+        )
+        .unwrap();
+        let err = fs
+            .replace_block_workers(
+                "/replace.log",
+                None,
+                located.block.id,
+                vec![ids[0]],
+                ClientAddress::default(),
+                vec![],
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("already has data"), "{err}");
+
+        // Fill the block and allocate the next one: the first block is no
+        // longer the last one.
+        fs.add_block(
+            "/replace.log",
+            None,
+            ClientAddress::default(),
+            vec![commit(block_size)],
+            vec![],
+            block_size,
+            Some(located.block.clone()),
+        )
+        .unwrap();
+        let err = fs
+            .replace_block_workers(
+                "/replace.log",
+                None,
+                located.block.id,
+                vec![ids[0]],
+                ClientAddress::default(),
+                vec![],
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("is not the last block"), "{err}");
     }
 
     #[test]
@@ -11550,6 +11845,48 @@ mod tests {
             stored.ufs_path.trim_end_matches('/'),
             format!("file://{}", root.display())
         );
+    }
+
+    #[test]
+    fn raw_ufs_mount_uri_is_canonicalized_before_storage() {
+        let fs = test_fs("mount-raw-ufs-uri");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let opts = MountOptions::builder()
+            .add_property("s3.endpoint_url", "http://s3.example.com")
+            .add_property("s3.region_name", "us-east-1")
+            .add_property("s3.credentials.access", "access-key")
+            .add_property("s3.credentials.secret", "secret-key")
+            .build();
+
+        mount_manager
+            .mount(None, "/raw-ufs", "S3://Bucket/Key", &opts)
+            .unwrap();
+
+        let stored = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/raw-ufs")
+            .unwrap();
+        assert_eq!(stored.ufs_path, "s3://Bucket/Key");
+
+        let base = curvine_fs_api::Path::from_str("S3://Bucket/Key").unwrap();
+        let found = mount_manager.get_mount_info(&base).unwrap().unwrap();
+        assert_eq!(found.cv_path, "/raw-ufs");
+
+        let below = curvine_fs_api::Path::from_str("S3://Bucket/Key/Object").unwrap();
+        let found = mount_manager.get_mount_info(&below).unwrap().unwrap();
+        assert_eq!(found.cv_path, "/raw-ufs");
+
+        let err = mount_manager
+            .mount(None, "/raw-ufs-dup", "s3://Bucket/Key", &opts)
+            .unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err}");
+
+        let restored = crate::master::mount::MountManager::new(fs.clone());
+        restored.restore().unwrap();
+        let found = restored.get_mount_info(&below).unwrap().unwrap();
+        assert_eq!(found.cv_path, "/raw-ufs");
     }
 
     #[tokio::test]

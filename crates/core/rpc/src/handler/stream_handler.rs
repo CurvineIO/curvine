@@ -113,8 +113,10 @@ pub(crate) async fn dispatch<M: MessageHandler>(
 
 /// [`dispatch`] that keeps `guard` alive until the request has really finished.
 ///
-/// The guard is moved into the blocking closure, so cancelling the caller's
-/// future cannot release it while the handler is still running.
+/// Sync requests move the guard into the blocking closure, and async handlers
+/// receive it through [`MessageHandler::async_handle_with_guard`], so
+/// cancelling the caller's future cannot release it while the handler is still
+/// running.
 pub(crate) async fn dispatch_with_guard<M: MessageHandler, G: Send + 'static>(
     rt: &Arc<Runtime>,
     handler: &Arc<M>,
@@ -138,9 +140,8 @@ pub(crate) async fn dispatch_with_guard<M: MessageHandler, G: Send + 'static>(
         })
         .await?
     } else {
-        let _guard = guard;
         let protocol = request.protocol;
-        match handler.async_handle(request).await {
+        match handler.async_handle_with_guard(request, guard).await {
             Ok(v) => v,
             Err(e) => {
                 debug!("handler request {} error: {}", protocol.req_id, e);

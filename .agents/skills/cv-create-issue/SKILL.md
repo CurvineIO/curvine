@@ -11,7 +11,12 @@ Create structured GitHub issues that follow `.github/ISSUE_TEMPLATE/` and Curvin
 
 - User explicitly asks to create / file / open an issue
 - A **serious bug** is found during testing (data loss, crash, security, CI breakage)
+- A change needs **multiple PRs** to cover (staged feature, split refactor, follow-ups) — create one tracking issue and link each PR to it
 - Agent detects an unresolved problem worth tracking — **ask user** whether to file an issue
+
+**Not needed:** a small, self-contained PR (focused fix, test, docs, chore) that explains the
+problem by itself should go straight to PR without an issue. See
+[cv-create-pr](../cv-create-pr/SKILL.md#issue-linking-policy).
 
 ## Step 1: Classify
 

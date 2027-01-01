@@ -20,11 +20,12 @@ use curvine_core_error::CommonResult;
 use curvine_error::FsResult;
 use curvine_model::{BlockLocation, CommitBlock};
 use curvine_raft::raft::RaftClient;
-use curvine_runtime::common::{LocalTime, TimeSpent};
+use curvine_runtime::common::TimeSpent;
 use curvine_runtime::sync::channel::BlockingReceiver;
 use std::sync::mpsc::RecvTimeoutError;
 use std::thread;
 use std::time::Duration;
+use std::time::Instant;
 
 pub struct SenderTask {
     pub(crate) client: RaftClient,
@@ -49,7 +50,7 @@ pub struct SenderTask {
     /// Fold consecutive `AddBlock` ops of the same inode into one record.
     /// Env kill switch: `CV_JOURNAL_COALESCE_ADD_BLOCK=0`.
     pub(crate) coalesce_add_block: bool,
-    pub(crate) last_flush_ms: u64,
+    pub(crate) last_flush: Instant,
     pub(crate) metrics: &'static MasterMetrics,
 }
 
@@ -71,7 +72,7 @@ impl SenderTask {
             batch_bytes: 0,
             tail_bytes: 0,
             coalesce_add_block: conf.coalesce_add_block,
-            last_flush_ms: LocalTime::mills(),
+            last_flush: Instant::now(),
             metrics: Master::get_metrics()?,
         };
 
@@ -124,7 +125,7 @@ impl SenderTask {
     }
 
     pub fn handle(&mut self, record: Option<JournalRecord>) -> FsResult<()> {
-        let force = if let Some((entry, epoch)) = record {
+        let force = if let Some(JournalRecord { entry, epoch, .. }) = record {
             // One propose, one origin: the receiver decides skip-or-replay for
             // the whole batch, so an entry carrying another restore epoch must
             // not join the pending one.
@@ -244,7 +245,7 @@ impl SenderTask {
     }
 
     fn flush_interval_elapsed(&self) -> bool {
-        LocalTime::mills() - self.last_flush_ms >= self.flush_batch_ms
+        self.last_flush.elapsed().as_millis() >= u128::from(self.flush_batch_ms)
     }
 
     fn flush_pending(&mut self) -> FsResult<()> {
@@ -282,7 +283,7 @@ impl SenderTask {
 
         // Scroll to the next batch.
         self.batch.next();
-        self.last_flush_ms = LocalTime::mills();
+        self.last_flush = Instant::now();
 
         Ok(())
     }
@@ -393,7 +394,7 @@ mod tests {
     /// A journal record with no pre-apply origin; these tests only exercise
     /// batch assembly, not the replay decision the origin feeds.
     fn rec(entry: JournalEntry) -> Option<JournalRecord> {
-        Some((entry, None))
+        Some(JournalRecord { entry, epoch: None })
     }
 
     fn add_block(
@@ -660,12 +661,15 @@ mod tests {
         let b1 = prealloc(1);
         let mut task = idle_sender(true, 4 << 20);
 
-        task.handle(Some((add_block(10, vec![b0.clone()], Vec::new()), Some(3))))
-            .expect("handle");
-        task.handle(Some((
-            add_block(20, vec![b0.clone(), b1.clone()], Vec::new()),
-            Some(3),
-        )))
+        task.handle(Some(JournalRecord {
+            entry: add_block(10, vec![b0.clone()], Vec::new()),
+            epoch: Some(3),
+        }))
+        .expect("handle");
+        task.handle(Some(JournalRecord {
+            entry: add_block(20, vec![b0.clone(), b1.clone()], Vec::new()),
+            epoch: Some(3),
+        }))
         .expect("handle");
         assert_eq!(task.batch.len(), 1, "the same epoch still coalesces");
         assert_eq!(task.batch_origin, Some(3));
@@ -674,7 +678,10 @@ mod tests {
         // observable sign the pre-push flush fired, and the pending record
         // must be retained for the retry with its original origin.
         let err = task
-            .handle(Some((add_block(30, vec![b1.clone()], Vec::new()), Some(4))))
+            .handle(Some(JournalRecord {
+                entry: add_block(30, vec![b1.clone()], Vec::new()),
+                epoch: Some(4),
+            }))
             .expect_err("the epoch change must flush the pending batch first");
         assert!(!err.to_string().is_empty());
         assert_eq!(
