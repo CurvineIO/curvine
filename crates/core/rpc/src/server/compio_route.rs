@@ -27,7 +27,7 @@ use tokio::time::{sleep_until, timeout_at, Instant};
 const PROTOCOL_OFFSET: usize = 8;
 
 const FIRST_RETRY_PAUSE: Duration = Duration::from_millis(1);
-const MAX_RETRY_PAUSE: Duration = Duration::from_millis(100);
+const MAX_RETRY_PAUSE: Duration = Duration::from_millis(10);
 
 /// The protocol of the first frame on `stream`.
 ///
@@ -170,14 +170,14 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_prefix_completed_after_the_last_retry_is_still_seen() {
-        // Retries are about 100 ms apart by 230 ms, so the one after that would
+        // The retries come after 1, 3, 7, 15, 25 and 35 ms. The next one would
         // fall past this deadline.
-        let timeout = Duration::from_millis(320);
+        let timeout = Duration::from_millis(42);
         let (mut client, server) = pair().await;
         let frame = request(5);
         client.write_all(&frame[..10]).await.unwrap();
         let sender = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            tokio::time::sleep(Duration::from_millis(38)).await;
             client.write_all(&frame[10..]).await.unwrap();
             client
         });
