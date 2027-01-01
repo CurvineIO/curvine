@@ -662,12 +662,9 @@ mod tests {
         db.put(b"wal-key", b"wal-value")?;
 
         let checkpoint = db.create_checkpoint(1)?;
-        let has_wal = std::fs::read_dir(&checkpoint)?.filter_map(|e| e.ok()).any(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .ends_with(".log")
-        });
+        let has_wal = std::fs::read_dir(&checkpoint)?
+            .filter_map(|e| e.ok())
+            .any(|entry| entry.file_name().to_string_lossy().ends_with(".log"));
         assert!(
             has_wal,
             "WAL-enabled checkpoint must carry a WAL file: {}",
