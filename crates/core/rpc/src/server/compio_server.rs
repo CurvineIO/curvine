@@ -352,10 +352,12 @@ mod tests {
         conf
     }
 
+    /// A running server. Dropping it stops the server and waits for the end.
     struct TestServer {
         addr: SocketAddr,
         probe: Arc<Probe>,
         server: Arc<RpcServer<Service>>,
+        running: Option<thread::JoinHandle<()>>,
     }
 
     impl TestServer {
@@ -367,15 +369,16 @@ mod tests {
             };
             let addr = format!("127.0.0.1:{}", conf.port).parse().unwrap();
             let server = Arc::new(RpcServer::new(conf, service));
-            let rt = server.clone_rt();
             let mut listener = server.new_state_listener();
-            let running = server.clone();
-            rt.spawn(async move { running.run().await });
-            rt.block_on(listener.wait_startup()).unwrap();
+            let started = server.clone();
+            // Not a task of the server's runtime, which must not be dropped there.
+            let running = thread::spawn(move || started.block_on_start());
+            server.clone_rt().block_on(listener.wait_startup()).unwrap();
             Self {
                 addr,
                 probe,
                 server,
+                running: Some(running),
             }
         }
 
@@ -383,6 +386,16 @@ mod tests {
             let stream = TcpStream::connect(self.addr).unwrap();
             stream.set_read_timeout(Some(WAIT)).unwrap();
             stream
+        }
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            self.server.stop_handle().notify_one();
+            let stopped = self.running.take().unwrap().join();
+            if !thread::panicking() {
+                stopped.unwrap();
+            }
         }
     }
 
