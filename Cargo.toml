@@ -188,7 +188,7 @@ raft = { version = "0.7.0", features = ["prost-codec"], default-features = false
 trait-variant = "0.1.2"
 nix = { version = "0.32.0", features = ["ioctl", "user", "event"] }
 if-addrs = "0.13"
-rusqlite = { version = "0.32.1", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 mysql = "26.0.1"
 native-tls = "0.2.18"
 postgres = "0.19.13"
