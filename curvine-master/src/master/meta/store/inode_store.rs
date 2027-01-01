@@ -1590,7 +1590,7 @@ mod tests {
     }
 
     fn new_store(name: &str) -> CommonResult<InodeStore> {
-        new_store_with_disable_wal(name, false)
+        new_store_with_disable_wal(name, true)
     }
 
     // Counters only increase, so delta assertions stay valid even when other
