@@ -35,6 +35,10 @@ const MAX_RETRY_PAUSE: Duration = Duration::from_millis(10);
 /// for `timeout` and `close_idle` is set. A frame that has started but does not
 /// deliver its prefix, because the peer closed or `timeout` passed, is an error.
 /// These are the rules a connection follows once it is being served.
+///
+/// The runtime that then serves the connection starts its own deadlines. So the
+/// first frame can take almost two timeouts from its first byte, and the idle
+/// time of a connection that sent a heartbeat first starts again.
 pub(super) async fn first_protocol(
     stream: &TcpStream,
     timeout: Duration,
