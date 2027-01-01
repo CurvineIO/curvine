@@ -70,11 +70,12 @@ pub trait MessageHandler: Send + Sync + 'static {
 
     /// Serve a request on the connection's Compio shard thread.
     ///
-    /// Every request of a connection that a shard serves comes here first; see
-    /// `HandlerService::compio_accepts`. One thread serves all connections of
-    /// a shard, so this must not block, and it has no Tokio
-    /// runtime. The future stays on that thread and need not be `Send`. It can
-    /// be dropped, together with `state`, when the server stops.
+    /// Every request of a connection that a shard serves comes here first, except
+    /// heartbeats, which the shard consumes itself; see
+    /// `HandlerService::compio_accepts`. One thread serves all connections of a
+    /// shard, so this must not block, and it has no Tokio runtime. The future
+    /// stays on that thread and need not be `Send`. It can be dropped, together
+    /// with `state`, when the server stops.
     ///
     /// The default gives every request back.
     #[cfg(all(feature = "compio-net", target_os = "linux"))]
