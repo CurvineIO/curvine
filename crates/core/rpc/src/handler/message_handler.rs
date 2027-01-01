@@ -88,8 +88,13 @@ pub trait MessageHandler: Send + Sync + 'static {
         async { Ok(CompioDispatch::Forward(msg)) }
     }
 
-    /// Called once for each `CompioDispatch::Handled` response, after it has
-    /// been written or has failed to write. An error closes the connection.
+    /// Called for a `CompioDispatch::Handled` response after it has been written
+    /// or has failed to write. An error closes the connection.
+    ///
+    /// An empty response is not sent, but still completes with `Ok`. One over the
+    /// frame limit gets `compio_abort_pending` instead. A forced stop can drop
+    /// the request before either is called, so release resources when `state` is
+    /// dropped, not only here.
     #[cfg(all(feature = "compio-net", target_os = "linux"))]
     #[allow(unused)]
     fn compio_complete(
