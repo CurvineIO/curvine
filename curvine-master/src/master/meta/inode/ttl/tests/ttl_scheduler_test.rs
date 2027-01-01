@@ -527,8 +527,6 @@ fn non_serving_cleanup_preserves_multiple_expired_buckets() {
 // popped bucket's count, so a pass reported fewer inodes than it left behind.
 #[test]
 fn demotion_inside_a_bucket_keeps_the_skipped_count_intact() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     let fs = ttl_test_fs("demoted-mid-bucket");
     let (manager, bucket_list) = build_ttl_manager(&fs);
 
@@ -562,34 +560,32 @@ fn demotion_inside_a_bucket_keeps_the_skipped_count_intact() {
     assert_eq!(bucket_list.total_inodes(), older_count + 16);
 
     // Flip the role while the newest bucket is popped and the older one still
-    // holds all of its inodes: that is the window in which the pass works on the
-    // newest bucket and has not reached the older one yet.
-    let flipped = AtomicBool::new(false);
-    let (armed_tx, armed_rx) = std::sync::mpsc::channel();
+    // holds all of its inodes. Handling an inode takes the `fs_dir` read lock,
+    // so the pass cannot get past the first one while this test holds the write
+    // lock, however the threads are scheduled.
+    let fs_dir = fs.fs_dir();
     let processed = std::thread::scope(|scope| {
-        scope.spawn(|| {
-            armed_tx.send(()).unwrap();
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while std::time::Instant::now() < deadline {
-                let newest_popped = bucket_list.total_inodes() == older_count
-                    && !bucket_list
-                        .expired_bucket_keys_at(LocalTime::mills() as i64)
-                        .contains(&newest_key);
-                if newest_popped {
-                    fs.master_monitor.set_role_for_test(RoleState::Follower);
-                    flipped.store(true, Ordering::SeqCst);
-                    return;
-                }
-            }
-        });
-        armed_rx.recv().unwrap();
-        manager.cleanup().unwrap()
+        let blocked = fs_dir.write();
+        let pass = scope.spawn(|| manager.cleanup().unwrap());
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while bucket_list.total_inodes() != older_count {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the pass never took the newest bucket"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            bucket_list.count_inodes_in_buckets(&[older_key]),
+            older_count,
+            "the pass must take the newest bucket first"
+        );
+        fs.master_monitor.set_role_for_test(RoleState::Follower);
+        drop(blocked);
+        pass.join().unwrap()
     });
 
-    assert!(
-        flipped.load(Ordering::SeqCst),
-        "the pass never had the newest bucket in flight, so the demotion was not exercised"
-    );
     assert_eq!(
         processed,
         (older_count + 16) as i64,
