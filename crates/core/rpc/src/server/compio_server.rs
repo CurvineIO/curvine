@@ -400,11 +400,7 @@ mod tests {
             };
             let addr = format!("127.0.0.1:{}", conf.port).parse().unwrap();
             let server = Arc::new(RpcServer::new(conf, service));
-            let mut listener = server.new_state_listener();
-            let started = server.clone();
-            // Not a task of the server's runtime, which must not be dropped there.
-            let running = thread::spawn(move || started.block_on_start());
-            server.clone_rt().block_on(listener.wait_startup()).unwrap();
+            let running = run_in_thread(&server);
             Self {
                 addr,
                 probe,
@@ -422,11 +418,33 @@ mod tests {
 
     impl Drop for TestServer {
         fn drop(&mut self) {
-            self.server.stop_handle().notify_one();
-            let stopped = self.running.take().unwrap().join();
-            if !thread::panicking() {
-                stopped.unwrap();
-            }
+            stop_and_join(&self.server, self.running.take().unwrap());
+        }
+    }
+
+    /// Start `server` and wait until it serves. It runs on its own thread, not as
+    /// a task of its runtime, which must not be dropped there.
+    fn run_in_thread<S>(server: &Arc<RpcServer<S>>) -> thread::JoinHandle<()>
+    where
+        S: HandlerService,
+        S::Item: MessageHandler,
+    {
+        let mut listener = server.new_state_listener();
+        let started = server.clone();
+        let running = thread::spawn(move || started.block_on_start());
+        server.clone_rt().block_on(listener.wait_startup()).unwrap();
+        running
+    }
+
+    fn stop_and_join<S>(server: &RpcServer<S>, running: thread::JoinHandle<()>)
+    where
+        S: HandlerService,
+        S::Item: MessageHandler,
+    {
+        server.stop_handle().notify_one();
+        let stopped = running.join();
+        if !thread::panicking() {
+            stopped.unwrap();
         }
     }
 
@@ -1154,10 +1172,12 @@ mod tests {
         }
     }
 
+    /// Stopped when dropped, like `TestServer`.
     struct ShardServer {
         addr: SocketAddr,
         probe: Arc<ShardProbe>,
-        _server: Arc<RpcServer<ShardService>>,
+        server: Arc<RpcServer<ShardService>>,
+        running: Option<thread::JoinHandle<()>>,
     }
 
     impl ShardServer {
@@ -1165,15 +1185,12 @@ mod tests {
             let probe = Arc::new(ShardProbe::default());
             let addr = format!("127.0.0.1:{}", conf.port).parse().unwrap();
             let server = Arc::new(RpcServer::new(conf, ShardService(probe.clone())));
-            let rt = server.clone_rt();
-            let mut listener = server.new_state_listener();
-            let running = server.clone();
-            rt.spawn(async move { running.run().await });
-            rt.block_on(listener.wait_startup()).unwrap();
+            let running = run_in_thread(&server);
             Self {
                 addr,
                 probe,
-                _server: server,
+                server,
+                running: Some(running),
             }
         }
 
@@ -1181,6 +1198,12 @@ mod tests {
             let stream = TcpStream::connect(self.addr).unwrap();
             stream.set_read_timeout(Some(WAIT)).unwrap();
             stream
+        }
+    }
+
+    impl Drop for ShardServer {
+        fn drop(&mut self) {
+            stop_and_join(&self.server, self.running.take().unwrap());
         }
     }
 
