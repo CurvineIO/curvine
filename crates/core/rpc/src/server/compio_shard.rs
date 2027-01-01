@@ -22,7 +22,7 @@
 use crate::server::CompioConf;
 use compio::driver::ProactorBuilder;
 use compio::net::TcpStream;
-use compio::runtime::{Runtime, RuntimeBuilder};
+use compio::runtime::{JoinHandle, Runtime, RuntimeBuilder};
 use curvine_io::{IOError, IOResult};
 use socket2::SockRef;
 use std::cell::{Cell, RefCell};
@@ -268,13 +268,14 @@ fn run_shard<C, S, F>(
             };
             // Registered before the task first runs, so shutdown cannot miss it.
             let guard = registry.register(stream.clone(), attachment.permit);
+            let id = guard.id;
             let serve = serve.clone();
             let context = attachment.context;
-            compio::runtime::spawn(async move {
+            let task = compio::runtime::spawn(async move {
                 let _guard = guard;
                 serve(stream, context).await;
-            })
-            .detach();
+            });
+            registry.set_task(id, task);
         }
 
         // Closing the sockets completes the pending reads and writes, so the
@@ -283,6 +284,14 @@ fn run_shard<C, S, F>(
         let deadline = Instant::now() + config.shutdown_grace;
         while !registry.is_empty() && Instant::now() < deadline {
             compio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Dropping the runtime frees the tasks left only if none of them holds a
+        // `Runtime`, so they must be gone before that. A cancelled task is
+        // dropped when the executor next reaches it, which can take many ticks.
+        registry.cancel_all();
+        while !registry.is_empty() {
+            compio::time::sleep(Duration::from_millis(1)).await;
         }
     });
 }
@@ -312,12 +321,18 @@ fn into_compio(stream: StdTcpStream) -> std::io::Result<TcpStream> {
     TcpStream::from_std(stream)
 }
 
-/// The open connections of one shard. Each entry is a clone of the stream, so
-/// the socket stays valid for as long as it is listed.
+struct Connection {
+    /// A clone, so the socket stays valid for as long as it is listed.
+    stream: TcpStream,
+    /// Dropping the handle cancels the task.
+    task: Option<JoinHandle<()>>,
+}
+
+/// The open connections of one shard.
 #[derive(Default)]
 struct ConnectionRegistry {
     next_id: Cell<u64>,
-    streams: RefCell<HashMap<u64, TcpStream>>,
+    connections: RefCell<HashMap<u64, Connection>>,
 }
 
 impl ConnectionRegistry {
@@ -328,7 +343,8 @@ impl ConnectionRegistry {
     ) -> ConnectionGuard {
         let id = self.next_id.get();
         self.next_id.set(id.wrapping_add(1));
-        self.streams.borrow_mut().insert(id, stream);
+        let connection = Connection { stream, task: None };
+        self.connections.borrow_mut().insert(id, connection);
         ConnectionGuard {
             registry: self.clone(),
             id,
@@ -336,14 +352,28 @@ impl ConnectionRegistry {
         }
     }
 
+    /// Keep the task of a connection that is registered and has not run yet.
+    fn set_task(&self, id: u64, task: JoinHandle<()>) {
+        if let Some(connection) = self.connections.borrow_mut().get_mut(&id) {
+            connection.task = Some(task);
+        }
+    }
+
     fn is_empty(&self) -> bool {
-        self.streams.borrow().is_empty()
+        self.connections.borrow().is_empty()
+    }
+
+    /// Cancel the remaining tasks. Each unlists its connection once dropped.
+    fn cancel_all(&self) {
+        for connection in self.connections.borrow_mut().values_mut() {
+            drop(connection.task.take());
+        }
     }
 
     fn shutdown_all(&self) {
-        for stream in self.streams.borrow().values() {
+        for connection in self.connections.borrow().values() {
             // Fails only if the peer is already gone.
-            let _ = SockRef::from(stream).shutdown(Shutdown::Both);
+            let _ = SockRef::from(&connection.stream).shutdown(Shutdown::Both);
         }
     }
 }
@@ -358,8 +388,11 @@ struct ConnectionGuard {
 
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
-        let stream = self.registry.streams.borrow_mut().remove(&self.id);
-        drop(stream);
+        let connection = self.registry.connections.borrow_mut().remove(&self.id);
+        // This runs inside the task, which is ending and needs no cancelling.
+        if let Some(task) = connection.and_then(|connection| connection.task) {
+            task.detach();
+        }
     }
 }
 
@@ -770,5 +803,40 @@ mod tests {
         assert_stops(stopped);
         assert!(started.elapsed() >= grace);
         assert_closed(client);
+    }
+
+    #[test]
+    fn stopping_drops_every_stuck_connection_that_holds_the_runtime() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        // More connections than the executor runs in a few ticks.
+        const CONNECTIONS: usize = 24;
+        let mut settings = conf(1);
+        settings.event_interval = 2;
+        let (shards, stopped) = CompioShards::start_with_grace(
+            &settings,
+            Duration::from_millis(100),
+            |_stream: TcpStream, context: (mpsc::Sender<()>, Arc<()>)| async move {
+                let _runtime = compio::runtime::Runtime::current();
+                context.0.send(()).unwrap();
+                futures::future::pending::<()>().await;
+                drop(context);
+            },
+        )
+        .unwrap();
+        let (serving, started) = mpsc::channel();
+        let alive = Arc::new(());
+        let clients: Vec<_> = (0..CONNECTIONS)
+            .map(|_| attach(&shards, (serving.clone(), alive.clone())))
+            .collect();
+        for _ in 0..CONNECTIONS {
+            started.recv_timeout(WAIT).unwrap();
+        }
+
+        drop(shards);
+        assert_stops(stopped);
+        assert_eq!(Arc::strong_count(&alive), 1, "a connection task leaked");
+        clients.into_iter().for_each(assert_closed);
     }
 }
