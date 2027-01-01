@@ -83,6 +83,10 @@ impl<C: Send + 'static> CompioShards<C> {
     /// `serve` runs on the owning shard thread for every attached connection,
     /// which is closed when the returned future completes.
     ///
+    /// `serve` must not block the thread: no `std::thread::sleep`, blocking I/O,
+    /// contended `std::sync` locks or long CPU work. One thread serves every
+    /// connection of the shard, so blocking it stalls them all.
+    ///
     /// `serve` must close the connection by dropping the stream, never with
     /// `TcpStream::close`. That waits until no other handle is left, and the
     /// shard keeps one until `serve` returns, so it would never finish and the
