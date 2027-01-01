@@ -1577,15 +1577,20 @@ mod tests {
     use crate::master::meta::inode::{Inode, InodeDir, InodeFile, ROOT_INODE_ID};
     use crate::master::Master;
 
-    fn new_store(name: &str) -> CommonResult<InodeStore> {
+    fn new_store_with_disable_wal(name: &str, disable_wal: bool) -> CommonResult<InodeStore> {
         Master::init_test_metrics();
         let conf = DBConf::new(Utils::test_sub_dir(format!(
             "inode-store-test/{}-{}",
             name,
             Utils::rand_str(6)
-        )));
+        )))
+        .set_disable_wal(disable_wal);
         let rocks = RocksInodeStore::new(conf, true)?;
         InodeStore::new(rocks, Arc::new(TtlBucketList::new(60_000)?))
+    }
+
+    fn new_store(name: &str) -> CommonResult<InodeStore> {
+        new_store_with_disable_wal(name, false)
     }
 
     // Counters only increase, so delta assertions stay valid even when other
@@ -1667,6 +1672,55 @@ mod tests {
         // A stale caller value must not lower the value already recorded.
         store.create_checkpoint(2, 5)?;
         assert_eq!(store.store.get_last_inode_id()?, Some(9000));
+
+        Ok(())
+    }
+
+    #[test]
+    fn rocks_inode_store_preserves_configured_disable_wal() -> CommonResult<()> {
+        let wal_store = new_store_with_disable_wal("wal-config-off", false)?;
+        assert!(
+            !wal_store.store.db.conf().disable_wal,
+            "explicit disable_wal=false must not be overridden"
+        );
+
+        let no_wal_store = new_store_with_disable_wal("wal-config-on", true)?;
+        assert!(no_wal_store.store.db.conf().disable_wal);
+
+        Ok(())
+    }
+
+    #[test]
+    fn wal_enabled_checkpoint_restores_unflushed_data_and_watermark() -> CommonResult<()> {
+        let mut store = new_store_with_disable_wal("wal-checkpoint-restore", false)?;
+        let root = FsDir::create_root();
+        let dir = InodeView::new_dir("wal-dir".to_string(), InodeDir::new(2_001, 0));
+        {
+            let mut batch = store.new_batch();
+            batch.write_inode(&root)?;
+            batch.write_inode(&dir)?;
+            batch.add_child(ROOT_INODE_ID, "wal-dir", dir.id())?;
+            batch.commit()?;
+        }
+
+        let checkpoint_dir = store.create_checkpoint(1, 9_999)?;
+        let has_wal = std::fs::read_dir(&checkpoint_dir)?
+            .filter_map(|e| e.ok())
+            .any(|entry| entry.file_name().to_string_lossy().ends_with(".log"));
+        assert!(
+            has_wal,
+            "WAL-enabled checkpoint must carry a WAL file: {}",
+            checkpoint_dir
+        );
+
+        store.restore(&checkpoint_dir)?;
+        let (last_inode_id, _) = store.create_tree()?;
+        assert_eq!(last_inode_id, 9_999);
+        let restored = store.get_inode(dir.id(), Some("wal-dir"))?;
+        assert!(
+            restored.is_some(),
+            "unflushed inode writes must survive restore through WAL replay"
+        );
 
         Ok(())
     }

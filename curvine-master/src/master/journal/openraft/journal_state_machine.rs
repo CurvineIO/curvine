@@ -521,6 +521,15 @@ impl JournalStateMachine {
         &mut self,
         prepared: Option<StoredSnapshot>,
     ) -> FsResult<StoredSnapshot> {
+        let result = self.save_snapshot_inner(prepared).await;
+        self.snapshot_policy.clear_pending();
+        result
+    }
+
+    async fn save_snapshot_inner(
+        &mut self,
+        prepared: Option<StoredSnapshot>,
+    ) -> FsResult<StoredSnapshot> {
         let creation = prepared.is_none();
         let stored = match prepared {
             Some(stored) => stored,
@@ -563,11 +572,16 @@ impl JournalStateMachine {
 
     async fn create_snapshot_builder(&mut self, force: bool) -> Option<SnapshotBuilder> {
         if self.monitor.is_leader() {
-            return self.reuse_snapshot_builder(force).await;
+            let builder = self.reuse_snapshot_builder(force).await;
+            self.snapshot_policy.clear_pending();
+            return builder;
         }
 
         if !force {
-            let applied = self.applied?;
+            let Some(applied) = self.applied else {
+                self.snapshot_policy.clear_pending();
+                return None;
+            };
             let covered = self
                 .log_storage
                 .last_snapshot_index()
@@ -577,6 +591,7 @@ impl JournalStateMachine {
                     0
                 });
             if applied.index <= covered {
+                self.snapshot_policy.clear_pending();
                 return None;
             }
         }
@@ -610,6 +625,16 @@ impl JournalStateMachine {
     }
 
     async fn apply_snapshot(
+        &mut self,
+        meta: &SnapshotMetaOf<Config>,
+        snapshot: SnapshotData,
+    ) -> FsResult<()> {
+        let result = self.apply_snapshot_inner(meta, snapshot).await;
+        self.snapshot_policy.clear_pending();
+        result
+    }
+
+    async fn apply_snapshot_inner(
         &mut self,
         meta: &SnapshotMetaOf<Config>,
         snapshot: SnapshotData,
