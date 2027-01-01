@@ -29,7 +29,6 @@ use curvine_model::{
     FilesystemInfo, MkdirOpts, MkdirOptsBuilder, MountInfo, MountOptions, OpenFlags, RenameFlags,
     RestoreTrashResult, SetAttrOpts, TrashEntry,
 };
-use curvine_proto::GetCvMetadataSnapshotPageResponse;
 use curvine_rpc::client::ClientConf;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use log::info;
@@ -325,16 +324,6 @@ impl CurvineFileSystem {
     /// Expands a glob pattern and returns the matched entries themselves.
     pub async fn glob_entries(&self, path: &Path) -> FsResult<Vec<FileStatus>> {
         self.fs_client.glob_entries(path).await
-    }
-
-    pub async fn get_cv_metadata_snapshot_page(
-        &self,
-        page_token: Option<String>,
-        page_size: Option<u32>,
-    ) -> FsResult<GetCvMetadataSnapshotPageResponse> {
-        self.fs_client
-            .get_cv_metadata_snapshot_page(page_token, page_size)
-            .await
     }
 
     pub async fn list_status_bytes(&self, path: &Path) -> FsResult<BytesMut> {

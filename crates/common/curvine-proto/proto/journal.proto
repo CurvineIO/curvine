@@ -19,6 +19,9 @@ import "mount.proto";
 message JournalBatchProto {
     required uint64 seq_id = 1;
     repeated JournalEntryProto batch = 2;
+    // Nonzero: leader pre-applied this batch under that writer session.
+    // Absent/0: every state machine must replay it (legacy logs).
+    optional uint64 session_id = 3;
 }
 
 message JournalEntryProto {

@@ -21,21 +21,21 @@ use curvine_model::MountOptions;
 use curvine_model::ProtoUtils;
 use curvine_model::{
     BlockLocation, BlockReportInfo, BlockReportList, BlockReportStatus, ClientAddress, CommitBlock,
-    CreateFileOpts, CreateFileOptsBuilder, DeleteResult, ExtendedBlock, FileAllocOpts, FileType,
-    HeartbeatStatus, LocatedBlock, MkdirOptsBuilder, StorageType, TtlAction, WorkerAddress,
-    WorkerCommand, WorkerInfo, WorkerStatus, WriteType,
+    CreateFileOpts, CreateFileOptsBuilder, ExtendedBlock, FileAllocOpts, FileType, HeartbeatStatus,
+    LocatedBlock, MkdirOptsBuilder, StorageType, TtlAction, WorkerAddress, WorkerCommand,
+    WorkerInfo, WorkerStatus, WriteType,
 };
 use curvine_model::{OpenFlags, RenameFlags, SetAttrOptsBuilder};
 use curvine_proto::{
     BlockReportInfoProto, BlockReportListRequest, ClientAddressProto, ClientHeartbeatRequest,
     ClientHeartbeatResponse, CompleteFileRequest, CompleteFileResponse, CreateFileRequest,
     CreateFileResponse, CreateLeaderSnapshotRequest, CreateLeaderSnapshotResponse, DeleteRequest,
-    EmptyTrashRequest, EmptyTrashResponse, GetFilesystemInfoRequest, ListTrashRequest,
-    ListTrashResponse, MkdirOptsProto, MkdirRequest, MountRequest, OpenFileRequest,
-    OpenFileResponse, RenameRequest, RestoreTrashRequest, RestoreTrashResponse,
-    UfsReplaySkipRequest, UfsReplaySkipResponse, UfsReplayStatusRequest, UfsReplayStatusResponse,
-    UfsReplayUnskipRequest, UfsReplayUnskipResponse, WorkerHeartbeatRequest,
-    WorkerHeartbeatResponse,
+    DeleteResponse, EmptyTrashRequest, EmptyTrashResponse, GetFilesystemInfoRequest,
+    ListTrashRequest, ListTrashResponse, MkdirOptsProto, MkdirRequest, MountRequest,
+    OpenFileRequest, OpenFileResponse, RenameRequest, RenameResponse, RestoreTrashRequest,
+    RestoreTrashResponse, UfsReplaySkipRequest, UfsReplaySkipResponse, UfsReplayStatusRequest,
+    UfsReplayStatusResponse, UfsReplayUnskipRequest, UfsReplayUnskipResponse,
+    WorkerHeartbeatRequest, WorkerHeartbeatResponse,
 };
 use curvine_raft::conf::JournalConf;
 use curvine_raft::raft::storage::{AppStorage, ApplyMsg};
@@ -46,7 +46,7 @@ use curvine_rpc::message::ResponseStatus;
 use curvine_rpc::message::{Builder, Message, MAX_DATE_SIZE};
 use curvine_runtime::common::LocalTime;
 use curvine_runtime::common::Utils;
-use curvine_runtime::runtime::{AsyncRuntime, GroupExecutor, RpcRuntime};
+use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
 use curvine_server::master::fs::state::SessionHeartbeat;
 use curvine_server::master::fs::{
     CompleteFileOptions, DeleteMode, FsRetryCache, MasterFilesystem, OperationStatus,
@@ -294,14 +294,12 @@ fn new_handler_and_journal(
     let replication_manager =
         MasterReplicationManager::new(&fs, &conf, &rt, &journal_system.worker_manager())
             .expect("test master replication manager should initialize");
-    let control_rpc_executor = Arc::new(GroupExecutor::new("master-handler-test", 1, 16));
     let handler = MasterHandler::new(
         &conf,
         fs,
         retry_cache,
         None,
         mount_manager,
-        control_rpc_executor,
         replication_manager,
         rt,
         Master::get_metrics().expect("test master metrics should initialize"),
@@ -324,7 +322,12 @@ fn test_master_sync_and_async_rpc_points_follow_dispatch_paths() -> CommonResult
         (
             "async-dispatch",
             "master.rpc.before_async_dispatch",
-            RpcCode::GetCvMetadataSnapshotPage,
+            RpcCode::GetFilesystemInfo,
+        ),
+        (
+            "async-list-status-sync-dispatch",
+            "master.rpc.before_sync_dispatch",
+            RpcCode::ListStatus,
         ),
     ] {
         let rule = FaultRuleBuilder::named(point)
@@ -338,10 +341,14 @@ fn test_master_sync_and_async_rpc_points_follow_dispatch_paths() -> CommonResult
     let sync_request = Builder::new_rpc(RpcCode::Mkdir).build();
     let sync_response = handler.handle(&sync_request)?;
 
-    let async_request = Builder::new_rpc(RpcCode::GetCvMetadataSnapshotPage).build();
+    let async_request = Builder::new_rpc(RpcCode::GetFilesystemInfo).build();
     let rt = AsyncRuntime::single();
     let async_response = rt.block_on(handler.async_handle(async_request))?;
-    for response in [sync_response, async_response] {
+
+    let list_status_request = Builder::new_rpc(RpcCode::ListStatus).build();
+    let list_status_response = rt.block_on(handler.async_handle(list_status_request))?;
+
+    for response in [sync_response, async_response, list_status_response] {
         assert_eq!(response.response_status(), ResponseStatus::Error);
         assert!(matches!(
             response.check_error_ext::<FsError>(),
@@ -360,13 +367,6 @@ fn control_plane_requests_use_the_async_handler() {
     let _serial = master_fs_test_serial();
     let handler = new_handler();
 
-    let code = RpcCode::GetCvMetadataSnapshotPage;
-    let msg = Builder::new_rpc(code).build();
-    assert!(
-        !handler.is_sync(&msg),
-        "{code:?} must use the async handler"
-    );
-
     for code in [
         RpcCode::GetBlockLocations,
         RpcCode::ListStatus,
@@ -376,11 +376,14 @@ fn control_plane_requests_use_the_async_handler() {
         RpcCode::GetFilesystemInfo,
     ] {
         let msg = Builder::new_rpc(code).build();
-        assert!(handler.is_sync(&msg), "{code:?} must use the sync handler");
+        assert!(
+            !handler.is_sync(&msg),
+            "{code:?} must use the async handler"
+        );
     }
 
     let mkdir = Builder::new_rpc(RpcCode::Mkdir).build();
-    assert!(handler.is_sync(&mkdir));
+    assert!(!handler.is_sync(&mkdir));
 
     // Pin the actor-runtime routing: worker heartbeats, block reports and client
     // session heartbeats must use actor_rt; GetFilesystemInfo (statfs) must run on
@@ -442,8 +445,8 @@ fn client_heartbeat_rpc_registers_session_on_leader() -> CommonResult<()> {
     let handler = new_handler_with_active_master("client-heartbeat", |_| {});
     let msg = client_heartbeat_msg("client-heartbeat-1");
     assert!(
-        handler.is_sync(&msg),
-        "ClientHeartbeat must use the sync handler"
+        !handler.is_sync(&msg),
+        "ClientHeartbeat must use the async handler"
     );
 
     let first: ClientHeartbeatResponse = handler.handle(&msg)?.parse_header()?;
@@ -2325,6 +2328,11 @@ fn state(fs: &MasterFilesystem) -> CommonResult<()> {
     Ok(())
 }
 
+fn run_async_rpc(handler: &MasterHandler, msg: Message) -> CommonResult<Message> {
+    let rt = AsyncRuntime::single();
+    Ok(rt.block_on(handler.async_handle(msg))?)
+}
+
 fn create_file_retry(handler: &mut MasterHandler) -> CommonResult<()> {
     let req = CreateFileRequest {
         path: "/create_file_retry.log".to_string(),
@@ -2333,16 +2341,17 @@ fn create_file_retry(handler: &mut MasterHandler) -> CommonResult<()> {
     };
     let req_id = Utils::req_id();
 
-    let msg = Builder::new_rpc(RpcCode::CreateFile)
-        .req_id(req_id)
-        .proto_header(req.clone())
-        .build();
+    let build_msg = || {
+        Builder::new_rpc(RpcCode::CreateFile)
+            .req_id(req_id)
+            .proto_header(req.clone())
+            .build()
+    };
 
     assert!(handler.get_req_cache(req_id).is_none());
 
-    let mut ctx = RpcContext::new(&msg);
-    let _ = handler.retry_check_create_file(&mut ctx)?;
-
+    let response = run_async_rpc(handler, build_msg())?;
+    assert!(response.is_success(), "{}", response.to_error_msg());
     assert_eq!(
         handler.get_req_cache(req_id).unwrap(),
         OperationStatus::Success
@@ -2351,7 +2360,8 @@ fn create_file_retry(handler: &mut MasterHandler) -> CommonResult<()> {
     assert!(is_retry);
 
     // Retry request is normal
-    let _ = handler.retry_check_create_file(&mut ctx)?;
+    let response = run_async_rpc(handler, build_msg())?;
+    assert!(response.is_success(), "{}", response.to_error_msg());
 
     Ok(())
 }
@@ -2470,30 +2480,14 @@ fn delete_request_skip_trash_controls_recycle_bin() -> CommonResult<()> {
     let fs = handler.clone_fs();
 
     fs.create("/skip.log", true)?;
-    let res = handler.delete0(
-        Utils::req_id(),
-        DeleteRequest {
-            path: "/skip.log".to_string(),
-            recursive: false,
-            skip_trash: Some(true),
-            async_delete: None,
-        },
-    )?;
-    assert!(!res.trashed);
+    let res = rpc_delete(&handler, "/skip.log", Some(true))?;
+    assert!(!res.trashed.unwrap_or(false));
     assert!(fs.get_block_locations("/skip.log").is_err());
     assert!(fs.list_options("/.Trash", Default::default()).is_err());
 
     fs.create("/soft.log", true)?;
-    let res = handler.delete0(
-        Utils::req_id(),
-        DeleteRequest {
-            path: "/soft.log".to_string(),
-            recursive: false,
-            skip_trash: Some(false),
-            async_delete: None,
-        },
-    )?;
-    assert!(res.trashed);
+    let res = rpc_delete(&handler, "/soft.log", Some(false))?;
+    assert!(res.trashed.unwrap_or(false));
     assert!(fs.get_block_locations("/soft.log").is_err());
     assert_eq!(fs.list_trash()?.len(), 1);
 
@@ -2516,8 +2510,8 @@ fn trash_rpc_list_restore_empty() -> CommonResult<()> {
             async_delete: None,
         })
         .build();
-    let mut del_ctx = RpcContext::new(&del_msg);
-    handler.retry_check_delete(&mut del_ctx)?;
+    let del_rep = run_async_rpc(&handler, del_msg)?;
+    assert!(del_rep.is_success(), "{}", del_rep.to_error_msg());
 
     let list_msg = Builder::new_rpc(RpcCode::ListTrash)
         .proto_header(ListTrashRequest::default())
@@ -2539,10 +2533,9 @@ fn trash_rpc_list_restore_empty() -> CommonResult<()> {
             overwrite: Some(false),
         })
         .build();
-    let mut restore_ctx = RpcContext::new(&restore_msg);
-    let restore_rep = handler
-        .retry_check_restore_trash(&mut restore_ctx)?
-        .parse_header::<RestoreTrashResponse>()?;
+    let restore_rep = run_async_rpc(&handler, restore_msg)?;
+    assert!(restore_rep.is_success(), "{}", restore_rep.to_error_msg());
+    let restore_rep: RestoreTrashResponse = restore_rep.parse_header()?;
     assert_eq!(restore_rep.dst.as_deref(), Some("/rpc/a.log"));
     assert_eq!(
         restore_rep
@@ -2563,18 +2556,17 @@ fn trash_rpc_list_restore_empty() -> CommonResult<()> {
             async_delete: None,
         })
         .build();
-    let mut del_ctx = RpcContext::new(&del_msg);
-    handler.retry_check_delete(&mut del_ctx)?;
+    let del_rep = run_async_rpc(&handler, del_msg)?;
+    assert!(del_rep.is_success(), "{}", del_rep.to_error_msg());
 
     // A client that predates the `wait` field omits it and must keep the
     // blocking contract with real reclaimed counts.
     let empty_msg = Builder::new_rpc(RpcCode::EmptyTrash)
         .proto_header(EmptyTrashRequest { wait: None })
         .build();
-    let mut empty_ctx = RpcContext::new(&empty_msg);
-    let empty_rep = handler
-        .retry_check_empty_trash(&mut empty_ctx)?
-        .parse_header::<EmptyTrashResponse>()?;
+    let empty_rep = run_async_rpc(&handler, empty_msg)?;
+    assert!(empty_rep.is_success(), "{}", empty_rep.to_error_msg());
+    let empty_rep: EmptyTrashResponse = empty_rep.parse_header()?;
     assert_eq!(empty_rep.res.inodes, 1);
     assert!(fs.list_trash()?.is_empty());
 
@@ -2596,7 +2588,7 @@ fn trash_rpc_empty_async_acknowledges_and_purges_later() -> CommonResult<()> {
     let empty_msg = Builder::new_rpc(RpcCode::EmptyTrash)
         .proto_header(EmptyTrashRequest { wait: Some(false) })
         .build();
-    let empty_rep = handler.handle(&empty_msg)?;
+    let empty_rep = run_async_rpc(&handler, empty_msg)?;
     assert!(empty_rep.is_success(), "{}", empty_rep.to_error_msg());
     let empty_rep: EmptyTrashResponse = empty_rep.parse_header()?;
 
@@ -2690,7 +2682,7 @@ fn trash_rpc_list_paginates() -> CommonResult<()> {
 }
 
 #[test]
-fn trash_rpc_dispatches_through_handle() -> CommonResult<()> {
+fn trash_rpc_dispatches_through_async_handler() -> CommonResult<()> {
     let _serial = master_fs_test_serial();
     let handler =
         new_handler_with_active_master("trash-dispatch", |conf| conf.master.trash_enabled = true);
@@ -2705,7 +2697,7 @@ fn trash_rpc_dispatches_through_handle() -> CommonResult<()> {
             async_delete: None,
         })
         .build();
-    let delete_rep = handler.handle(&delete_msg)?;
+    let delete_rep = run_async_rpc(&handler, delete_msg)?;
     assert!(delete_rep.is_success(), "{}", delete_rep.to_error_msg());
 
     // Drive ListTrash through the real dispatch path so the RpcCode branch,
@@ -2714,7 +2706,7 @@ fn trash_rpc_dispatches_through_handle() -> CommonResult<()> {
     let list_msg = Builder::new_rpc(RpcCode::ListTrash)
         .proto_header(ListTrashRequest::default())
         .build();
-    let list_rep = handler.handle(&list_msg)?;
+    let list_rep = run_async_rpc(&handler, list_msg)?;
     assert!(list_rep.is_success(), "{}", list_rep.to_error_msg());
     let list_rep: ListTrashResponse = list_rep.parse_header()?;
     assert_eq!(list_rep.entries.len(), 1);
@@ -2728,7 +2720,7 @@ fn trash_rpc_dispatches_through_handle() -> CommonResult<()> {
             overwrite: Some(false),
         })
         .build();
-    let restore_rep = handler.handle(&restore_msg)?;
+    let restore_rep = run_async_rpc(&handler, restore_msg)?;
     assert!(restore_rep.is_success(), "{}", restore_rep.to_error_msg());
     let restore_rep: RestoreTrashResponse = restore_rep.parse_header()?;
     assert_eq!(restore_rep.dst.as_deref(), Some("/dispatch/a.log"));
@@ -2740,7 +2732,7 @@ fn trash_rpc_dispatches_through_handle() -> CommonResult<()> {
     let empty_msg = Builder::new_rpc(RpcCode::EmptyTrash)
         .proto_header(EmptyTrashRequest { wait: Some(true) })
         .build();
-    let empty_rep = handler.handle(&empty_msg)?;
+    let empty_rep = run_async_rpc(&handler, empty_msg)?;
     assert!(empty_rep.is_success(), "{}", empty_rep.to_error_msg());
     let empty_rep: EmptyTrashResponse = empty_rep.parse_header()?;
     assert_eq!(empty_rep.res.inodes, 1);
@@ -3217,8 +3209,8 @@ fn delete_file_retry(handler: &mut MasterHandler) -> CommonResult<()> {
         .req_id(Utils::req_id())
         .proto_header(create_req)
         .build();
-    let mut create_ctx = RpcContext::new(&create_msg);
-    handler.retry_check_create_file(&mut create_ctx)?;
+    let response = run_async_rpc(handler, create_msg)?;
+    assert!(response.is_success(), "{}", response.to_error_msg());
 
     let id = Utils::req_id();
     let req = DeleteRequest {
@@ -3226,12 +3218,22 @@ fn delete_file_retry(handler: &mut MasterHandler) -> CommonResult<()> {
         recursive: true,
         ..Default::default()
     };
+    let build_msg = || {
+        Builder::new_rpc(RpcCode::Delete)
+            .req_id(id)
+            .proto_header(req.clone())
+            .build()
+    };
 
-    let f1: DeleteResult = handler.delete0(id, req.clone())?;
-    assert_eq!(f1.inodes, 1);
+    let response = run_async_rpc(handler, build_msg())?;
+    assert!(response.is_success(), "{}", response.to_error_msg());
+    let rep: DeleteResponse = response.parse_header()?;
+    assert_eq!(rep.res.unwrap().inodes, 1);
 
-    let f2 = handler.delete0(id, req.clone())?;
-    assert_eq!(f2.inodes, 0);
+    let response = run_async_rpc(handler, build_msg())?;
+    assert!(response.is_success(), "{}", response.to_error_msg());
+    let rep: DeleteResponse = response.parse_header()?;
+    assert_eq!(rep.res.unwrap().inodes, 0);
 
     Ok(())
 }
@@ -3256,14 +3258,22 @@ fn rename_retry(handler: &mut MasterHandler) -> CommonResult<()> {
         dst: "/rename_retry1".to_string(),
         flags: RenameFlags::empty().value(),
     };
+    let build_msg = || {
+        Builder::new_rpc(RpcCode::Rename)
+            .req_id(id)
+            .proto_header(req.clone())
+            .build()
+    };
 
-    let f1 = handler.rename0(id, req.clone())?;
-    println!("f1: {:?}", f1);
-    assert!(f1);
+    let response = run_async_rpc(handler, build_msg())?;
+    assert!(response.is_success(), "{}", response.to_error_msg());
+    let rep: RenameResponse = response.parse_header()?;
+    assert!(rep.result);
 
-    let f2 = handler.rename0(id, req.clone())?;
-    println!("f2: {:?}", f2);
-    assert!(f2);
+    let response = run_async_rpc(handler, build_msg())?;
+    assert!(response.is_success(), "{}", response.to_error_msg());
+    let rep: RenameResponse = response.parse_header()?;
+    assert!(rep.result);
 
     Ok(())
 }
@@ -5157,16 +5167,9 @@ fn mounted_deletes_bypass_recycle_bin() -> CommonResult<()> {
         let file = format!("{cv_path}/data.log");
         fs.create(&file, true)?;
 
-        let res = handler.delete0(
-            Utils::req_id(),
-            DeleteRequest {
-                path: file.clone(),
-                recursive: false,
-                ..Default::default()
-            },
-        )?;
+        let res = rpc_delete(&handler, &file, None)?;
 
-        assert_eq!(res.inodes, 1, "{file} should be deleted");
+        assert_eq!(res.res.unwrap().inodes, 1, "{file} should be deleted");
         assert!(!fs.exists(&file)?, "{file} should be gone");
         assert!(
             !fs.exists("/.Trash")?,
@@ -5176,14 +5179,7 @@ fn mounted_deletes_bypass_recycle_bin() -> CommonResult<()> {
 
     // Unmounted deletes still land in the recycle bin.
     fs.create("/plain.log", true)?;
-    handler.delete0(
-        Utils::req_id(),
-        DeleteRequest {
-            path: "/plain.log".to_string(),
-            recursive: false,
-            ..Default::default()
-        },
-    )?;
+    rpc_delete(&handler, "/plain.log", None)?;
     assert!(!fs.exists("/plain.log")?);
     assert_eq!(
         fs.list_trash()?.len(),
@@ -5353,15 +5349,17 @@ fn rename_rejects_master_internal_flags() -> CommonResult<()> {
     let fs = handler.clone_fs();
     fs.create("/internal-flag.log", true)?;
 
-    let err = handler
-        .rename0(
-            Utils::req_id(),
-            RenameRequest {
-                src: "/internal-flag.log".to_string(),
-                dst: "/internal-flag-moved.log".to_string(),
-                flags: RenameFlags::TRASH.value(),
-            },
-        )
+    let msg = Builder::new_rpc(RpcCode::Rename)
+        .req_id(Utils::req_id())
+        .proto_header(RenameRequest {
+            src: "/internal-flag.log".to_string(),
+            dst: "/internal-flag-moved.log".to_string(),
+            flags: RenameFlags::TRASH.value(),
+        })
+        .build();
+    let rep = run_async_rpc(&handler, msg)?;
+    let err = rep
+        .check_error_ext::<FsError>()
         .expect_err("client renames must not carry the internal TRASH bit");
     assert!(
         matches!(err, FsError::InvalidArgument(_)),
@@ -5370,14 +5368,18 @@ fn rename_rejects_master_internal_flags() -> CommonResult<()> {
     );
     assert!(fs.exists("/internal-flag.log")?);
 
-    handler.rename0(
-        Utils::req_id(),
-        RenameRequest {
+    let msg = Builder::new_rpc(RpcCode::Rename)
+        .req_id(Utils::req_id())
+        .proto_header(RenameRequest {
             src: "/internal-flag.log".to_string(),
             dst: "/internal-flag-moved.log".to_string(),
             flags: RenameFlags::empty().value(),
-        },
-    )?;
+        })
+        .build();
+    let rep = run_async_rpc(&handler, msg)?;
+    assert!(rep.is_success(), "{}", rep.to_error_msg());
+    let rep: RenameResponse = rep.parse_header()?;
+    assert!(rep.result);
     assert!(fs.exists("/internal-flag-moved.log")?);
 
     Ok(())
@@ -5385,6 +5387,25 @@ fn rename_rejects_master_internal_flags() -> CommonResult<()> {
 
 fn first_block_client() -> Option<ClientAddressProto> {
     Some(ProtoUtils::client_address_to_pb(ClientAddress::default()))
+}
+
+fn rpc_delete(
+    handler: &MasterHandler,
+    path: &str,
+    skip_trash: Option<bool>,
+) -> CommonResult<DeleteResponse> {
+    let msg = Builder::new_rpc(RpcCode::Delete)
+        .req_id(Utils::req_id())
+        .proto_header(DeleteRequest {
+            path: path.to_string(),
+            recursive: false,
+            skip_trash,
+            async_delete: None,
+        })
+        .build();
+    let rep = run_async_rpc(handler, msg)?;
+    rep.check_error_ext::<FsError>()?;
+    rep.parse_header()
 }
 
 fn rpc_create(
@@ -5402,8 +5423,9 @@ fn rpc_create(
         .req_id(Utils::req_id())
         .proto_header(req)
         .build();
-    let mut ctx = RpcContext::new(&msg);
-    handler.retry_check_create_file(&mut ctx)?.parse_header()
+    let rep = run_async_rpc(handler, msg)?;
+    rep.check_error_ext::<FsError>()?;
+    rep.parse_header()
 }
 
 fn rpc_open(
@@ -5422,8 +5444,9 @@ fn rpc_open(
         .req_id(Utils::req_id())
         .proto_header(req)
         .build();
-    let mut ctx = RpcContext::new(&msg);
-    handler.retry_check_open_file(&mut ctx)?.parse_header()
+    let rep = run_async_rpc(handler, msg)?;
+    rep.check_error_ext::<FsError>()?;
+    rep.parse_header()
 }
 
 fn rpc_close(

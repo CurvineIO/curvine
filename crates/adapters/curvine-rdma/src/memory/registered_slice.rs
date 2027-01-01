@@ -15,12 +15,12 @@
 use crate::MemoryRegion;
 use crate::{RdmaError, RdmaResult};
 
-/// A sub-range of a local [`MemoryRegion`] used as a source/target of a queue op.
+/// A validated sub-range of a local [`MemoryRegion`] used as a source or target of a queue op.
 #[derive(Debug, Clone, Copy)]
 pub struct RegisteredSlice<'a> {
-    pub region: &'a MemoryRegion,
-    pub offset: usize,
-    pub len: usize,
+    region: &'a MemoryRegion,
+    offset: usize,
+    len: usize,
 }
 
 impl<'a> RegisteredSlice<'a> {
@@ -28,10 +28,12 @@ impl<'a> RegisteredSlice<'a> {
         let end = offset.checked_add(len).ok_or_else(|| {
             RdmaError::InvalidConfig("registered slice range overflow".to_string())
         })?;
-        if end > region.len {
+        if end > region.len() {
             return Err(RdmaError::InvalidConfig(format!(
                 "registered slice {}..{} exceeds region length {}",
-                offset, end, region.len
+                offset,
+                end,
+                region.len()
             )));
         }
         Ok(Self {
@@ -41,7 +43,28 @@ impl<'a> RegisteredSlice<'a> {
         })
     }
 
-    pub fn addr(&self) -> u64 {
-        self.region.addr + self.offset as u64
+    pub fn region(&self) -> &'a MemoryRegion {
+        self.region
+    }
+
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn addr(&self) -> RdmaResult<u64> {
+        let offset = u64::try_from(self.offset).map_err(|_| {
+            RdmaError::InvalidConfig("registered slice offset exceeds u64".to_string())
+        })?;
+        self.region.addr().checked_add(offset).ok_or_else(|| {
+            RdmaError::InvalidConfig("registered slice address overflow".to_string())
+        })
     }
 }

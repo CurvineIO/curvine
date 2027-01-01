@@ -745,6 +745,17 @@ impl RocksLogStorage {
         .map_err(LabError::other)?
     }
 
+    /// Synchronous variant of [`Self::entry_at_retained`] for callers on
+    /// non-async threads (the master's operator skip handler).
+    pub fn entry_at_retained_sync(&self, index: u64) -> LabResult<Option<Entry>> {
+        let start = Self::log_key(index);
+        let end = Self::log_key(index.saturating_add(1));
+        let mut entries = Self::read_entries(&self.db, &start, &end)?;
+        Ok(entries
+            .pop()
+            .filter(|entry| entry.log_id_parts().1 == index))
+    }
+
     /// Read one entry straight from disk, including entries openraft has
     /// logically purged but purge retained for UFS replay.
     pub async fn entry_at_retained(&self, index: u64) -> LabResult<Option<Entry>> {

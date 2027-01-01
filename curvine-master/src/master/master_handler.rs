@@ -15,9 +15,9 @@
 use crate::master::fs::state::{monotonic_ms, SessionHeartbeat};
 use crate::master::fs::{
     BlockReportResult, CompleteFileOptions, DeleteMode, FsRetryCache, MasterFilesystem,
-    OperationStatus,
+    OperationStatus, RetryCompletionGuard,
 };
-use crate::master::journal::UfsReplayControl;
+use crate::master::journal::{JournalTicket, UfsReplayControl};
 use crate::master::meta::trash::TrashCursor;
 use crate::master::meta::TrashListing;
 use crate::master::replication::master_replication_handler::MasterReplicationHandler;
@@ -41,13 +41,13 @@ use curvine_proto::*;
 use curvine_raft::raft::FollowerReadRefusal;
 use curvine_rpc::handler::MessageHandler;
 use curvine_rpc::message::{Message, FOLLOWER_READ_SEQ_ID, WORKER_MIRROR_SEQ_ID};
-use curvine_runtime::runtime::{GroupExecutor, Runtime};
+use curvine_runtime::common::TimeSpent;
+use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use dashmap::DashMap;
 use prost::Message as _;
-use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
-use tokio::sync::oneshot;
 
+#[derive(Clone)]
 pub struct MasterHandler {
     pub(crate) fs: MasterFilesystem,
     pub(crate) retry_cache: Option<FsRetryCache>,
@@ -55,9 +55,9 @@ pub struct MasterHandler {
     pub(crate) audit_logging_enabled: bool,
     pub(crate) conn_state: Option<ConnState>,
     pub(crate) mount_manager: Arc<MountManager>,
-    pub(crate) control_rpc_executor: Arc<GroupExecutor>,
     pub(crate) replication_handler: Option<MasterReplicationHandler>,
     pub(crate) actor_rt: Arc<Runtime>,
+    _active_connection: Arc<ActiveConnectionGuard>,
     // In-process transfer service. `Some` when `transfer.mode=embedded`; the
     // master routes transfer RPC codes here instead of running a second server.
     embedded_transfer: Option<Arc<EmbeddedTransfer>>,
@@ -73,7 +73,15 @@ pub struct MasterHandler {
     // address). Diagnose-mode warnings are deduped so a persistently
     // incompatible or legacy peer does not spam identical warnings on every
     // heartbeat or statfs call.
-    compat_warned: DashMap<String, CompatibilityVerdict>,
+    compat_warned: Arc<DashMap<String, CompatibilityVerdict>>,
+}
+
+struct ActiveConnectionGuard(&'static MasterMetrics);
+
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        self.0.active_connections.dec();
+    }
 }
 
 impl MasterHandler {
@@ -108,7 +116,6 @@ impl MasterHandler {
                 | RpcCode::GetFilesystemInfo
                 | RpcCode::GetFileBlockDetails
                 | RpcCode::ListTrash
-                | RpcCode::GetCvMetadataSnapshotPage
                 | RpcCode::OpenFile
         )
     }
@@ -245,7 +252,6 @@ impl MasterHandler {
         retry_cache: Option<FsRetryCache>,
         conn_state: Option<ConnState>,
         mount_manager: Arc<MountManager>,
-        control_rpc_executor: Arc<GroupExecutor>,
         replication_manager: Arc<MasterReplicationManager>,
         actor_rt: Arc<Runtime>,
         metrics: &'static MasterMetrics,
@@ -267,13 +273,13 @@ impl MasterHandler {
             audit_logging_enabled: conf.master.audit_logging_enabled,
             conn_state,
             mount_manager,
-            control_rpc_executor,
             replication_handler: Some(MasterReplicationHandler::new(replication_manager)),
             actor_rt,
             embedded_transfer: None,
             master_compatibility,
             compatibility_policy,
-            compat_warned: DashMap::new(),
+            compat_warned: Arc::new(DashMap::new()),
+            _active_connection: Arc::new(ActiveConnectionGuard(metrics)),
         }
     }
 
@@ -327,17 +333,25 @@ impl MasterHandler {
 
     pub fn get_req_cache(&self, id: i64) -> Option<OperationStatus> {
         if let Some(ref c) = self.retry_cache {
-            c.get(&id)
+            c.get(id)
         } else {
             None
         }
     }
 
-    pub fn set_req_cache<T>(&self, id: i64, res: FsResult<T>) -> FsResult<T> {
-        if let Some(ref c) = self.retry_cache {
-            c.set_status(id, res.is_ok())
-        }
-        res
+    pub(crate) fn uses_retry_cache(code: RpcCode) -> bool {
+        matches!(
+            code,
+            RpcCode::CreateFile
+                | RpcCode::OpenFile
+                | RpcCode::Delete
+                | RpcCode::RestoreTrash
+                | RpcCode::EmptyTrash
+                | RpcCode::Free
+                | RpcCode::Rename
+                | RpcCode::Symlink
+                | RpcCode::Link
+        )
     }
 
     pub fn check_is_retry(&self, id: i64) -> FsResult<bool> {
@@ -376,8 +390,7 @@ impl MasterHandler {
             return self.fs.file_status(&path);
         }
 
-        let res = self.fs.create_with_opts(&path, opts, flags);
-        self.set_req_cache(req_id, res)
+        self.fs.create_with_opts(&path, opts, flags)
     }
 
     pub fn retry_check_create_file(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
@@ -450,8 +463,7 @@ impl MasterHandler {
             return self.fs.get_block_locations(&path);
         }
 
-        let res = self.fs.open_file(path, opts, flags);
-        self.set_req_cache(req_id, res)
+        self.fs.open_file(path, opts, flags)
     }
 
     fn get_block_locations_for_read(&self, path: &str) -> FsResult<FileBlocks> {
@@ -520,7 +532,7 @@ impl MasterHandler {
         // serving readiness under the lock. A refusal mutates nothing and must
         // not be cached as a success, mirroring how an empty-trash sweep that
         // stops early fails retryably.
-        let res = match self
+        match self
             .fs
             .delete_with_mode_if_active(&header.path, header.recursive, mode)?
         {
@@ -528,8 +540,7 @@ impl MasterHandler {
             None => Err(FsError::not_leader(
                 "delete lost serving readiness before the namespace mutation",
             )),
-        };
-        self.set_req_cache(req_id, res)
+        }
     }
 
     pub fn retry_check_delete(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
@@ -595,7 +606,7 @@ impl MasterHandler {
             dst: Some(restored.dst),
             status: Some(restored.status),
         };
-        self.set_req_cache(req_id, Ok(res))
+        Ok(res)
     }
 
     // Cache-mode reads validate against UFS and never consult the CV namespace,
@@ -638,11 +649,10 @@ impl MasterHandler {
 
         // Both modes stage the entries; only the wait mode blocks for the
         // reclamation, and both go through the same bounded purger.
-        let res = self.fs.empty_trash0(wait).map(|(accepted, res)| {
+        self.fs.empty_trash0(wait).map(|(accepted, res)| {
             let res = if wait { res } else { DeleteResult::default() };
             (accepted, res)
-        });
-        self.set_req_cache(req_id, res)
+        })
     }
 
     pub fn retry_check_empty_trash(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
@@ -670,8 +680,7 @@ impl MasterHandler {
             return Ok(FreeResult::default());
         }
 
-        let res = self.fs.free(&header.path, header.recursive);
-        self.set_req_cache(req_id, res)
+        self.fs.free(&header.path, header.recursive)
     }
 
     pub fn rename0(&self, req_id: i64, header: RenameRequest) -> FsResult<bool> {
@@ -687,8 +696,7 @@ impl MasterHandler {
                 "rename flags contain a master-internal bit"
             ));
         }
-        let res = self.fs.rename(&header.src, &header.dst, flags);
-        self.set_req_cache(req_id, res)
+        self.fs.rename(&header.src, &header.dst, flags)
     }
 
     pub fn retry_check_rename(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
@@ -819,13 +827,10 @@ impl MasterHandler {
         let header: CreateFilesBatchRequest = ctx.parse_header()?;
 
         let mut results = Vec::with_capacity(header.requests.len());
-        for (index, req) in header.requests.into_iter().enumerate() {
+        for req in header.requests {
             let opts = ProtoUtils::create_opts_from_pb(req.opts);
             let flags = OpenFlags::new(req.flags);
-
-            // Generate unique req_id for each file in batch
-            let unique_req_id = ctx.msg.req_id() + index as i64;
-            let status = self.create_file0(unique_req_id, req.path, opts, flags)?;
+            let status = self.fs.create_with_opts(&req.path, opts, flags)?;
             results.push(status);
         }
 
@@ -906,18 +911,78 @@ impl MasterHandler {
         fs.get_file_block_details(path)
     }
 
-    async fn run_master_rpc_task<T, F>(executor: Arc<GroupExecutor>, task: F) -> FsResult<T>
-    where
-        T: Send + 'static,
-        F: FnOnce() -> FsResult<T> + Send + 'static,
+    // Worker heartbeats, worker block reports and client heartbeats are routed to
+    // actor_rt; GetFilesystemInfo (statfs) deliberately runs on the main RPC
+    // blocking pool so that FUSE/kubelet statfs bursts cannot delay heartbeats.
+    // Client heartbeats belong there for the same reason: a main-pool burst longer
+    // than `master.client_session_timeout` would expire every client session, and
+    // once lock validity is session-aware that becomes a mass lock release.
+    //
+    // Transfer RPCs run on the embedded transfer runtime: SubmitTransfer may
+    // issue loopback metadata RPCs (GetMountTable / GetFilesystemInfo /
+    // GetFileStatus) to this same master while it holds a blocking thread. On the
+    // master pool a cold-snapshot submit burst would occupy every blocking
+    // thread with requests waiting for a thread of that same pool, stalling all
+    // metadata RPCs until the loopback timed out. Two disjoint pools remove that
+    // cycle: the transfer pool waits, the master pool serves the loopback.
+    fn get_rt_for_code(&self, code: RpcCode) -> Option<&Runtime> {
+        if Self::uses_actor_rt(code) {
+            Some(&self.actor_rt)
+        } else if Self::is_transfer_rpc(code) {
+            self.embedded_transfer
+                .as_ref()
+                .map(|transfer| transfer.runtime())
+        } else {
+            None
+        }
+    }
+
+    fn create_rpc_task(
+        handler: Arc<MasterHandler>,
+        msg: Message,
+        code: RpcCode,
+    ) -> impl FnOnce() -> (Message, Option<JournalTicket>, RetryCompletionGuard) + Send + 'static
     {
-        let (tx, rx) = oneshot::channel();
-        executor.try_spawn(move || {
-            let result = panic::catch_unwind(AssertUnwindSafe(task))
-                .unwrap_or_else(|_| err_box!("master control RPC task panicked"));
-            let _ = tx.send(result);
-        })?;
-        rx.await?
+        move || {
+            let completion = RetryCompletionGuard::new(&handler, code, msg.req_id());
+            let request = &msg;
+            let run = || {
+                completion.with_scope(|| match handler.handle_inner(request) {
+                    Ok(v) => v,
+                    Err(e) => request.error_ext(&e),
+                })
+            };
+            let (response, ticket) = if Self::is_metadata_mutation(&RpcContext::new(request), code)
+            {
+                handler.fs.track_request(run)
+            } else {
+                (run(), None)
+            };
+            (response, ticket, completion)
+        }
+    }
+
+    async fn execute_rpc_task<G>(
+        self: &Arc<Self>,
+        code: RpcCode,
+        msg: Message,
+        guard: G,
+    ) -> FsResult<((Message, Option<JournalTicket>, RetryCompletionGuard), G)>
+    where
+        G: Send + 'static,
+    {
+        let task = Self::create_rpc_task(self.clone(), msg, code);
+
+        let rt = self.get_rt_for_code(code);
+        let task = move || (task(), guard);
+
+        let res = if let Some(rt) = rt {
+            rt.spawn_blocking(task).await?
+        } else {
+            tokio::task::spawn_blocking(task).await?
+        };
+
+        Ok(res)
     }
 
     pub fn get_filesystem_info(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
@@ -967,35 +1032,6 @@ impl MasterHandler {
         let mut rep_header = ProtoUtils::filesystem_info_to_pb(info);
         rep_header.compatibility = Some(master_compatibility.clone());
         rep_header
-    }
-
-    async fn async_get_cv_metadata_snapshot_page(
-        &self,
-        ctx: &mut RpcContext<'_>,
-    ) -> FsResult<Message> {
-        let req: GetCvMetadataSnapshotPageRequest = ctx.parse_header()?;
-        ctx.set_audit(Some("cv-metadata-snapshot".to_string()), None);
-        let fs = self.fs.clone();
-        let response = Self::run_master_rpc_task(self.control_rpc_executor.clone(), move || {
-            let page = fs.cv_metadata_snapshot_page(
-                req.page_token,
-                req.page_size.unwrap_or(10_000) as usize,
-            )?;
-            Ok(GetCvMetadataSnapshotPageResponse {
-                entries: page
-                    .entries
-                    .into_iter()
-                    .map(|entry| CvMetadataSnapshotEntryProto {
-                        status: ProtoUtils::file_status_to_pb(entry.status),
-                        blocks: entry.blocks.map(ProtoUtils::file_blocks_to_pb),
-                    })
-                    .collect(),
-                next_page_token: page.next_page_token,
-                epoch: page.epoch,
-            })
-        })
-        .await?;
-        ctx.response(response)
     }
 
     fn process_get_filesystem_info(fs: MasterFilesystem) -> FsResult<FilesystemInfo> {
@@ -1467,11 +1503,7 @@ impl MasterHandler {
         ctx.response(rep_header)
     }
 
-    fn set_attr_retry_check(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
-        if self.check_is_retry(ctx.msg.req_id())? {
-            return ctx.response(SetAttrResponse::default());
-        }
-
+    fn set_attr(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let header: SetAttrRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.path.to_string()), None);
 
@@ -1871,25 +1903,12 @@ fn encode_trash_page(
     (protos, next)
 }
 
-impl Drop for MasterHandler {
-    fn drop(&mut self) {
-        self.metrics.active_connections.dec();
-    }
-}
-
-impl MessageHandler for MasterHandler {
-    type Error = FsError;
-
-    fn is_sync(&self, msg: &Message) -> bool {
-        let code = RpcCode::from(msg.code());
-        !matches!(code, RpcCode::GetCvMetadataSnapshotPage)
-    }
-
-    fn handle(&self, msg: &Message) -> FsResult<Message> {
+impl MasterHandler {
+    fn handle_inner(&self, msg: &Message) -> FsResult<Message> {
         crate::fault_point! {
             sync,
             name: "master.rpc.before_sync_dispatch",
-            description: "Before a synchronous Master RPC is dispatched to its business handler",
+            description: "Before a Master RPC is dispatched to its business handler",
             context: {
                 "req_id" => msg.req_id(),
                 "rpc_code" => msg.code() as i32,
@@ -1903,8 +1922,8 @@ impl MessageHandler for MasterHandler {
 
         self.record_rpc_queue_duration(ctx);
 
-        // Unified processing of all RPC requests (standby NotLeader uses the same
-        // observability + error_ext conversion path as async_handle).
+        // Unified processing of all RPC requests; observability recording
+        // happens before returning the response.
         let mut follower_read_snapshot = None;
         let active = self.fs.master_monitor.is_active();
         let mut response = if Self::active_worker_mirror_rpc_rejected(active, msg, code) {
@@ -1993,7 +2012,7 @@ impl MessageHandler for MasterHandler {
                 RpcCode::GetBlockLocations => self.get_block_locations(ctx),
                 RpcCode::GetFileBlockDetails => self.get_file_block_details(ctx),
                 RpcCode::GetFilesystemInfo => self.get_filesystem_info(ctx),
-                RpcCode::SetAttr => self.set_attr_retry_check(ctx),
+                RpcCode::SetAttr => self.set_attr(ctx),
                 RpcCode::Symlink => self.symlink_retry_check(ctx),
                 RpcCode::Link => self.link_retry_check(ctx),
                 RpcCode::ResizeFile => self.resize_file(ctx),
@@ -2061,13 +2080,35 @@ impl MessageHandler for MasterHandler {
 
         self.record_rpc_observability(ctx, &response);
 
-        match response {
+        response
+    }
+}
+
+impl MessageHandler for MasterHandler {
+    type Error = FsError;
+
+    fn is_sync(&self, _msg: &Message) -> bool {
+        false
+    }
+
+    // TODO: remove once MessageHandler no longer requires the sync handle path; master RPCs are async-only.
+    fn handle(&self, msg: &Message) -> FsResult<Message> {
+        match self.handle_inner(msg) {
             Ok(v) => Ok(v),
             Err(e) => Ok(msg.error_ext(&e)),
         }
     }
 
     async fn async_handle(&self, msg: Message) -> FsResult<Message> {
+        let handler = Arc::new(self.clone());
+        handler.async_handle_with_guard(msg, ()).await
+    }
+
+    async fn async_handle_with_guard<G: Send + 'static>(
+        self: &Arc<Self>,
+        msg: Message,
+        guard: G,
+    ) -> FsResult<Message> {
         crate::fault_point! {
             async,
             name: "master.rpc.before_async_dispatch",
@@ -2081,67 +2122,32 @@ impl MessageHandler for MasterHandler {
             },
         }
 
-        let mut rpc_context = RpcContext::new(&msg);
-        let ctx = &mut rpc_context;
         let code = RpcCode::from(msg.code());
+        let ((response, ticket, completion), guard) =
+            self.execute_rpc_task(code, msg, guard).await?;
+        drop(guard);
 
-        let res = if !self.fs.master_monitor.is_active() {
-            if Self::is_follower_read_candidate(code) {
-                Self::record_follower_read_refused(self.metrics, code, "async_rpc_not_allowlisted");
-            }
-            Err(FsError::not_leader_master(ctx.code, self.client_ip()))
-        } else {
-            match code {
-                RpcCode::GetCvMetadataSnapshotPage => {
-                    self.async_get_cv_metadata_snapshot_page(ctx).await
-                }
-
-                code if Self::is_transfer_rpc(code) => self.handle_transfer(&msg),
-
-                v => err_box!("unsupported operation {:?}", v),
-            }
-        };
-
-        self.record_rpc_observability(ctx, &res);
-
-        match res {
-            Ok(v) => Ok(v),
-            Err(e) => Ok(msg.error_ext(&e)),
+        if let Some(ticket) = ticket {
+            let wait = TimeSpent::new();
+            let result = self.fs.wait_journal_confirmed(ticket).await;
+            self.metrics
+                .rpc_wait_journal_duration
+                .observe(wait.used_us() as f64);
+            result?;
         }
+        completion.finish(response.is_success());
+        Ok(response)
     }
 
-    // Worker heartbeats, worker block reports and client heartbeats are routed to
-    // actor_rt; GetFilesystemInfo (statfs) deliberately runs on the main RPC
-    // blocking pool so that FUSE/kubelet statfs bursts cannot delay heartbeats.
-    // Client heartbeats belong there for the same reason: a main-pool burst longer
-    // than `master.client_session_timeout` would expire every client session, and
-    // once lock validity is session-aware that becomes a mass lock release.
-    //
-    // Transfer RPCs run on the embedded transfer runtime: SubmitTransfer may
-    // issue loopback metadata RPCs (GetMountTable / GetFilesystemInfo /
-    // GetFileStatus) to this same master while it holds a blocking thread. On the
-    // master pool a cold-snapshot submit burst would occupy every blocking
-    // thread with requests waiting for a thread of that same pool, stalling all
-    // metadata RPCs until the loopback timed out. Two disjoint pools remove that
-    // cycle: the transfer pool waits, the master pool serves the loopback.
     fn get_rt(&self, msg: &Message) -> Option<&Runtime> {
-        let code = RpcCode::from(msg.code());
-        if Self::uses_actor_rt(code) {
-            Some(&self.actor_rt)
-        } else if Self::is_transfer_rpc(code) {
-            self.embedded_transfer
-                .as_ref()
-                .map(|transfer| transfer.runtime())
-        } else {
-            None
-        }
+        self.get_rt_for_code(RpcCode::from(msg.code()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::master::journal::JournalSystem;
+    use crate::master::journal::{JournalRecord, JournalSystem};
     use bytes::BytesMut;
     use curvine_metrics::Metrics;
     use curvine_model::{MetricType, MetricValue, TrashEntry, WorkerAddress};
@@ -2255,6 +2261,508 @@ mod tests {
                 .is_some_and(|err| err.contains("not serving transfer RPCs")),
             "the write gate must be open: {after:?}"
         );
+    }
+
+    struct DropProbe(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn async_guard_is_held_until_the_blocking_handler_finishes() {
+        use crate::master::Master;
+        use curvine_config::JournalConf;
+        use curvine_raft::raft::RoleState;
+        use curvine_rpc::handler::HandlerService;
+        use curvine_runtime::runtime::AsyncRuntime;
+        use std::future::{poll_fn, Future};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::Poll;
+
+        Master::init_test_metrics();
+        let mut conf = ClusterConf {
+            testing: true,
+            format_master: true,
+            ..Default::default()
+        };
+        conf.master.meta_dir =
+            Utils::test_sub_dir(format!("guard-lifecycle/meta-{}", Utils::rand_str(6)));
+        conf.journal = JournalConf::with_test();
+        conf.journal.journal_dir =
+            Utils::test_sub_dir(format!("guard-lifecycle/journal-{}", Utils::rand_str(6)));
+        let master = Master::with_conf(conf).expect("test master must build");
+        let handler = master.service().get_message_handler(None);
+        master
+            .service()
+            .master_monitor()
+            .set_role_for_test(RoleState::Leader);
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let msg = Builder::new_rpc(RpcCode::GetFilesystemInfo as i8)
+            .proto_header(GetFilesystemInfoRequest::default())
+            .build();
+
+        let handler = Arc::new(handler);
+        // Keep worker_manager locked so the blocking handler cannot finish.
+        let worker_lock = handler.fs.worker_manager.write();
+        let mut future = Box::pin(handler.async_handle_with_guard(msg, DropProbe(dropped.clone())));
+        let rt = AsyncRuntime::single();
+        rt.block_on(poll_fn(|cx| {
+            assert!(future.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        }));
+
+        // Cancel the caller future like a dropped connection task.
+        drop(future);
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "guard must stay alive while the blocking handler is still blocked"
+        );
+
+        drop(worker_lock);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !dropped.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "guard must be released once the blocking handler finishes"
+        );
+    }
+
+    #[test]
+    fn retry_cache_completion_covers_only_retry_enabled_rpc_codes() {
+        for code in [
+            RpcCode::CreateFile,
+            RpcCode::OpenFile,
+            RpcCode::Delete,
+            RpcCode::RestoreTrash,
+            RpcCode::EmptyTrash,
+            RpcCode::Free,
+            RpcCode::Rename,
+            RpcCode::Symlink,
+            RpcCode::Link,
+        ] {
+            assert!(MasterHandler::uses_retry_cache(code), "{code:?}");
+        }
+        for code in [
+            RpcCode::Mkdir,
+            RpcCode::AddBlock,
+            RpcCode::CompleteFile,
+            RpcCode::FileStatus,
+            RpcCode::CreateFilesBatch,
+            RpcCode::SetAttr,
+        ] {
+            assert!(!MasterHandler::uses_retry_cache(code), "{code:?}");
+        }
+    }
+
+    struct ConfirmationEnv {
+        handler: Arc<MasterHandler>,
+        confirm: crate::master::journal::JournalConfirm,
+        receiver: Option<curvine_runtime::sync::channel::BlockingReceiver<JournalRecord>>,
+        _rt: Arc<curvine_runtime::runtime::AsyncRuntime>,
+    }
+
+    impl ConfirmationEnv {
+        fn new(name: &str) -> Self {
+            use crate::master::journal::JournalSystem;
+            use crate::master::replication::master_replication_manager::MasterReplicationManager;
+            use crate::master::MountManager;
+            use curvine_config::{JournalBackend, JournalConf};
+            use curvine_runtime::runtime::AsyncRuntime;
+
+            Master::init_test_metrics();
+            let mut conf = ClusterConf {
+                testing: true,
+                format_master: true,
+                ..Default::default()
+            };
+            conf.master.meta_dir =
+                Utils::test_sub_dir(format!("confirm-rpc/meta-{name}-{}", Utils::rand_str(6)));
+            conf.journal = JournalConf::with_test();
+            conf.journal.backend = JournalBackend::OpenRaft;
+            conf.journal.snapshot_entries = 0;
+            conf.journal.writer_channel_size = 0;
+            conf.journal.journal_dir =
+                Utils::test_sub_dir(format!("confirm-rpc/journal-{name}-{}", Utils::rand_str(6)));
+            let fs = JournalSystem::fs_only_for_test(&conf)
+                .expect("confirmation test filesystem should build");
+            let (confirm, receiver) = {
+                let fs_dir = fs.fs_dir.read();
+                let writer = &fs_dir.journal_writer;
+                (
+                    writer
+                        .clone_confirm()
+                        .expect("openraft quorum writer must enable confirmation"),
+                    writer
+                        .take_receiver()
+                        .expect("testing writer must retain its receiver"),
+                )
+            };
+            let mount_manager = Arc::new(MountManager::new(fs.clone()));
+            let rt = Arc::new(AsyncRuntime::single());
+            let manager = MasterReplicationManager::new(&fs, &conf, &rt, &fs.worker_manager)
+                .expect("confirmation test replication manager should initialize");
+            let handler = MasterHandler::new(
+                &conf,
+                fs,
+                Some(FsRetryCache::new(64, std::time::Duration::from_secs(60))),
+                None,
+                mount_manager,
+                manager,
+                rt.clone(),
+                Master::get_metrics().expect("test master metrics should initialize"),
+            );
+            assert!(handler.fs.confirmation_enabled());
+            Self {
+                handler: Arc::new(handler),
+                confirm,
+                receiver: Some(receiver),
+                _rt: rt,
+            }
+        }
+
+        async fn recv_record(&self) -> JournalRecord {
+            use std::time::Duration;
+
+            let receiver = self
+                .receiver
+                .as_ref()
+                .expect("test receiver must not be dropped");
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                match receiver.try_recv() {
+                    Ok(record) => return record,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        assert!(
+                            tokio::time::Instant::now() < deadline,
+                            "timed out waiting for a journal record"
+                        );
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        panic!("journal record channel disconnected")
+                    }
+                }
+            }
+        }
+
+        fn has_no_pending_record(&self) -> bool {
+            matches!(
+                self.receiver
+                    .as_ref()
+                    .expect("test receiver must not be dropped")
+                    .try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            )
+        }
+    }
+
+    fn spawn_handler_rpc(
+        handler: &Arc<MasterHandler>,
+        msg: Message,
+    ) -> tokio::task::JoinHandle<FsResult<Message>> {
+        let handler = handler.clone();
+        tokio::spawn(async move { handler.async_handle(msg).await })
+    }
+
+    fn create_file_rpc(req_id: i64, path: &str) -> Message {
+        Builder::new_rpc(RpcCode::CreateFile)
+            .req_id(req_id)
+            .proto_header(CreateFileRequest {
+                path: path.to_string(),
+                flags: OpenFlags::new_create().value(),
+                ..Default::default()
+            })
+            .build()
+    }
+
+    fn mkdir_rpc(path: &str, create_parent: bool) -> Message {
+        Builder::new_rpc(RpcCode::Mkdir)
+            .proto_header(MkdirRequest {
+                path: path.to_string(),
+                opts: MkdirOptsProto {
+                    create_parent,
+                    ..Default::default()
+                },
+            })
+            .build()
+    }
+
+    #[tokio::test]
+    async fn confirmation_rpc_waits_for_the_highest_journal_op_before_responding() {
+        use std::time::Duration;
+
+        let env = ConfirmationEnv::new(&Utils::rand_str(6));
+        let mut join = spawn_handler_rpc(&env.handler, mkdir_rpc("/confirm-recursive/a/b", true));
+
+        let first = env.recv_record().await.entry.op_id();
+        let second = env.recv_record().await.entry.op_id();
+        let third = env.recv_record().await.entry.op_id();
+        let max_op = first.max(second).max(third);
+        assert!(max_op > first, "recursive mkdir must journal each new dir");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut join)
+                .await
+                .is_err(),
+            "the RPC must not complete before the journal op is confirmed"
+        );
+
+        env.confirm.confirm(max_op);
+        let response = tokio::time::timeout(Duration::from_secs(2), join)
+            .await
+            .expect("confirmed RPC must complete")
+            .expect("handler task must not panic")
+            .expect("confirmed RPC must succeed");
+        assert!(response.is_success());
+    }
+
+    #[tokio::test]
+    async fn pending_confirmation_keeps_retry_cache_in_progress_until_confirmed() {
+        use std::time::Duration;
+
+        let env = ConfirmationEnv::new(&Utils::rand_str(6));
+        let req_id = Utils::req_id();
+        let path = "/confirm-retry.log";
+        let mut join = spawn_handler_rpc(&env.handler, create_file_rpc(req_id, path));
+
+        let op_id = env.recv_record().await.entry.op_id();
+        assert_eq!(
+            env.handler.get_req_cache(req_id),
+            Some(OperationStatus::Init),
+            "an unconfirmed write must not be published as a cached success"
+        );
+
+        let retry = env
+            .handler
+            .async_handle(create_file_rpc(req_id, path))
+            .await
+            .expect("in-progress retry returns an error response");
+        assert!(matches!(
+            retry.check_error_ext::<FsError>(),
+            Err(FsError::InProgress(_))
+        ));
+        assert_eq!(
+            env.handler.get_req_cache(req_id),
+            Some(OperationStatus::Init)
+        );
+        assert!(env.has_no_pending_record());
+        assert!(tokio::time::timeout(Duration::from_millis(30), &mut join)
+            .await
+            .is_err());
+
+        env.confirm.confirm(op_id);
+        let response = tokio::time::timeout(Duration::from_secs(2), join)
+            .await
+            .expect("confirmed RPC must complete")
+            .expect("handler task must not panic")
+            .expect("confirmed RPC must succeed");
+        assert!(response.is_success());
+        assert_eq!(
+            env.handler.get_req_cache(req_id),
+            Some(OperationStatus::Success)
+        );
+
+        let retry_ok = env
+            .handler
+            .async_handle(create_file_rpc(req_id, path))
+            .await
+            .expect("cached retry must succeed");
+        assert!(retry_ok.is_success());
+        assert!(env.has_no_pending_record());
+    }
+
+    #[tokio::test]
+    async fn cancelled_pending_confirmation_marks_retry_failed() {
+        use std::time::Duration;
+
+        let env = ConfirmationEnv::new(&Utils::rand_str(6));
+        let req_id = Utils::req_id();
+        let path = "/confirm-cancel.log";
+        let join = spawn_handler_rpc(&env.handler, create_file_rpc(req_id, path));
+
+        env.recv_record().await;
+        assert_eq!(
+            env.handler.get_req_cache(req_id),
+            Some(OperationStatus::Init)
+        );
+
+        join.abort();
+        let _ = join.await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while env.handler.get_req_cache(req_id) != Some(OperationStatus::Failed) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "a cancelled pending request must not leave the retry cache in progress"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            env.handler.get_req_cache(req_id),
+            Some(OperationStatus::Failed)
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_in_flight_rpc_marks_retry_failed() {
+        use std::time::Duration;
+
+        let env = ConfirmationEnv::new(&Utils::rand_str(6));
+        let req_id = Utils::req_id();
+        let path = "/cancel-in-flight.log";
+        let fs_dir = env.handler.fs.fs_dir.write();
+        let join = spawn_handler_rpc(&env.handler, create_file_rpc(req_id, path));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while env.handler.get_req_cache(req_id) != Some(OperationStatus::Init) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the request did not reach the retry cache"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        join.abort();
+        let _ = join.await;
+        assert_eq!(
+            env.handler.get_req_cache(req_id),
+            Some(OperationStatus::Init)
+        );
+
+        drop(fs_dir);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while env.handler.get_req_cache(req_id) != Some(OperationStatus::Failed) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "a cancelled in-flight request must not leave the retry cache in progress"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            env.handler.get_req_cache(req_id),
+            Some(OperationStatus::Failed)
+        );
+    }
+
+    #[tokio::test]
+    async fn journal_close_fails_pending_rpc_and_marks_retry_failed() {
+        use std::time::Duration;
+
+        let env = ConfirmationEnv::new(&Utils::rand_str(6));
+        let req_id = Utils::req_id();
+        let path = "/confirm-close.log";
+        let join = spawn_handler_rpc(&env.handler, create_file_rpc(req_id, path));
+
+        env.recv_record().await;
+        env.confirm.close();
+
+        let result = tokio::time::timeout(Duration::from_secs(2), join)
+            .await
+            .expect("closed journal must wake the waiter")
+            .expect("handler task must not panic");
+        let err = result.expect_err("unconfirmed write must fail after journal close");
+        assert!(
+            err.to_string()
+                .contains("journal closed before write was confirmed"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            env.handler.get_req_cache(req_id),
+            Some(OperationStatus::Failed)
+        );
+
+        let retry = env
+            .handler
+            .async_handle(create_file_rpc(req_id, path))
+            .await
+            .expect("failed retry returns an error response");
+        assert!(
+            !retry.is_success(),
+            "a failed confirmation must not be cached as a success"
+        );
+        assert_eq!(
+            env.handler.get_req_cache(req_id),
+            Some(OperationStatus::Failed)
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_journal_enqueue_marks_retry_failed() {
+        let mut env = ConfirmationEnv::new(&Utils::rand_str(6));
+        env.receiver = None;
+        let req_id = Utils::req_id();
+        let response = env
+            .handler
+            .async_handle(create_file_rpc(req_id, "/confirm-enqueue-fail.log"))
+            .await
+            .expect("enqueue failure returns an error response");
+        assert!(!response.is_success());
+        assert_eq!(
+            env.handler.get_req_cache(req_id),
+            Some(OperationStatus::Failed)
+        );
+    }
+
+    #[tokio::test]
+    async fn confirmation_enabled_rpc_releases_the_guard_before_waiting() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let env = ConfirmationEnv::new(&Utils::rand_str(6));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_guard = dropped.clone();
+        let handler = env.handler.clone();
+        let msg = mkdir_rpc("/confirm-guard-dir", false);
+        let mut join = tokio::spawn(async move {
+            handler
+                .async_handle_with_guard(msg, DropProbe(dropped_guard))
+                .await
+        });
+
+        let op_id = env.recv_record().await.entry.op_id();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while !dropped.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the admission guard must be released before waiting for confirmation"
+        );
+        assert!(tokio::time::timeout(Duration::from_millis(30), &mut join)
+            .await
+            .is_err());
+
+        env.confirm.confirm(op_id);
+        let response = tokio::time::timeout(Duration::from_secs(2), join)
+            .await
+            .expect("confirmed RPC must complete")
+            .expect("handler task must not panic")
+            .expect("confirmed RPC must succeed");
+        assert!(response.is_success());
+    }
+
+    #[test]
+    fn rpc_without_confirmation_completes_without_a_ticket() {
+        use curvine_runtime::runtime::AsyncRuntime;
+
+        let (_master, handler) = test_rpc_handler(&Utils::rand_str(6));
+        handler
+            .fs
+            .master_monitor
+            .set_role_for_test(curvine_raft::raft::RoleState::Leader);
+        assert!(!handler.fs.confirmation_enabled());
+
+        let rt = AsyncRuntime::single();
+        let response = rt
+            .block_on(
+                handler.async_handle(create_file_rpc(Utils::req_id(), "/confirm-disabled.log")),
+            )
+            .expect("confirmation-disabled RPC must complete");
+        assert!(response.is_success());
     }
 
     #[test]
@@ -4185,14 +4693,12 @@ pub(crate) mod read_cache_tests {
         let manager = MasterReplicationManager::new(&fs, &conf, &rt, &fs.worker_manager).unwrap();
         let metrics = Master::get_metrics().unwrap();
         let mount_manager = Arc::new(MountManager::new(fs.clone()));
-        let executor = Arc::new(GroupExecutor::new("test-ctrl", 1, 16));
         let handler = MasterHandler::new(
             &conf,
             fs,
             None,
             None,
             mount_manager,
-            executor,
             manager.clone(),
             rt,
             metrics,
