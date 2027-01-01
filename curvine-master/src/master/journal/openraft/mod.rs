@@ -19,3 +19,4 @@ mod snapshot_policy;
 pub(crate) use self::snapshot_policy::SnapshotPolicy;
 
 mod journal_recorder;
+pub use self::journal_recorder::JournalRecorder;

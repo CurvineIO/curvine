@@ -331,6 +331,7 @@ impl JournalStateMachine {
         if session == 0 {
             return err_box!("journal state machine session must be nonzero");
         }
+        applier.reset_storage()?;
 
         Ok(Self {
             core: Arc::new(SmCore {
@@ -349,10 +350,6 @@ impl JournalStateMachine {
             leader_create_snapshot: conf.leader_creates_snapshot(),
             snapshot_manager: SnapshotManager::new(conf),
         })
-    }
-
-    pub(crate) fn raft_slot(&self) -> RaftSlot {
-        self.raft.clone()
     }
 
     // Startup replay applies entries before the journal builder installs the
@@ -520,7 +517,10 @@ impl JournalStateMachine {
         Ok(())
     }
 
-    async fn save_snapshot(&mut self, prepared: Option<StoredSnapshot>) -> FsResult<StoredSnapshot> {
+    async fn save_snapshot(
+        &mut self,
+        prepared: Option<StoredSnapshot>,
+    ) -> FsResult<StoredSnapshot> {
         let creation = prepared.is_none();
         let stored = match prepared {
             Some(stored) => stored,
@@ -875,7 +875,7 @@ impl RaftStateMachine<Config> for JournalStateMachine {
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
 
     use curvine_config::{ClusterConf, JournalConf, MasterConf};
@@ -955,7 +955,7 @@ mod tests {
             conf: &ClusterConf,
             js: &JournalSystem,
             fs: &MasterFilesystem,
-            root: &PathBuf,
+            root: &Path,
             session: u64,
         ) -> JournalStateMachine {
             let fsm_state = Arc::new(Mutex::new(FsmState::default()));
