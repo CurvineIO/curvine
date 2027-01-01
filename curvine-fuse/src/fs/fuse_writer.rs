@@ -564,17 +564,16 @@ mod tests {
         let len1 = len.clone();
         let mtime1 = mtime.clone();
         rt.spawn(async move {
-            let res =
-                FuseWriter::writer_future(
-                    writer,
-                    receiver,
-                    len1,
-                    mtime1,
-                    "local",
-                    is_ufs,
-                    metrics_enabled,
-                )
-                .await;
+            let res = FuseWriter::writer_future(
+                writer,
+                receiver,
+                len1,
+                mtime1,
+                "local",
+                is_ufs,
+                metrics_enabled,
+            )
+            .await;
             if let Err(e) = res {
                 monitor.set_error(e);
             }
