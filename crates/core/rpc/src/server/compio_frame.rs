@@ -145,8 +145,9 @@ impl CompioWriteBuffer {
 
 /// RPC framing for one Compio TCP connection.
 ///
-/// Responses must be memory backed. A file-backed payload is rejected rather
-/// than read with blocking I/O on the shard thread.
+/// Responses must own their payload in memory. A file-backed payload is rejected
+/// rather than read with blocking I/O on the shard thread, and a `MemSlice`
+/// because it does not keep its memory alive until the write completes.
 pub(super) struct CompioRpcFrame {
     max_frame_size: usize,
 }
@@ -252,10 +253,18 @@ impl CompioRpcFrame {
     }
 
     fn write_buffer(&self, message: Message) -> IOResult<CompioWriteBuffer> {
-        if matches!(message.data, DataSlice::IOSlice(_)) {
-            return Err(IOError::create(
-                "Compio RPC framing does not support file-backed payloads",
-            ));
+        match message.data {
+            DataSlice::IOSlice(_) => {
+                return Err(IOError::create(
+                    "Compio RPC framing does not support file-backed payloads",
+                ));
+            }
+            DataSlice::MemSlice(_) => {
+                return Err(IOError::create(
+                    "Compio RPC framing does not support payloads that borrow their memory",
+                ));
+            }
+            DataSlice::Empty | DataSlice::Buffer(_) | DataSlice::Bytes(_) => {}
         }
         self.check_frame_size(HEAD_SIZE as usize + message.header_len() + message.data_len())?;
 
@@ -600,7 +609,7 @@ mod tests {
         let frame = CompioRpcFrame::new(1024).unwrap();
         for data in [
             DataSlice::Buffer(BytesMut::from(&b"payload"[..])),
-            DataSlice::mem_slice(b"payload"),
+            DataSlice::Buffer(BytesMut::from(&b"payload"[..])).freeze(),
         ] {
             let message = Builder::new_rpc(1)
                 .header(BytesMut::from(&b"header"[..]))
@@ -633,6 +642,15 @@ mod tests {
         let frame = CompioRpcFrame::new(1024).unwrap();
         let message = Builder::new_rpc(1)
             .data(DataSlice::IOSlice(curvine_sys::RawIOSlice::new(0, None, 1)))
+            .build();
+        assert!(frame.write_buffer(message).is_err());
+    }
+
+    #[test]
+    fn borrowed_response_is_rejected() {
+        let frame = CompioRpcFrame::new(1024).unwrap();
+        let message = Builder::new_rpc(1)
+            .data(DataSlice::mem_slice(b"payload"))
             .build();
         assert!(frame.write_buffer(message).is_err());
     }
