@@ -19,6 +19,9 @@ use std::collections::HashSet;
 
 /// Largest submission queue the kernel accepts (`IORING_MAX_ENTRIES`).
 const MAX_RING_CAPACITY: u32 = 32768;
+/// Each shard preallocates its task queue at `command_capacity`, so an
+/// unbounded value can exhaust memory and abort the process.
+const MAX_COMMAND_CAPACITY: usize = 1 << 16;
 
 /// Settings of the Compio (io_uring) transport.
 ///
@@ -31,7 +34,7 @@ pub struct CompioConf {
     pub cpus: Vec<usize>,
     /// Number of shards when `cpus` is empty.
     pub shards: usize,
-    /// Capacity of each shard's command queue.
+    /// Capacity of each shard's command queue, at most 65536.
     pub command_capacity: usize,
     /// Submission queue entries of each shard's ring.
     pub ring_capacity: u32,
@@ -87,6 +90,12 @@ impl CompioConf {
                 return err_box!("{} must be greater than zero", name);
             }
         }
+        if self.command_capacity > MAX_COMMAND_CAPACITY {
+            return err_box!(
+                "compio.command_capacity must be at most {}",
+                MAX_COMMAND_CAPACITY
+            );
+        }
         // The ring is not clamped, so a larger value would fail at shard start.
         if self.ring_capacity > MAX_RING_CAPACITY {
             return err_box!("compio.ring_capacity must be at most {}", MAX_RING_CAPACITY);
@@ -104,7 +113,7 @@ impl CompioConf {
 
 #[cfg(test)]
 mod tests {
-    use super::{CompioConf, MAX_RING_CAPACITY};
+    use super::{CompioConf, MAX_COMMAND_CAPACITY, MAX_RING_CAPACITY};
     use crate::message::{MAX_FRAME_SIZE, PROTOCOL_USIZE};
 
     fn error(conf: &CompioConf) -> String {
@@ -137,6 +146,18 @@ mod tests {
             ..Default::default()
         };
         assert!(error(&conf).contains("CPU 2 more than once"));
+    }
+
+    #[test]
+    fn command_capacity_is_bounded() {
+        let mut conf = CompioConf {
+            command_capacity: MAX_COMMAND_CAPACITY,
+            ..Default::default()
+        };
+        conf.validate().unwrap();
+
+        conf.command_capacity = MAX_COMMAND_CAPACITY + 1;
+        assert!(error(&conf).contains("compio.command_capacity"));
     }
 
     #[test]
