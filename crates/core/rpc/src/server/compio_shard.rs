@@ -259,6 +259,10 @@ fn run_shard<C, S, F>(
             return;
         }
     };
+    if let Err(error) = check_pinned(config.cpu) {
+        let _ = ready.send(Err(error));
+        return;
+    }
     let _ = ready.send(Ok(()));
     runtime.block_on(async move {
         let registry = Rc::new(ConnectionRegistry::default());
@@ -319,6 +323,17 @@ fn build_runtime(config: ShardConfig) -> std::io::Result<Runtime> {
         .sync_queue_size(config.max_connections + 1)
         .local_queue_size(config.command_capacity)
         .build()
+}
+
+/// Compio ignores a failure to pin the thread, so the result is checked here.
+fn check_pinned(cpu: usize) -> IOResult<()> {
+    let allowed = allowed_cpus()?;
+    if allowed != [cpu] {
+        return Err(IOError::create(format!(
+            "cannot pin a Compio shard to CPU {cpu}: its thread may run on CPUs {allowed:?}"
+        )));
+    }
+    Ok(())
 }
 
 fn into_compio(stream: StdTcpStream) -> std::io::Result<TcpStream> {
@@ -577,6 +592,27 @@ mod tests {
             error.to_string().contains("create Compio shard runtime"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_shard_that_cannot_be_pinned_does_not_start() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let allowed = allowed_cpus().unwrap();
+        let cpu = (0..).find(|cpu| !allowed.contains(cpu)).unwrap();
+        let config = ShardConfig {
+            cpu,
+            command_capacity: 4,
+            ring_capacity: 64,
+            event_interval: 31,
+            max_connections: 1,
+            shutdown_grace: Duration::ZERO,
+        };
+        let (stopped, _all_stopped) = tokio::sync::mpsc::channel(1);
+        let error = Shard::start(0, config, echo, stopped).err().unwrap();
+        let expected = format!("cannot pin a Compio shard to CPU {cpu}:");
+        assert!(error.to_string().contains(&expected), "{error}");
     }
 
     #[test]
