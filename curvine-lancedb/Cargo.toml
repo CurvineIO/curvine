@@ -36,7 +36,7 @@ futures = { workspace = true }
 # The lance-* crates must stay on the release of `lance` that `lancedb_upstream`
 # depends on; mixing releases links several `object_store` and `lance-core`
 # versions whose types do not unify, and this crate stops compiling.
-lance = { version = "4.0.0", default-features = false }
+lance = { version = "7.1.0", default-features = false }
 lance-core = "4.0.0"
 lance-io = { workspace = true }
 lance-namespace = "4.0.0"
