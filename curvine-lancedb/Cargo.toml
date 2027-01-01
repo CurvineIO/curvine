@@ -40,7 +40,7 @@ lance = { version = "4.0.0", default-features = false }
 lance-core = "4.0.0"
 lance-io = { workspace = true }
 lance-namespace = "4.0.0"
-lance-table = "4.0.0"
+lance-table = "13.0.0"
 lancedb_upstream = { package = "lancedb", version = "0.27.2", default-features = false }
 md-5 = { workspace = true }
 once_cell = { workspace = true }
