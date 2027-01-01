@@ -331,9 +331,10 @@ fn run_shard<C, S, F>(
         }
     });
 
-    // Closing a socket does not end a file read. Dropping the runtime closes the
-    // ring, which does not wait for the read either, and then frees its buffer
-    // while the kernel can still write to it.
+    // Cancelling a task does not have to end its file read, for example on a disk
+    // that hangs. Dropping the runtime closes the ring, which does not wait for
+    // the read either, and then frees its buffer while the kernel can still write
+    // to it.
     let reads = reads_in_flight();
     if reads > 0 {
         log::warn!("a Compio shard stopped with {reads} file reads in flight; leaking its runtime");
@@ -1023,31 +1024,43 @@ mod tests {
                 move |stream: TcpStream, (file, held): (File, Arc<()>)| {
                     let events = events.clone();
                     async move {
-                        events.send("started").unwrap();
-                        let read = CompioLocalFile::new(file).read_exact(0, 4).await;
-                        assert_eq!(&read.unwrap()[..], b"data");
-                        events.send("read").unwrap();
+                        // Lives for as long as the runtime.
+                        compio::runtime::spawn(async move {
+                            futures::future::pending::<()>().await;
+                            drop(held);
+                        })
+                        .detach();
+                        let file = CompioLocalFile::new(file);
+                        let mut read = Box::pin(async move { file.read_exact(0, 4).await });
+                        if stuck {
+                            assert!(futures::poll!(read.as_mut()).is_pending());
+                            // Never dropped, so never cancelled: like a read that
+                            // the kernel cannot cancel.
+                            std::mem::forget(read);
+                        } else {
+                            assert_eq!(&read.await.unwrap()[..], b"data");
+                        }
+                        events.send(()).unwrap();
                         futures::future::pending::<()>().await;
-                        drop((stream, held));
+                        drop(stream);
                     }
                 },
             )
             .unwrap();
-            // A read of an empty socket stays in flight, like one of a hung disk.
+            // A read of an empty socket stays in flight.
             let (mut source, file) = UnixStream::pair().unwrap();
             let held = Arc::new(());
             let file = File::from(OwnedFd::from(file));
             let _client = attach(&shards, (file, held.clone()));
-            assert_eq!(seen.recv_timeout(WAIT), Ok("started"));
             if !stuck {
                 source.write_all(b"data").unwrap();
-                assert_eq!(seen.recv_timeout(WAIT), Ok("read"));
             }
+            seen.recv_timeout(WAIT).unwrap();
 
             drop(shards);
             assert_stops(stopped);
 
-            // The task goes with the runtime, and so does the read's buffer.
+            // The detached task goes with the runtime, and so does the buffer.
             let kept = Arc::strong_count(&held) == 2;
             assert_eq!(kept, stuck);
         }
