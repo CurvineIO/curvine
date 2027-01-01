@@ -1062,9 +1062,11 @@ impl UfsLoader {
             // window can fail on several entries at once, while only the
             // lowest one pins the watermark and the stall gauge. The registry
             // is fed too, so `cv ufs-replay status|skip` describes the same
-            // entries the sequential path would report.
+            // entries the sequential path would report. Recorded in reverse so
+            // the pinned lowest index is the last `state.failing` write and
+            // `status.failing` (and unforced `skip`) names the entry that pins.
             self.note_window_stall(*index);
-            for (failed, message) in &failures {
+            for (failed, message) in failures.iter().rev() {
                 self.note_replay_failure();
                 let since = self.failure_since(*failed);
                 let entry = batch.iter().find(|entry| entry.index == *failed);
