@@ -29,7 +29,7 @@
 use super::compio_dispatch::{CompioConnectionIo, CompioDispatch};
 use super::compio_frame::{CompioReadProgress, CompioRpcFrame, ReceiveTimeoutKind};
 use super::compio_shard::{stopping, CompioShards, ShardsStopped};
-use crate::handler::stream_handler::{dispatch, limit_response};
+use crate::handler::stream_handler::{dispatch, frame_size, limit_response};
 use crate::handler::MessageHandler;
 use crate::message::{Builder, Message};
 use crate::server::ServerConf;
@@ -169,7 +169,7 @@ async fn serve_requests<M: MessageHandler>(
         let (response, on_shard) = match handler.compio_handle(request, &io, &mut state).await {
             Ok(CompioDispatch::Forward(request)) => (forward(&rt, &handler, request).await?, false),
             Ok(CompioDispatch::Handled(response)) => {
-                let fits = response.total_len() <= settings.max_frame_size;
+                let fits = frame_size(&response) <= settings.max_frame_size;
                 if !fits {
                     let error = IOError::create("response is over the frame limit");
                     handler.compio_abort_pending(&error, &mut state)?;
@@ -1310,6 +1310,27 @@ mod tests {
         assert_eq!(aborted.len(), 1);
         assert_eq!(aborted[0].0, Some(9));
         assert!(server.probe.completed.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_shard_response_as_large_as_the_limit_is_completed() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let mut conf = compio_conf();
+        // The response to `LOCAL_BIG` has no header.
+        conf.compio.max_frame_size = HEAD_SIZE as usize + 8 * 1024;
+        let server = ShardServer::start(conf);
+        let mut client = server.connect();
+
+        let response = call(&mut client, &request(LOCAL_BIG, 9, b""));
+        assert!(response.is_success());
+        assert_eq!(response.data_len(), 8 * 1024);
+        // Answered after the first request's completion has run.
+        assert!(call(&mut client, &request(ECHO, 10, b"")).is_success());
+
+        assert_eq!(*server.probe.completed.lock().unwrap(), [true]);
+        assert!(server.probe.aborted.lock().unwrap().is_empty());
     }
 
     #[test]

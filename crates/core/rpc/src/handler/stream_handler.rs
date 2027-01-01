@@ -153,12 +153,15 @@ pub(crate) async fn dispatch_with_guard<M: MessageHandler, G: Send + 'static>(
     Ok(limit_response(response, MAX_FRAME_SIZE as usize))
 }
 
+/// The size of a message's frame that a frame limit applies to. As in the codecs,
+/// it is the length the frame declares, which does not count the length field.
+pub(crate) fn frame_size(message: &Message) -> usize {
+    HEAD_SIZE as usize + message.header_len() + message.data_len()
+}
+
 /// Replaces a response whose frame is over `limit` bytes with an error response.
-///
-/// As in the codecs, a frame's size is the length it declares, which does not
-/// count the length field itself.
 pub(crate) fn limit_response(response: Message, limit: usize) -> Message {
-    let frame_size = HEAD_SIZE as usize + response.header_len() + response.data_len();
+    let frame_size = frame_size(&response);
     if frame_size <= limit {
         return response;
     }
