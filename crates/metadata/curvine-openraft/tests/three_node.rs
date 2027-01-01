@@ -302,6 +302,10 @@ async fn late_follower_downloads_and_installs_the_leaders_snapshot() {
     }
 }
 
+fn checkpoint_entry_count(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir).unwrap().count()
+}
+
 async fn wait_all_see_leader(nodes: &[TestNode], leader_id: u64, timeout: Duration) {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
@@ -390,8 +394,34 @@ async fn follower_rejects_snapshot_report_and_leader_accepts_it() {
         "error must hint the leader: {text}"
     );
 
-    write(leader, KvCommand::set("k2", "v2")).await;
     let follower = nodes.iter().find(|node| node.id() == follower_id).unwrap();
+    assert_eq!(
+        follower_read(leader, follower, "k1").await,
+        Some(b"v1".to_vec())
+    );
+    follower.trigger_snapshot().await.unwrap();
+    let stale_snapshot = wait_for_snapshot(follower, 1, TIMEOUT).await;
+    assert_eq!(stale_snapshot.index(), snapshot.index());
+    let checkpoint_root = std::path::Path::new(&snapshot.data.files_data.dir)
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let before = checkpoint_entry_count(&checkpoint_root);
+    assert!(
+        !factory
+            .client(leader_id)
+            .report_snapshot(&stale_snapshot)
+            .await
+            .unwrap(),
+        "the leader must reject a snapshot at its current index"
+    );
+    assert_eq!(
+        checkpoint_entry_count(&checkpoint_root),
+        before,
+        "a rejected snapshot report must remove its staging directory"
+    );
+
+    write(leader, KvCommand::set("k2", "v2")).await;
     assert_eq!(
         follower_read(leader, follower, "k2").await,
         Some(b"v2".to_vec())
