@@ -652,6 +652,30 @@ impl MasterFilesystem {
         Ok(Some(delete_res))
     }
 
+    /// Reject mutations on directories that have a mount point below them.
+    ///
+    /// Moving or recursively deleting an ancestor of `/parent/mnt` would move
+    /// or drop the live mount root while leaving `/parent/mnt` orphaned in the
+    /// mount table. Mount roots themselves are checked earlier by
+    /// `is_mount_root` / `covering_mount_id`, so this only walks the small
+    /// mount table for directories.
+    fn reject_mount_ancestor_mutation(&self, inp: &InodePath, op: &str) -> FsResult<()> {
+        if !matches!(inp.get_last_inode(), Some(inode) if inode.is_dir()) {
+            return Ok(());
+        }
+        let dir = inp.canonical_path();
+        for mount in self.mount_table.get_mount_table()? {
+            if mount.cv_path != dir && curvine_fs_api::Path::has_prefix(&mount.cv_path, dir) {
+                return err_ext!(FsError::invalid_argument(format!(
+                    "cannot {op} directory {} containing mount point {}",
+                    inp.path(),
+                    mount.cv_path
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Returns the delete result and, when the subtree was staged for a bounded
     /// purge, the `/.Trash/.purging` path the caller must purge after releasing
     /// the namespace lock.
@@ -687,6 +711,7 @@ impl MasterFilesystem {
                 inp.path()
             )));
         }
+        self.reject_mount_ancestor_mutation(&inp, "delete")?;
 
         // Entries already inside /.Trash are always purged permanently, so the
         // bin cannot be used to hide data from a purge.
@@ -1130,6 +1155,8 @@ impl MasterFilesystem {
                 dst_inp.path()
             )));
         }
+        self.reject_mount_ancestor_mutation(&src_inp, "rename")?;
+        self.reject_mount_ancestor_mutation(&dst_inp, "rename")?;
 
         // dst cannot be in the src directory, /a/b -> /a/b/c is not allowed (POSIX EINVAL).
         if let Some(rest) = dst_canonical.strip_prefix(src_canonical) {
@@ -11724,6 +11751,59 @@ mod tests {
             .delete_with_mode("/mnt/data", true, DeleteMode::Mounted)
             .unwrap();
         assert_eq!(res.inodes, 1);
+    }
+
+    #[test]
+    fn ancestor_directory_of_mount_cannot_be_deleted_or_renamed() {
+        let fs = test_fs("mount-ancestor-guard");
+        let root = std::env::temp_dir().join(format!("curvine-mnt-anc-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        mount_manager
+            .unprotected_add_mount(local_mount(&root, "/parent/mnt", 11))
+            .unwrap();
+        fs.create("/parent/mnt/sub/file.txt", true).unwrap();
+        fs.mkdir("/parent2", true).unwrap();
+        fs.mkdir("/other", true).unwrap();
+
+        // Recursive delete of ancestor must fail and preserve the mount root.
+        let del_err = fs.delete("/parent", true).unwrap_err();
+        assert!(matches!(del_err, FsError::InvalidArgument(_)), "{del_err}");
+        assert!(fs.exists("/parent/mnt").unwrap());
+        assert!(fs.exists("/parent/mnt/sub/file.txt").unwrap());
+
+        // Rename of ancestor must fail and preserve the mount root.
+        let ren_err = fs
+            .rename("/parent", "/moved", RenameFlags::empty())
+            .unwrap_err();
+        assert!(matches!(ren_err, FsError::InvalidArgument(_)), "{ren_err}");
+        assert!(fs.exists("/parent/mnt").unwrap());
+        assert!(!fs.exists("/moved").unwrap());
+
+        // RENAME_EXCHANGE with ancestor as destination must also fail.
+        let ex_err = fs
+            .rename("/other", "/parent", RenameFlags::EXCHANGE)
+            .unwrap_err();
+        assert!(matches!(ex_err, FsError::InvalidArgument(_)), "{ex_err}");
+        assert!(fs.exists("/parent/mnt").unwrap());
+
+        // Sibling with matching string prefix (`/parent2`) is unaffected.
+        assert!(fs
+            .rename("/parent2", "/parent2-moved", RenameFlags::empty())
+            .unwrap());
+        fs.delete("/parent2-moved", true).unwrap();
+
+        // Subdirectories inside the mount remain mutable.
+        assert!(fs
+            .rename(
+                "/parent/mnt/sub",
+                "/parent/mnt/sub-moved",
+                RenameFlags::empty()
+            )
+            .unwrap());
+        fs.delete("/parent/mnt/sub-moved", true).unwrap();
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     async fn list_response(
