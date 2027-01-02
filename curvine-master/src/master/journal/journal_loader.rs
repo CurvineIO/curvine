@@ -255,12 +255,11 @@ impl JournalLoader {
         Ok(())
     }
 
-    fn build_applied(entry: &Entry) -> AppliedIndex {
-        AppliedIndex {
-            term: entry.term,
-            index: entry.index,
-            ..Default::default()
-        }
+    fn build_applied(cur: &FsmState, entry: &Entry) -> AppliedIndex {
+        let mut applied = cur.applied.clone();
+        applied.term = entry.term;
+        applied.index = entry.index;
+        applied
     }
 
     /// Advance the committed apply high-water mark without replaying any
@@ -268,9 +267,7 @@ impl JournalLoader {
     /// under `ignore_reply_error` both need the watermark to move so that
     /// replay can continue past them.
     fn advance_watermark(&self, cur: FsmState, entry: &Entry) -> CommonResult<()> {
-        let mut applied = cur.applied;
-        applied.term = entry.term;
-        applied.index = entry.index;
+        let applied = Self::build_applied(&cur, entry);
         self.set_applied(applied)
     }
 
@@ -354,11 +351,16 @@ impl JournalLoader {
             },
         }
         let mut snapshot = None;
-        let mut applied = Self::build_applied(entry);
+        let mut applied = Self::build_applied(&cur, entry);
 
         for (seq, op_entry) in batch.batch.into_iter().enumerate() {
-            applied.op_id = op_entry.op_id();
-            applied.rpc_id = op_entry.rpc_id();
+            // UfsApplied markers carry the op_id of the replayed entry and may
+            // trail later mutations; never move the applied op_id watermark back.
+            let op_id = op_entry.op_id();
+            if op_id > applied.op_id {
+                applied.op_id = op_id;
+                applied.rpc_id = op_entry.rpc_id();
+            }
 
             match op_entry {
                 JournalEntry::Snapshot(e) if is_leader && e.node_id == self.node_id => {
@@ -2515,6 +2517,124 @@ mod tests {
         let _ = FileUtils::delete_path(&dir, true);
         let _ = FileUtils::delete_path(&clean_dir, true);
         let _ = FileUtils::delete_path(&gap_dir, true);
+        Ok(())
+    }
+
+    fn encode_batch_entry(index: u64, term: u64, batch: &JournalBatch) -> Entry {
+        Entry {
+            index,
+            term,
+            data: batch.encode().unwrap(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn lagging_ufs_applied_and_empty_batch_do_not_regress_applied_op_id() -> CommonResult<()> {
+        let (conf, root) = ignore_reply_error_conf("op-id-monotonic", false);
+        let js = JournalSystem::from_conf(&conf)?;
+        let loader = js.journal_loader();
+        let rt = conf.journal.create_runtime();
+
+        // 1. Apply a metadata mutation with op_id=20, rpc_id=7 at index=1.
+        let mut first = JournalBatch::new(1);
+        first.push(JournalEntry::Mkdir(MkdirEntry {
+            op_id: 20,
+            rpc_id: 7,
+            path: "/first".to_owned(),
+            dir: InodeDir::new(200, 10),
+        }));
+        rt.block_on(loader.apply(true, ApplyMsg::Entry(encode_batch_entry(1, 1, &first))))?;
+        let state = loader.get_fsm_state();
+        assert_eq!(state.applied.op_id, 20);
+        assert_eq!(state.applied.rpc_id, 7);
+
+        // 2. Apply a standalone lagging UfsApplied marker (op_id=5) at index=2.
+        let mut lagging = JournalBatch::new(1);
+        lagging.push(JournalEntry::UfsApplied(UfsAppliedEntry {
+            op_id: 5,
+            rpc_id: 0,
+            term: 1,
+            index: 1,
+        }));
+        rt.block_on(loader.apply(true, ApplyMsg::Entry(encode_batch_entry(2, 1, &lagging))))?;
+        let state = loader.get_fsm_state();
+        assert_eq!(state.applied.index, 2);
+        assert_eq!(
+            state.applied.op_id, 20,
+            "standalone lagging UfsApplied must not regress applied.op_id"
+        );
+        assert_eq!(
+            state.applied.rpc_id, 7,
+            "standalone lagging UfsApplied must not clear applied.rpc_id"
+        );
+
+        // 3. Apply a mixed batch where a lagging UfsApplied follows a newer mutation.
+        let mut mixed = JournalBatch::new(1);
+        mixed.push(JournalEntry::Mkdir(MkdirEntry {
+            op_id: 25,
+            rpc_id: 9,
+            path: "/second".to_owned(),
+            dir: InodeDir::new(201, 20),
+        }));
+        mixed.push(JournalEntry::UfsApplied(UfsAppliedEntry {
+            op_id: 12,
+            rpc_id: 0,
+            term: 1,
+            index: 1,
+        }));
+        rt.block_on(loader.apply(true, ApplyMsg::Entry(encode_batch_entry(3, 1, &mixed))))?;
+        let state = loader.get_fsm_state();
+        assert_eq!(state.applied.index, 3);
+        assert_eq!(
+            state.applied.op_id, 25,
+            "mixed-batch lagging UfsApplied must not regress applied.op_id"
+        );
+        assert_eq!(state.applied.rpc_id, 9);
+
+        // 4. An empty decoded batch must preserve the high-water op_id/rpc_id.
+        let empty = JournalBatch::new(1);
+        rt.block_on(loader.apply(true, ApplyMsg::Entry(encode_batch_entry(4, 1, &empty))))?;
+        let state = loader.get_fsm_state();
+        assert_eq!(state.applied.index, 4);
+        assert_eq!(state.applied.op_id, 25);
+        assert_eq!(state.applied.rpc_id, 9);
+
+        // 5. Snapshot + restore preserves op_id >= 25 so subsequent allocations never reuse IDs.
+        let snap = rt.block_on(loader.create_snapshot())?;
+        assert_eq!(snap.fsm_state.applied.op_id, 25);
+        assert_eq!(snap.fsm_state.op_id(), 25);
+
+        let (restore_conf, restore_root) =
+            ignore_reply_error_conf("op-id-monotonic-restore", false);
+        let restore_js = JournalSystem::from_conf(&restore_conf)?;
+        let restore_loader = restore_js.journal_loader();
+        rt.block_on(restore_loader.apply_snapshot(snap))?;
+        assert!(
+            restore_loader.fs_dir.read().next_op_id() > 25,
+            "restored master must allocate op_ids strictly above the snapshot high-water mark"
+        );
+
+        // 6. Positive control: a higher op_id still advances the watermark.
+        let mut newer = JournalBatch::new(1);
+        newer.push(JournalEntry::Mkdir(MkdirEntry {
+            op_id: 30,
+            rpc_id: 11,
+            path: "/third".to_owned(),
+            dir: InodeDir::new(202, 30),
+        }));
+        rt.block_on(loader.apply(true, ApplyMsg::Entry(encode_batch_entry(5, 1, &newer))))?;
+        let state = loader.get_fsm_state();
+        assert_eq!(state.applied.index, 5);
+        assert_eq!(state.applied.op_id, 30);
+        assert_eq!(state.applied.rpc_id, 11);
+
+        drop(restore_loader);
+        restore_js.shutdown();
+        drop(loader);
+        js.shutdown();
+        let _ = fs::remove_dir_all(&restore_root);
+        let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 }
