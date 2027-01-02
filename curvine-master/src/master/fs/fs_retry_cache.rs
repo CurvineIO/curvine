@@ -23,7 +23,7 @@ use curvine_runtime::common::DurationUnit;
 use mini_moka::sync::{Cache, CacheBuilder};
 use num_enum::{FromPrimitive, IntoPrimitive};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -114,7 +114,7 @@ impl FsRetryCache {
 
 #[derive(Default)]
 struct RetryAttemptState {
-    owned: Vec<i64>,
+    owned: HashSet<i64>,
     outcomes: HashMap<i64, bool>,
 }
 
@@ -142,9 +142,7 @@ impl RetryAttemptScope {
             return;
         };
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.owned.contains(&req_id) {
-            state.owned.push(req_id);
-        }
+        state.owned.insert(req_id);
     }
 
     pub(crate) fn record_outcome(req_id: i64, success: bool) {
