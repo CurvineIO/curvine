@@ -316,9 +316,12 @@ impl NodeState {
     /// for the whole sweep.
     pub fn clear(&self) -> FuseResult<EvictStats> {
         let start = LocalTime::mills();
-        let candidates = self
-            .dir_read()
-            .evict_candidates(|ino| self.has_open_handles(ino));
+        let (candidates, links) = {
+            let tree = self.dir_read();
+            let candidates = tree.evict_candidates(|ino| self.has_open_handles(ino));
+            let links = tree.eviction_links(&candidates);
+            (candidates, links)
+        };
 
         // One write-lock hold per batch; the per-batch counts are returned so a test
         // can pin that bound instead of only checking that everything was removed.
@@ -326,7 +329,7 @@ impl NodeState {
             .chunks(Self::EVICT_BATCH_SIZE)
             .map(|batch| {
                 self.dir_write()
-                    .evict(batch, |ino| self.has_open_handles(ino))
+                    .evict_batch(batch, &links, |ino| self.has_open_handles(ino))
             })
             .collect();
 
@@ -2028,8 +2031,15 @@ mod test {
             let mut tree = state.dir_write();
             for i in 0..total {
                 let name = format!("f{i}");
-                let status = FileStatus::with_name(0, name.clone(), false);
+                let id = i as i64 + 2;
+                let status = FileStatus::with_name(id, name.clone(), false);
                 let ino = tree.lookup(FUSE_ROOT_ID, &name, status, true).unwrap().ino;
+                // More than one batch of aliases, regardless of the hash iteration order.
+                if i % 2 == 0 {
+                    let alias = format!("moved{i}");
+                    let moved = FileStatus::with_name(id, alias.clone(), false);
+                    tree.lookup(FUSE_ROOT_ID, &alias, moved, false).unwrap();
+                }
                 tree.forget(ino, 1).unwrap();
                 tree.get_inode_mut(ino, None).unwrap().last_access = 0;
             }

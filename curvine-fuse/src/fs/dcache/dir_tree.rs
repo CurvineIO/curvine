@@ -27,6 +27,8 @@ use curvine_runtime::common::{FastHashMap, LocalTime};
 use curvine_runtime::sync::AtomicCounter;
 use std::collections::hash_map::Iter;
 
+type EvictionLinks = FastHashMap<u64, Vec<(u64, String)>>;
+
 /// Snapshot of dentry state before `unlink`, used to roll back local mutations when
 /// the master delete fails.
 #[derive(Debug, Clone)]
@@ -886,9 +888,55 @@ impl DirTree {
         true
     }
 
+    // After a remote move followed by an unlink, the old name can be the
+    // only cached link even though the inode still records the new name.
+    fn needs_eviction_links(&self, inode: &Inode) -> bool {
+        inode.ref_ctr > 1
+            || (inode.ref_ctr == 1
+                && self.get_ino(inode.parent, Some(&inode.name)) != Some(inode.ino))
+    }
+
+    /// Collect dentries for candidates whose canonical path is insufficient.
+    /// NodeState does this once under the sweep's read lock, keeping the
+    /// directory scan out of the write-locked batches.
+    pub(crate) fn eviction_links(&self, inos: &[u64]) -> EvictionLinks {
+        let mut links = EvictionLinks::default();
+        for ino in inos {
+            if self
+                .inodes
+                .get(ino)
+                .is_some_and(|inode| self.needs_eviction_links(inode))
+            {
+                links.insert(*ino, Vec::new());
+            }
+        }
+        if links.is_empty() {
+            return links;
+        }
+        for (parent, inode) in self.inodes.iter() {
+            let Some(dir) = &inode.dir else { continue };
+            for (name, ino) in &dir.children {
+                if let Some(names) = links.get_mut(ino) {
+                    names.push((*parent, name.clone()));
+                }
+            }
+        }
+        links
+    }
+
+    pub fn evict(&mut self, inos: &[u64], has_handle: impl Fn(u64) -> bool) -> usize {
+        let links = self.eviction_links(inos);
+        self.evict_batch(inos, &links, has_handle)
+    }
+
     /// Evicts `inos`, re-checking each one: the tree may have changed since
     /// `evict_candidates` ran under a separate lock.
-    pub fn evict(&mut self, inos: &[u64], has_handle: impl Fn(u64) -> bool) -> usize {
+    pub(crate) fn evict_batch(
+        &mut self,
+        inos: &[u64],
+        links: &EvictionLinks,
+        has_handle: impl Fn(u64) -> bool,
+    ) -> usize {
         let ttl = self.cache_ttl;
         let mut evicted = 0;
         for ino in inos {
@@ -902,10 +950,30 @@ impl DirTree {
             if !inode.can_evict(ttl) || has_handle(*ino) {
                 continue;
             }
-            let parent = inode.parent;
-            let name = inode.name.clone();
-            if let Some(dir) = self.inodes.get_mut(&parent) {
-                dir.remove_child(&name)
+            if self.needs_eviction_links(inode) {
+                let Some(names) = links.get(ino) else {
+                    continue;
+                };
+                // A rename can change the set of names without changing its
+                // size. Defer the entire inode if the snapshot is stale.
+                if names.len() as u64 != inode.ref_ctr
+                    || names
+                        .iter()
+                        .any(|(parent, name)| self.get_ino(*parent, Some(name)) != Some(*ino))
+                {
+                    continue;
+                }
+                for (parent, name) in names {
+                    if let Some(dir) = self.inodes.get_mut(parent) {
+                        dir.remove_child(name);
+                    }
+                }
+            } else if inode.ref_ctr == 1 {
+                let parent = inode.parent;
+                let name = inode.name.clone();
+                if let Some(dir) = self.inodes.get_mut(&parent) {
+                    dir.remove_child(&name);
+                }
             }
             self.remove_inode(*ino);
             evicted += 1;
@@ -1734,6 +1802,89 @@ mod test {
             t0.get_inode(fx, None::<&str>).is_none(),
             "cache_ttl=0 still evicts when last_access + ttl <= now"
         );
+    }
+
+    #[test]
+    fn eviction_removes_both_names_after_a_remote_move() {
+        let mut tree = DirTree::default();
+        for name in ["src", "moved"] {
+            let mut status = file_st(name, 101);
+            status.nlink = 1;
+            tree.lookup(FUSE_ROOT_ID, name, status, true).unwrap();
+        }
+        tree.forget(101, 2).unwrap();
+        tree.get_inode_mut(101, None).unwrap().last_access = 0;
+        assert_eq!(tree.evict(&[101], |_| false), 1);
+
+        let fresh = file_st("src", 102);
+        let preview = tree
+            .preview_lookup_status(FUSE_ROOT_ID, "src", &fresh)
+            .unwrap();
+        assert_eq!(preview.id, 102);
+        assert_eq!(tree.get_ino(FUSE_ROOT_ID, Some("src")), None);
+        assert_eq!(tree.get_ino(FUSE_ROOT_ID, Some("moved")), None);
+        let inode = tree.lookup(FUSE_ROOT_ID, "src", fresh, true).unwrap();
+        assert_eq!(inode.ino, 102);
+    }
+
+    #[test]
+    fn eviction_removes_the_remaining_name_after_unlinking_the_canonical_one() {
+        let mut tree = DirTree::default();
+        for name in ["src", "moved"] {
+            let mut status = file_st(name, 101);
+            status.nlink = 1;
+            tree.lookup(FUSE_ROOT_ID, name, status, false).unwrap();
+        }
+        tree.unlink(FUSE_ROOT_ID, "moved", false).unwrap();
+        tree.lookup(FUSE_ROOT_ID, "moved", file_st("moved", 102), true)
+            .unwrap();
+        tree.get_inode_mut(101, None).unwrap().last_access = 0;
+
+        assert_eq!(tree.evict(&[101], |_| false), 1);
+        assert_eq!(tree.get_ino(FUSE_ROOT_ID, Some("src")), None);
+        assert_eq!(tree.get_ino(FUSE_ROOT_ID, Some("moved")), Some(102));
+    }
+
+    #[test]
+    fn eviction_removes_hard_links_across_directories() {
+        let mut tree = DirTree::default();
+        tree.lookup(FUSE_ROOT_ID, "d", dir_st("d", 100), true)
+            .unwrap();
+        tree.lookup(FUSE_ROOT_ID, "a", file_st("a", 101), true)
+            .unwrap();
+        let mut linked = file_st("b", 101);
+        linked.nlink = 2;
+        tree.link(101, 100, "b", linked).unwrap();
+        tree.lookup(100, "keep", file_st("keep", 102), true)
+            .unwrap();
+        tree.forget(101, 2).unwrap();
+        tree.get_inode_mut(101, None).unwrap().last_access = 0;
+        evict_all(&mut tree, |_| false);
+
+        assert_eq!(tree.get_ino(FUSE_ROOT_ID, Some("a")), None);
+        assert_eq!(tree.get_ino(100, Some("b")), None);
+        assert_eq!(tree.get_ino(100, Some("keep")), Some(102));
+        assert!(tree.list_status(100).is_ok());
+    }
+
+    #[test]
+    fn eviction_defers_a_renamed_link_without_removing_its_replacement() {
+        let mut tree = DirTree::default();
+        for name in ["a", "b"] {
+            tree.lookup(FUSE_ROOT_ID, name, file_st(name, 101), false)
+                .unwrap();
+        }
+        tree.get_inode_mut(101, None).unwrap().last_access = 0;
+        let links = tree.eviction_links(&[101]);
+        tree.rename(FUSE_ROOT_ID, "a", FUSE_ROOT_ID, "c").unwrap();
+        tree.lookup(FUSE_ROOT_ID, "a", file_st("a", 102), true)
+            .unwrap();
+
+        assert_eq!(tree.evict_batch(&[101], &links, |_| false), 0);
+        assert_eq!(tree.get_ino(FUSE_ROOT_ID, Some("b")), Some(101));
+        assert_eq!(tree.get_ino(FUSE_ROOT_ID, Some("c")), Some(101));
+        assert_eq!(tree.evict(&[101], |_| false), 1);
+        assert_eq!(tree.get_ino(FUSE_ROOT_ID, Some("a")), Some(102));
     }
 
     /// `evict` runs under a different lock hold than `evict_candidates`, so it
