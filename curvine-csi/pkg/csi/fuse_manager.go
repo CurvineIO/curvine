@@ -463,7 +463,10 @@ func (fm *FuseManager) launchFuseProcess(ctx context.Context, req fuseSpawnReque
 	})
 	args := []string{fuseBinaryPath}
 	if debugEnabled := os.Getenv("FUSE_DEBUG_ENABLED"); debugEnabled == "true" || debugEnabled == "1" {
-		args = append(args, "-d")
+		// BuildFuseExecArgs already emits --debug when the volume enables it.
+		if req.FuseParams["debug"] != "true" {
+			args = append(args, "-d")
+		}
 		klog.Infof("FUSE debug mode enabled for %s", req.MountKey)
 	}
 	args = append(args, fuseArgv...)

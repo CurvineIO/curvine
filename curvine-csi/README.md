@@ -221,7 +221,11 @@ What to edit before you apply, if your cluster differs:
 
 ## Configuration
 
-Volumes are configured through StorageClass `parameters` for dynamic provisioning and PersistentVolume `volumeAttributes` for static provisioning. The driver handles `master-addrs`, `fs-path` and `path-type` itself, a static PV also takes `curvine-path`, and both reject `mnt-path`. Any other key is passed to `curvine-fuse` as `--key value`, for example FUSE flags such as `io-threads` or client overrides such as `client.block-size`. The comments at the top of [`examples/storage-class.yaml`](examples/storage-class.yaml) and [`examples/pv-curvine.yaml`](examples/pv-curvine.yaml) explain the rules, and the [CSI driver guide](https://curvineio.github.io/docs/User-Manuals/K8S-CSI-Driver/) covers the rest.
+Set volume options in StorageClass `parameters` for dynamic provisioning or PersistentVolume `volumeAttributes` for static provisioning. The driver handles `master-addrs`, `fs-path` and `path-type` directly. Static volumes also take `curvine-path`. Both modes reject `mnt-path`.
+
+The driver passes most other options to `curvine-fuse` as `--key value`, including `io-threads` and `client.block-size`. The `debug` and `readonly` switches accept only `"true"` and `"false"`. For example, `readonly: "true"` passes `--readonly` without a value. Setting either option to `"false"` omits the switch and preserves the cluster configuration. In embedded mode, `FUSE_DEBUG_ENABLED=true` or `1` also enables debugging, even when the volume omits `debug` or sets it to `"false"`.
+
+The comments at the top of [`examples/storage-class.yaml`](examples/storage-class.yaml) and [`examples/pv-curvine.yaml`](examples/pv-curvine.yaml) explain the rules, and the [CSI driver guide](https://curvineio.github.io/docs/User-Manuals/K8S-CSI-Driver/) covers the rest.
 
 ## Known limitations
 
