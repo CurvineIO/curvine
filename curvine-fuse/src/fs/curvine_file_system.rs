@@ -533,6 +533,7 @@ impl CurvineFileSystem {
 
         {
             let mut dir = self.state.dir_write();
+            let before = dir.inode_lens();
 
             // Phase 1: preflight the whole batch without mutating the dcache.
             // A later entry may be stale (concurrent unlink); committing earlier
@@ -550,6 +551,7 @@ impl CurvineFileSystem {
             // Phase 2: commit. Any failure here is still propagated, but the
             // expected failure modes were already rejected by the preflight.
             for entry in pending.iter_mut().filter(|e| e.is_child) {
+                let prev = dir.get_ino(header.nodeid, Some(&entry.status.name));
                 let inode = dir.lookup(
                     header.nodeid,
                     &entry.status.name,
@@ -557,7 +559,11 @@ impl CurvineFileSystem {
                     plus,
                 )?;
                 entry.attr.ino = inode.ino;
+                self.state.reclaim_replaced(&mut dir, prev, entry.attr.ino);
             }
+            let after = dir.inode_lens();
+            drop(dir);
+            NodeState::sync_inode_gauges(before, after);
         }
 
         for entry in pending {
