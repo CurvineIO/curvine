@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::env;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -215,7 +216,13 @@ where
                         )
                     })),
             );
-        axum::serve(listener, app).await?;
+        // Handlers that record who asked (an irreversible admin request) read
+        // the peer address through `ConnectInfo`.
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await?;
         Ok(())
     }
 

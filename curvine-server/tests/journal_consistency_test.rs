@@ -25,6 +25,7 @@
 
 use curvine_config::ClusterConf;
 use curvine_core_error::CommonResult;
+use curvine_model::{MountOptions, UfsReplayOp, WriteType};
 use curvine_raft::conf::JournalConfExt;
 use curvine_raft::proto::raft::AppliedIndex;
 use curvine_raft::raft::storage::{AppStorage, ApplyMsg, LogStorage, PeerStorage, RocksLogStorage};
@@ -34,10 +35,10 @@ use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
 use curvine_server::master::journal::{JournalBatch, JournalEntry, JournalLoader, JournalSystem};
 use curvine_server::master::Master;
 use raft::eraftpb::{ConfState, Entry};
-use raft::Storage;
+use raft::{StateRole, Storage};
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Master file counts live in a process-global metrics registry that every
 /// `JournalSystem` resets. Serialize the cases that build more than one master.
@@ -434,5 +435,177 @@ fn compacted_journal_without_snapshot_fails_closed() -> CommonResult<()> {
     );
 
     js.shutdown();
+    Ok(())
+}
+
+/// A skip the replayer consumed is not a leader-local decision: the watermark
+/// it moved is journaled, so a master that restarts (or takes over) over the
+/// same journal starts after the entry and never attempts it.
+///
+/// The skipped entry is the last one that owes the UFS anything, so its own
+/// marker is the only durable record of the skip: no later replayed entry
+/// journals a watermark that would cover it. After the restart the UFS is
+/// changed so that the entry would succeed, which turns "it was not retried"
+/// into something the UFS shows.
+#[test]
+fn consumed_ufs_replay_skip_survives_a_restart() -> CommonResult<()> {
+    let _serial = serialize_metrics_sensitive_test();
+    Master::init_test_metrics();
+
+    let mut conf = test_conf("ufs-skip-durable");
+    conf.journal.retry_interval_secs = 1;
+    let ufs_dir = std::env::temp_dir().join(format!("curvine-ufs-skip-{}", Utils::rand_str(8)));
+    std::fs::create_dir_all(&ufs_dir)?;
+    // A regular file where the namespace has a directory: nothing can be
+    // created below it, so the mkdir of `/mnt/blocked/child` fails for good.
+    std::fs::write(ufs_dir.join("blocked"), b"not a directory")?;
+
+    // First incarnation: produce the committed journal.
+    let js = JournalSystem::from_conf(&conf)?;
+    let fs = js.fs();
+    fs.master_monitor.set_role_for_test(RoleState::Leader);
+    let mount_opts = MountOptions::builder()
+        .write_type(WriteType::FsMode)
+        .build();
+    js.mount_manager().mount(
+        None,
+        "/mnt",
+        &format!("file://{}/", ufs_dir.display()),
+        &mount_opts,
+    )?;
+    fs.mkdir("/mnt/ok", false)?;
+    fs.mkdir("/mnt/blocked", false)?;
+    fs.mkdir("/mnt/blocked/child", false)?;
+
+    let journal_entries: Vec<JournalEntry> = fs.fs_dir.read().take_entries();
+    // The mkdir of `/mnt/blocked/child` is the last entry: nothing replayed
+    // after it may journal a watermark that covers it. The skip answer below
+    // confirms which operation that index carries.
+    assert!(matches!(
+        journal_entries.last(),
+        Some(JournalEntry::Mkdir(_))
+    ));
+    let stuck_index = journal_entries.len() as u64;
+    let owing_entries = journal_entries
+        .iter()
+        .filter(|x| matches!(x, JournalEntry::Mkdir(_)))
+        .count();
+    let mut next_index = 1;
+    for journal in journal_entries {
+        js.append_committed_entry_for_test(ledger_entry(next_index, 1, journal)?)?;
+        next_index += 1;
+    }
+    drop(fs);
+    js.shutdown();
+
+    // Second incarnation: this master leads, its replayer gets stuck, the
+    // operator skips. Leading starts the replayer the journal system owns.
+    conf.format_master = false;
+    let js = reopen(&conf)?;
+    assert_eq!(install_snapshot(&conf, &js, vec![1])?, stuck_index);
+    let fs = js.fs();
+    AsyncRuntime::single().block_on(js.journal_loader().role_change(StateRole::Leader))?;
+
+    let mut skipped = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let status = fs.ufs_replay_status()?;
+        if status.pending == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "replay never drained: {status:?}"
+        );
+        if let Some(index) = status.failing.map(|x| x.index) {
+            if !skipped.contains(&index) {
+                // Unforced: the request names the entry the replayer is
+                // failing on, as an operator reading `status` would.
+                let result = fs.ufs_replay_skip(&[index], false, "test")?;
+                skipped.push(index);
+                if index == stuck_index {
+                    assert_eq!(
+                        result.entries[0].ops,
+                        vec![UfsReplayOp {
+                            kind: "mkdir".to_string(),
+                            path: "/mnt/blocked/child".to_string(),
+                            dst: None,
+                        }],
+                        "the skip must say what it gives up"
+                    );
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        skipped.last(),
+        Some(&stuck_index),
+        "the fixture entry must have been stuck, or the test proves nothing"
+    );
+    assert!(ufs_dir.join("ok").is_dir(), "replay before the stuck entry");
+    assert!(ufs_dir.join("blocked").is_file());
+
+    // Whatever the replayer handed to the journal writer is what raft would
+    // have committed; a testing-mode writer keeps it for the test to commit.
+    // The replayer queues a watermark right after it moves past an entry, one
+    // per entry that owed a UFS effect, so give the last one a moment. The
+    // verdict is not taken here: it is what the next incarnation reads back.
+    let mut markers: Vec<JournalEntry> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while markers.len() < owing_entries && Instant::now() < deadline {
+        markers.extend(fs.fs_dir.read().take_entries());
+        thread::sleep(Duration::from_millis(20));
+    }
+    let described = format!("{markers:?}");
+    for marker in markers {
+        js.append_committed_entry_for_test(ledger_entry(next_index, 1, marker)?)?;
+        next_index += 1;
+    }
+    drop(fs);
+    js.shutdown();
+
+    // The cause of the failure goes away: a master that still owed the entry
+    // would now create `blocked/child` on its next attempt.
+    std::fs::remove_file(ufs_dir.join("blocked"))?;
+
+    // Third incarnation: a restart, or another master taking over, sees only
+    // the journal.
+    let js = reopen(&conf)?;
+    assert_eq!(install_snapshot(&conf, &js, vec![1])?, next_index - 1);
+    let loader = js.journal_loader();
+    let state = loader.get_fsm_state();
+    assert!(
+        state.ufs_applied.index >= stuck_index,
+        "the skip of entry {} was not journaled: ufs_applied restarted at {}, journaled \
+         markers: {}",
+        stuck_index,
+        state.ufs_applied.index,
+        described
+    );
+
+    AsyncRuntime::single().block_on(loader.role_change(StateRole::Leader))?;
+    let fs = js.fs();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let status = fs.ufs_replay_status()?;
+        if status.pending == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline && status.failing.is_none(),
+            "nothing may be stuck after the restart: {status:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !ufs_dir.join("blocked").exists(),
+        "the skipped entry was replayed after the restart"
+    );
+    drop(fs);
+
+    drop(loader);
+    js.shutdown();
+    let _ = std::fs::remove_dir_all(&ufs_dir);
     Ok(())
 }

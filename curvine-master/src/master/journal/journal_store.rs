@@ -50,6 +50,21 @@ impl JournalStore {
             },
         }
     }
+
+    /// Synchronous variant of [`Self::entry_at`] for callers on threads that
+    /// cannot await (the operator skip RPC describes the entries it registers).
+    pub(crate) fn entry_at_sync(&self, index: u64) -> CommonResult<Option<Entry>> {
+        match self {
+            JournalStore::RaftRs(store) => match store.scan_entries(index, index + 1) {
+                Ok(mut entries) => Ok(entries.pop().filter(|entry| entry.index == index)),
+                Err(e) => err_box!("cannot scan journal entry {}: {}", index, e),
+            },
+            JournalStore::OpenRaft(store) => match store.entry_at_retained_sync(index) {
+                Ok(entry) => Ok(entry.map(to_raft_entry)),
+                Err(e) => err_box!("cannot read journal entry {}: {}", index, e),
+            },
+        }
+    }
 }
 
 /// An openraft entry as the raft-rs entry the replay path reads.

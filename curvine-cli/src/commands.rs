@@ -67,6 +67,10 @@ pub enum Commands {
     #[command(name = "snapshot")]
     Snapshot(SnapshotCommand),
 
+    /// Inspect the master's UFS replay, or make it skip a stuck journal entry
+    #[command(name = "ufs-replay")]
+    UfsReplay(UfsReplayCommand),
+
     /// Convert master metadata written by a pre-codec build
     #[command(name = "meta-upgrade")]
     MetaUpgrade(MetaUpgradeCommand),

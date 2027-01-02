@@ -54,6 +54,12 @@ impl JournalApplier {
         })
     }
 
+    /// Shared handle on the watermarks, for the UFS replay control that reads
+    /// them and compares its skip registrations against them.
+    pub(crate) fn fsm_state_handle(&self) -> Arc<Mutex<FsmState>> {
+        self.fsm_state.clone()
+    }
+
     fn fsm_state(&self) -> CommonResult<MutexGuard<'_, FsmState>> {
         match self.fsm_state.lock() {
             Ok(state) => Ok(state),
