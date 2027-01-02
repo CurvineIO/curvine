@@ -32,10 +32,11 @@ use curvine_openraft::openraft_core::OptionalSend;
 use curvine_openraft::rpc::RaftClientFactory;
 use curvine_openraft::state_machine::SnapshotBuilder;
 use curvine_openraft::{
-    Config, Entry, IoResult, LabError, LabResponse, LabResult, LogId, RaftNode, SnapshotData,
-    SnapshotFileList, StoredSnapshot,
+    Config, Entry, IoResult, LabError, LabResponse, LabResult, LogId, RaftNode, RaftUtils,
+    SnapshotData, SnapshotFileList, StoredSnapshot,
 };
 use curvine_raft::proto::raft::{AppliedIndex, FsmState};
+use curvine_runtime::common::FileUtils;
 use futures::StreamExt;
 use log::{debug, error, info, warn};
 use tokio::task::spawn_blocking;
@@ -842,6 +843,31 @@ impl curvine_openraft::snapshot::SnapshotReportHandler for JournalStateMachine {
         self.request_snapshot();
         Ok(true)
     }
+
+    async fn remove_unselected_staging_dir(&mut self, dir: &str) {
+        match self.log_storage.read_snapshot().await {
+            Ok(Some(current)) if RaftUtils::same_directory(current.data_dir(), dir) => return,
+            Ok(_) => {}
+            Err(e) => {
+                warn!("keeping unselected snapshot checkpoint {}: {}", dir, e);
+                return;
+            }
+        }
+        let root = self.core.applier.checkpoint_dir();
+        let dir = match RaftUtils::confined_dir(&root, dir) {
+            Ok(dir) => dir,
+            Err(e) => {
+                warn!("refusing to remove snapshot checkpoint {}: {}", dir, e);
+                return;
+            }
+        };
+        let _ = spawn_blocking(move || {
+            if let Err(e) = FileUtils::delete_path(&dir, true) {
+                warn!("failed to remove snapshot checkpoint {}: {}", dir, e);
+            }
+        })
+        .await;
+    }
 }
 
 impl RaftStateMachine<Config> for JournalStateMachine {
@@ -1545,11 +1571,66 @@ mod tests {
         };
         assert!(!env.sm.handle_report_snapshot(stale).await.unwrap());
 
+        // A rejected report hands its staging directory to the state machine,
+        // which removes it unless it is the selected snapshot.
+        env.sm.remove_unselected_staging_dir(&stale_dir).await;
+
         let current = env.sm.log_storage.read_snapshot().await.unwrap().unwrap();
         assert_eq!(current.index(), 2);
         assert_eq!(current.data.node_id, 2);
         assert_eq!(current.data_dir(), newer_dir);
-        assert!(std::path::Path::new(&stale_dir).exists());
+        assert!(
+            !std::path::Path::new(&stale_dir).exists(),
+            "an unselected rejected checkpoint {} must be removed",
+            stale_dir
+        );
+
+        env.sm.remove_unselected_staging_dir(&newer_dir).await;
+        assert!(
+            std::path::Path::new(&newer_dir).exists(),
+            "the selected snapshot checkpoint {} must be kept",
+            newer_dir
+        );
+
+        env.shutdown();
+    }
+
+    #[tokio::test]
+    async fn rejected_report_cleanup_removes_only_confined_unselected_checkpoints() {
+        let mut env = Env::new_with("report-cleanup", false, 42, |conf| {
+            conf.leader_create_snapshot = Some(true);
+        });
+
+        let downloaded = env.sm.core.applier.create_checkpoint(1).unwrap();
+        let reported = StoredSnapshot {
+            meta: SnapshotMetaOf::<Config> {
+                last_log_id: Some(log_id(1)),
+                last_membership: env.sm.membership.clone(),
+            },
+            data: SnapshotData {
+                node_id: 2,
+                files_data: SnapshotFileList::scan(&downloaded).unwrap(),
+                ufs_applied: None,
+                op_id: 11,
+            },
+        };
+        assert!(!env.sm.handle_report_snapshot(reported).await.unwrap());
+        env.sm.remove_unselected_staging_dir(&downloaded).await;
+        assert!(
+            !Path::new(&downloaded).exists(),
+            "the staging checkpoint {} of a leader-rejected report must be removed",
+            downloaded
+        );
+
+        let outside = env.root.join("outside-checkpoint");
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside = outside.to_str().unwrap().to_string();
+        env.sm.remove_unselected_staging_dir(&outside).await;
+        assert!(
+            Path::new(&outside).exists(),
+            "a directory outside the checkpoint root must not be removed: {}",
+            outside
+        );
 
         env.shutdown();
     }

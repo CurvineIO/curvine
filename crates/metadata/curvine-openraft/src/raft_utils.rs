@@ -48,6 +48,16 @@ impl RaftUtils {
         Ok(dir.display().to_string())
     }
 
+    /// Whether two paths name the same directory, resolving them when possible.
+    pub fn same_directory(a: &str, b: &str) -> bool {
+        let resolve = |path: &str| {
+            std::fs::canonicalize(path)
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|_| path.to_string())
+        };
+        resolve(a) == resolve(b)
+    }
+
     pub fn snapshot_file_path(dir: &str, path: &str) -> LabResult<String> {
         let relative = Path::new(path);
         if relative.as_os_str().is_empty()

@@ -18,13 +18,21 @@ use curvine_runtime::common::Utils;
 use log::info;
 
 use crate::rpc::RaftClientFactory;
-use crate::snapshot::DownloadJob;
+use crate::snapshot::{DownloadJob, StagingCleanup, StagingDir};
 use crate::types::SnapshotData;
 use crate::{LabError, LabResult, RaftUtils};
 
 pub enum SnapshotFetcher {
     Local(u64, SnapshotData),
     Remote(u64, SnapshotData, DownloadJob),
+}
+
+/// Snapshot data ready to install, plus ownership of the staging directory a
+/// remote source was downloaded into.
+#[derive(Debug)]
+pub struct FetchedSnapshot {
+    pub data: SnapshotData,
+    pub staging: Option<StagingDir>,
 }
 
 impl SnapshotFetcher {
@@ -34,6 +42,7 @@ impl SnapshotFetcher {
         factory: RaftClientFactory,
         mut data: SnapshotData,
         checkpoint_root: &str,
+        cleanup: StagingCleanup,
     ) -> LabResult<Self> {
         if data.node_id == node_id {
             // A peer can claim this node as the owner, so only reuse a local
@@ -58,13 +67,21 @@ impl SnapshotFetcher {
         let chunk_size = conf.snapshot_read_chunk_size;
         let parallel = conf.snapshot_download_parallel;
         let files = data.files_data.clone();
-        let job = DownloadJob::new(data.node_id, dir, files, chunk_size, parallel, factory);
+        let job = DownloadJob::new(
+            data.node_id,
+            dir,
+            files,
+            chunk_size,
+            parallel,
+            factory,
+            cleanup,
+        );
         Ok(Self::Remote(node_id, data, job))
     }
 
     /// Returns the snapshot data; for a remote source its files now live in a
-    /// local staging directory.
-    pub async fn fetch(self) -> LabResult<SnapshotData> {
+    /// local staging directory whose ownership is returned with the data.
+    pub async fn fetch(self) -> LabResult<FetchedSnapshot> {
         let (node_id, source, mut data, job) = match self {
             Self::Local(node_id, data) => (node_id, data.node_id, data, None),
             Self::Remote(node_id, data, job) => (node_id, data.node_id, data, Some(job)),
@@ -85,11 +102,15 @@ impl SnapshotFetcher {
             Some(mut job) => match job.run().await {
                 Ok(()) => {
                     data.files_data.dir = job.dir().to_string();
-                    Ok(data)
+                    let staging = job.take_staging();
+                    Ok(FetchedSnapshot { data, staging })
                 }
                 Err(e) => Err(e),
             },
-            None => Ok(data),
+            None => Ok(FetchedSnapshot {
+                data,
+                staging: None,
+            }),
         };
 
         crate::fault_point! {
@@ -116,7 +137,7 @@ mod tests {
     use curvine_runtime::runtime::Runtime;
 
     use crate::rpc::RaftClientFactory;
-    use crate::snapshot::SnapshotFetcher;
+    use crate::snapshot::{SnapshotFetcher, StagingCleanup};
     use crate::{LabGroup, LabNode, SnapshotData, SnapshotFileList};
 
     const NODE_ID: u64 = 1;
@@ -155,7 +176,15 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            SnapshotFetcher::new(NODE_ID, &conf, factory(&conf), accepted, &root).is_ok(),
+            SnapshotFetcher::new(
+                NODE_ID,
+                &conf,
+                factory(&conf),
+                accepted,
+                &root,
+                StagingCleanup::new()
+            )
+            .is_ok(),
             "a readable checkpoint must be accepted"
         );
 
@@ -168,7 +197,14 @@ mod tests {
             },
             ..Default::default()
         };
-        let Err(err) = SnapshotFetcher::new(NODE_ID, &conf, factory(&conf), forged, &root) else {
+        let Err(err) = SnapshotFetcher::new(
+            NODE_ID,
+            &conf,
+            factory(&conf),
+            forged,
+            &root,
+            StagingCleanup::new(),
+        ) else {
             panic!("a missing checkpoint directory must be refused");
         };
         assert!(
@@ -196,7 +232,14 @@ mod tests {
             files_data: SnapshotFileList::scan(&outside).unwrap(),
             ..Default::default()
         };
-        let Err(err) = SnapshotFetcher::new(NODE_ID, &conf, factory(&conf), forged, &root) else {
+        let Err(err) = SnapshotFetcher::new(
+            NODE_ID,
+            &conf,
+            factory(&conf),
+            forged,
+            &root,
+            StagingCleanup::new(),
+        ) else {
             panic!("a checkpoint outside the root must be refused");
         };
         assert!(
@@ -215,7 +258,14 @@ mod tests {
             },
             ..Default::default()
         };
-        let Err(err) = SnapshotFetcher::new(NODE_ID, &conf, factory(&conf), forged, &root) else {
+        let Err(err) = SnapshotFetcher::new(
+            NODE_ID,
+            &conf,
+            factory(&conf),
+            forged,
+            &root,
+            StagingCleanup::new(),
+        ) else {
             panic!("an empty snapshot manifest must be refused");
         };
         assert!(

@@ -1431,6 +1431,11 @@ impl InodeStore {
         Ok(())
     }
 
+    /// Root directory holding this store's checkpoints.
+    pub fn checkpoint_dir(&self) -> String {
+        self.store.db.conf().checkpoint_dir.clone()
+    }
+
     pub fn restore<T: AsRef<str>>(&mut self, path: T) -> CommonResult<()> {
         self.reopen(Some(path.as_ref()))?;
         // A completed restore supersedes any interrupted reset.

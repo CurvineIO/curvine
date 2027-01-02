@@ -560,6 +560,10 @@ async fn snapshot_save_failure_after_metadata_write_keeps_the_selected_staging_d
     let before = checkpoint_entry_count(&checkpoint_root);
 
     let rule = FaultRuleBuilder::named("openraft.storage.after_save_snapshot")
+        .matches("node", leader_id as i64)
+        .unwrap()
+        .matches("snapshot_id", newer.index() as i64)
+        .unwrap()
         .times(1)
         .unwrap()
         .return_error("snapshot metadata saved before the report failed")

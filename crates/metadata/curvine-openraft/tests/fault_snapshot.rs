@@ -24,7 +24,7 @@ use std::path::Path;
 
 use curvine_openraft::log::{LogStorage, RocksLogStorage};
 use curvine_openraft::rpc::RaftClientFactory;
-use curvine_openraft::snapshot::SnapshotFetcher;
+use curvine_openraft::snapshot::{SnapshotFetcher, StagingCleanup};
 use curvine_openraft::state_machine::{KVStateMachine, KvCommand};
 use curvine_openraft::{
     Config, Entry, LabGroup, LabNode, LabResponse, LogId, RaftNode, SnapshotData, SnapshotFileList,
@@ -258,12 +258,19 @@ async fn truncate_and_fetch_fault_points_fire_and_recover() {
     )
     .unwrap()
     .with_source_node_id(1);
-    let fetched = SnapshotFetcher::new(1, &conf, factory.clone(), data.clone(), &checkpoint_root)
-        .unwrap()
-        .fetch()
-        .await
-        .unwrap();
-    assert_eq!(fetched, data);
+    let fetched = SnapshotFetcher::new(
+        1,
+        &conf,
+        factory.clone(),
+        data.clone(),
+        &checkpoint_root,
+        StagingCleanup::new(),
+    )
+    .unwrap()
+    .fetch()
+    .await
+    .unwrap();
+    assert_eq!(fetched.data, data);
     wait_executed(
         &faults,
         "record-openraft.snapshot.install.before_fetch",
@@ -284,11 +291,18 @@ async fn truncate_and_fetch_fault_points_fire_and_recover() {
         .return_error("injected fetch failure")
         .unwrap();
     faults.configure("fail-before-fetch", rule).unwrap();
-    let err = SnapshotFetcher::new(1, &conf, factory, data, &checkpoint_root)
-        .unwrap()
-        .fetch()
-        .await
-        .unwrap_err();
+    let err = SnapshotFetcher::new(
+        1,
+        &conf,
+        factory,
+        data,
+        &checkpoint_root,
+        StagingCleanup::new(),
+    )
+    .unwrap()
+    .fetch()
+    .await
+    .unwrap_err();
     assert!(
         err.to_string().contains("injected fetch failure"),
         "unexpected error: {err}"

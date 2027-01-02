@@ -12,24 +12,38 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::io;
 use std::ops::Deref;
-use std::sync::Arc;
-use std::time::Duration;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use bytes::BytesMut;
 use curvine_config::{JournalConf, RaftPeer};
-use curvine_net::net::NetUtils;
+use curvine_net::net::{ConnState, NetUtils};
+use curvine_openraft::codec::{LabCodec, ReportSnapshotRequest};
 use curvine_openraft::log::{LogStorage, RocksLogStorage};
-use curvine_openraft::rpc::{RaftClientFactory, RaftServer};
-use curvine_openraft::state_machine::{KVStateMachine, KvCommand};
-use curvine_openraft::{LabError, LabGroup, LabNode, LabResponse, RaftNode, StoredSnapshot};
+use curvine_openraft::rpc::{RaftClientFactory, RaftCode, RaftServer};
+use curvine_openraft::snapshot::{SnapshotDownloadHandler, SnapshotReportHandler};
+use curvine_openraft::state_machine::{self, KVStateMachine, KvCommand};
+use curvine_openraft::{
+    Config, IoResult, LabError, LabGroup, LabNode, LabResponse, LabResult, LogId, RaftNode,
+    SnapshotData, SnapshotFileList, StoredSnapshot,
+};
 use curvine_rocksdb::{DBConf, DBEngine};
-use curvine_rpc::handler::LimitConf;
-use curvine_rpc::server::ServerStateListener;
+use curvine_rpc::handler::{HandlerService, LimitConf, MessageHandler};
+use curvine_rpc::message::{Builder, Message, PROTOCOL_USIZE};
+use curvine_rpc::server::{RpcServer, ServerConf, ServerStateListener};
 use curvine_runtime::common::{FastHashMap, FileUtils, Utils};
 use curvine_runtime::runtime::Runtime;
-use openraft_core::storage::RaftLogStorage;
+use openraft_core::storage::{EntryResponder, RaftLogStorage, RaftStateMachine};
+use openraft_core::type_config::alias::{
+    LeaderIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf,
+};
 use openraft_core::type_config::async_runtime::WatchReceiver;
-use openraft_core::ReadPolicy;
+use openraft_core::vote::RaftLeaderId;
+use openraft_core::{OptionalSend, ReadPolicy};
+use tokio::io::AsyncWriteExt;
 
 type RawTestNode = RaftNode<RocksLogStorage, KVStateMachine>;
 
@@ -604,4 +618,278 @@ async fn three_nodes_elect_one_leader_and_replicate_writes() {
     for node in nodes {
         node.shutdown().await;
     }
+}
+
+/// Holds a snapshot report inside the state machine until the test opens the
+/// gate, so the report RPC can be cancelled while the operation is pending.
+struct GatedStateMachine {
+    inner: KVStateMachine,
+    report_entered: Arc<tokio::sync::Semaphore>,
+    report_release: Arc<tokio::sync::Semaphore>,
+}
+
+impl SnapshotReportHandler for GatedStateMachine {
+    async fn handle_report_snapshot(&mut self, snapshot: StoredSnapshot) -> LabResult<bool> {
+        self.report_entered.add_permits(1);
+        self.report_release
+            .acquire()
+            .await
+            .expect("report release gate closed")
+            .forget();
+        self.inner.handle_report_snapshot(snapshot).await
+    }
+
+    async fn remove_unselected_staging_dir(&mut self, dir: &str) {
+        self.inner.remove_unselected_staging_dir(dir).await;
+    }
+}
+
+impl RaftStateMachine<Config> for GatedStateMachine {
+    type SnapshotData = SnapshotData;
+    type SnapshotBuilder = state_machine::SnapshotBuilder;
+
+    async fn applied_state(
+        &mut self,
+    ) -> Result<(Option<LogId>, StoredMembershipOf<Config>), io::Error> {
+        self.inner.applied_state().await
+    }
+
+    async fn apply<Strm>(&mut self, entries: Strm) -> Result<(), io::Error>
+    where
+        Strm: futures::Stream<Item = Result<EntryResponder<Config>, io::Error>>
+            + Unpin
+            + OptionalSend,
+    {
+        self.inner.apply(entries).await
+    }
+
+    async fn try_create_snapshot_builder(
+        &mut self,
+        force: bool,
+    ) -> Option<state_machine::SnapshotBuilder> {
+        self.inner.try_create_snapshot_builder(force).await
+    }
+
+    async fn get_snapshot_builder(&mut self) -> state_machine::SnapshotBuilder {
+        self.inner.get_snapshot_builder().await
+    }
+
+    async fn install_snapshot(
+        &mut self,
+        meta: &SnapshotMetaOf<Config>,
+        snapshot: SnapshotData,
+    ) -> IoResult<()> {
+        self.inner.install_snapshot(meta, snapshot).await
+    }
+
+    async fn get_current_snapshot(&mut self) -> IoResult<Option<SnapshotOf<Config, SnapshotData>>> {
+        self.inner.get_current_snapshot().await
+    }
+}
+
+struct ReportDownloadService {
+    chunk_size: usize,
+    checkpoint_root: String,
+}
+
+struct ReportDownloadHandler {
+    inner: Mutex<SnapshotDownloadHandler>,
+}
+
+impl HandlerService for ReportDownloadService {
+    type Item = ReportDownloadHandler;
+
+    fn get_message_handler(&self, _: Option<ConnState>) -> Self::Item {
+        ReportDownloadHandler {
+            inner: Mutex::new(SnapshotDownloadHandler::new(
+                self.chunk_size,
+                self.checkpoint_root.clone(),
+            )),
+        }
+    }
+}
+
+impl MessageHandler for ReportDownloadHandler {
+    type Error = LabError;
+
+    fn handle(&self, msg: &Message) -> LabResult<Message> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .handle(msg)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn broken_report_connection_after_download_removes_rejected_staging() {
+    let dir = Utils::test_sub_dir(format!("openraft-report-cancel-{}", Utils::rand_id()));
+    let raft_port = NetUtils::hold_available_port();
+    let download_port = NetUtils::hold_available_port();
+    let raft_peer = RaftPeer::new(1, "127.0.0.1", raft_port);
+    let conf = Arc::new(JournalConf {
+        hostname: "127.0.0.1".to_string(),
+        rpc_port: raft_port,
+        journal_addrs: vec![raft_peer],
+        journal_dir: format!("{dir}/journal"),
+        openraft_election_timeout_min_ms: 1_000,
+        openraft_election_timeout_max_ms: 2_000,
+        openraft_heartbeat_interval_ms: 250,
+        openraft_heartbeat_min_interval_ms: 500,
+        openraft_max_in_snapshot_log_to_keep: 0,
+        openraft_purge_batch_size: 1,
+        snapshot_read_chunk_size: 1024,
+        snapshot_download_parallel: 2,
+        ..Default::default()
+    });
+    let checkpoint_root = conf.db_conf().checkpoint_dir;
+
+    let rt = Arc::new(Runtime::new("openraft-report-cancel", 2, 4));
+    let mut group_nodes = FastHashMap::new();
+    group_nodes.insert(1, LabNode::new("127.0.0.1", raft_port as u32));
+    group_nodes.insert(2, LabNode::new("127.0.0.1", download_port as u32));
+    let factory = RaftClientFactory::new(rt, conf.as_ref(), LabGroup::new(group_nodes)).unwrap();
+
+    let log_storage = RocksLogStorage::new(conf.db_conf(), true)
+        .unwrap()
+        .with_node_id(1);
+    FileUtils::create_dir(&checkpoint_root, true).unwrap();
+    let kv_dir = Utils::test_sub_dir(format!("openraft-report-cancel-kv-{}", Utils::rand_id()));
+    let mut kv_conf = DBConf::new(kv_dir.as_str());
+    kv_conf.checkpoint_dir = checkpoint_root.clone();
+    let db = DBEngine::new(kv_conf, true).unwrap();
+
+    let report_entered = Arc::new(tokio::sync::Semaphore::new(0));
+    let report_release = Arc::new(tokio::sync::Semaphore::new(0));
+    let sm = GatedStateMachine {
+        inner: KVStateMachine::new(db, log_storage.clone(), 1),
+        report_entered: report_entered.clone(),
+        report_release: report_release.clone(),
+    };
+    let node = RaftNode::build(conf.clone(), log_storage, sm, factory.clone())
+        .await
+        .unwrap();
+    let limit = LimitConf::new(64, 1024);
+    let (mut listener, stop) = RaftServer::new(
+        node.id(),
+        node.raft().clone(),
+        factory,
+        conf.clone(),
+        limit.clone(),
+        checkpoint_root.clone(),
+    )
+    .start_with_stop();
+    listener.wait_startup().await.unwrap();
+    node.start(TIMEOUT).await.unwrap();
+    node.wait_leader_ready(TIMEOUT).await.unwrap();
+
+    let download_root = Utils::test_sub_dir(format!("openraft-report-src-{}", Utils::rand_id()));
+    let source = format!("{download_root}/ck-source");
+    FileUtils::create_dir(&source, true).unwrap();
+    std::fs::write(Path::new(&source).join("CURRENT"), b"MANIFEST-000001\n").unwrap();
+    std::fs::write(Path::new(&source).join("000005.sst"), b"sst-payload").unwrap();
+    let files = SnapshotFileList::scan(&source).unwrap();
+
+    let mut download_conf = ServerConf::with_hostname("127.0.0.1", download_port);
+    download_conf.io_threads = 2;
+    download_conf.worker_threads = 4;
+    let download_server = RpcServer::new(
+        download_conf,
+        ReportDownloadService {
+            chunk_size: 1024,
+            checkpoint_root: download_root.clone(),
+        },
+    );
+    let download_stop = download_server.stop_handle();
+    let mut download_listener = RpcServer::run_server(download_server);
+    download_listener.wait_startup().await.unwrap();
+
+    let reported = StoredSnapshot {
+        meta: SnapshotMetaOf::<Config> {
+            last_log_id: Some(LogId::new(
+                <LeaderIdOf<Config> as RaftLeaderId>::new(1, 1),
+                1,
+            )),
+            last_membership: StoredMembershipOf::<Config>::default(),
+        },
+        data: SnapshotData {
+            node_id: 2,
+            files_data: files,
+            ufs_applied: None,
+            op_id: 0,
+        },
+    };
+
+    let entries = || -> std::collections::BTreeSet<std::ffi::OsString> {
+        std::fs::read_dir(&checkpoint_root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect()
+    };
+    let before = entries();
+
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", raft_port))
+        .await
+        .unwrap();
+    let header = ReportSnapshotRequest { snapshot: reported }
+        .encode()
+        .unwrap();
+    let request = Builder::new_rpc(RaftCode::ReportSnapshot)
+        .header(header)
+        .build();
+    let mut frame = BytesMut::new();
+    request.encode(&mut frame).unwrap();
+    stream.write_all(&frame).await.unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while entries() == before {
+        assert!(
+            Instant::now() < deadline,
+            "the leader never staged the reported snapshot under {}",
+            checkpoint_root
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::timeout(Duration::from_secs(10), report_entered.acquire())
+        .await
+        .expect("the report state machine operation must be entered")
+        .expect("report gate closed")
+        .forget();
+    assert_eq!(
+        limit.global_limit().available_permits(),
+        1023,
+        "the pending report RPC must hold its global permit"
+    );
+
+    // A malformed frame head fails the connection reader: the in-flight report
+    // future is dropped while the state machine operation is still pending.
+    let mut garbage = [0u8; PROTOCOL_USIZE];
+    garbage[4..8].copy_from_slice(&(-1i32).to_be_bytes());
+    stream.write_all(&garbage).await.unwrap();
+    let _ = stream.shutdown().await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while limit.global_limit().available_permits() != 1024 {
+        assert!(
+            Instant::now() < deadline,
+            "the broken report connection must cancel its pending RPC"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    report_release.add_permits(1);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while entries() != before {
+        assert!(
+            Instant::now() < deadline,
+            "the rejected staging directory survived the report connection error: {:?}",
+            entries()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    node.shutdown().await.unwrap();
+    stop.notify_one();
+    listener.wait_stop().await.unwrap();
+    download_stop.notify_one();
+    download_listener.wait_stop().await.unwrap();
+    let _ = FileUtils::delete_path(&download_root, true);
 }

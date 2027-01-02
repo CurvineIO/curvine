@@ -18,46 +18,15 @@ use std::sync::{Arc, Mutex};
 use curvine_core_error::err_box;
 use curvine_io::DataSlice;
 use curvine_runtime::common::{ByteUnit, FileUtils, TimeSpent};
-use log::{info, warn};
+use log::info;
 use tokio::sync::Semaphore;
 use tokio::task::{spawn_blocking, JoinSet};
 
 use crate::codec::SnapshotDownloadResponseProto;
 use crate::rpc::RaftClientFactory;
-use crate::snapshot::{FileWriter, SnapshotClient};
+use crate::snapshot::{FileWriter, SnapshotClient, StagingCleanup, StagingDir};
 use crate::types::{SnapshotFileInfo, SnapshotFileList};
 use crate::{LabError, LabResult, RaftUtils};
-
-/// Removes the staging directory unless the caller takes ownership of it after
-/// a successful download. A cancelled or dropped job therefore leaves no
-/// partial checkpoint behind.
-struct StagingGuard {
-    dir: Option<String>,
-}
-
-impl StagingGuard {
-    fn new(dir: String) -> Self {
-        Self { dir: Some(dir) }
-    }
-
-    fn disarm(&mut self) {
-        self.dir = None;
-    }
-}
-
-impl Drop for StagingGuard {
-    fn drop(&mut self) {
-        let Some(dir) = self.dir.take() else {
-            return;
-        };
-        if let Err(err) = FileUtils::delete_path(&dir, true) {
-            warn!(
-                "failed to clean up snapshot staging directory {}: {}",
-                dir, err
-            );
-        }
-    }
-}
 
 /// Downloads every file of one snapshot in parallel into `snapshot_dir`.
 ///
@@ -72,7 +41,7 @@ pub struct DownloadJob {
     snapshot_dir: String,
     files: SnapshotFileList,
     factory: RaftClientFactory,
-    staging: StagingGuard,
+    staging: Option<StagingDir>,
 }
 
 impl DownloadJob {
@@ -83,12 +52,13 @@ impl DownloadJob {
         chunk_size: usize,
         parallel: usize,
         factory: RaftClientFactory,
+        cleanup: StagingCleanup,
     ) -> Self {
         Self {
             node_id,
             chunk_size,
             parallel,
-            staging: StagingGuard::new(snapshot_dir.clone()),
+            staging: Some(StagingDir::new(snapshot_dir.clone(), cleanup)),
             snapshot_dir,
             files,
             factory,
@@ -100,20 +70,20 @@ impl DownloadJob {
         &self.snapshot_dir
     }
 
+    /// Takes ownership of the downloaded staging directory. Dropping the job
+    /// without taking it removes the directory.
+    pub fn take_staging(&mut self) -> Option<StagingDir> {
+        self.staging.take()
+    }
+
     /// Downloads the snapshot into its staging directory; a failed download
     /// removes the partial directory.
     pub async fn run(&mut self) -> LabResult<()> {
         match self.run0().await {
-            Ok(()) => {
-                self.staging.disarm();
-                Ok(())
-            }
+            Ok(()) => Ok(()),
             Err(e) => {
-                if let Err(err) = FileUtils::delete_path(&self.snapshot_dir, true) {
-                    warn!(
-                        "failed to clean up snapshot staging directory {}: {}",
-                        self.snapshot_dir, err
-                    );
+                if let Some(staging) = self.staging.take() {
+                    staging.remove().await;
                 }
                 Err(e)
             }
@@ -311,7 +281,7 @@ mod tests {
 
     use crate::codec::SnapshotDownloadResponseProto;
     use crate::rpc::RaftClientFactory;
-    use crate::snapshot::SnapshotDownloadHandler;
+    use crate::snapshot::{SnapshotDownloadHandler, StagingCleanup};
     use crate::{LabError, LabGroup, LabNode, LabResult, SnapshotFileList};
     use curvine_runtime::common::FastHashMap;
 
@@ -462,13 +432,25 @@ mod tests {
         listener.wait_startup().await.unwrap();
 
         let factory = client_factory(port);
-        let mut job = DownloadJob::new(1, snapshot_dir.clone(), files.clone(), 1024, 2, factory);
+        let cleanup = StagingCleanup::new();
+        let mut job = DownloadJob::new(
+            1,
+            snapshot_dir.clone(),
+            files.clone(),
+            1024,
+            2,
+            factory,
+            cleanup,
+        );
         let result = tokio::time::timeout(Duration::from_secs(15), job.run())
             .await
             .expect("parallel download must not hang");
         stop.notify_waiters();
 
         result.unwrap();
+        job.take_staging()
+            .expect("a successful download keeps its staging directory")
+            .keep();
         let max_active = stats.max_active.load(Ordering::SeqCst);
         assert_eq!(
             max_active, 2,
@@ -521,7 +503,15 @@ mod tests {
         listener.wait_startup().await.unwrap();
 
         let factory = client_factory(port);
-        let mut job = DownloadJob::new(1, snapshot_dir.clone(), files.clone(), 1024, 1, factory);
+        let mut job = DownloadJob::new(
+            1,
+            snapshot_dir.clone(),
+            files.clone(),
+            1024,
+            1,
+            factory,
+            StagingCleanup::new(),
+        );
         let result = tokio::time::timeout(Duration::from_secs(15), job.run())
             .await
             .expect("checksum failure must return promptly");
@@ -576,7 +566,16 @@ mod tests {
         listener.wait_startup().await.unwrap();
 
         let factory = client_factory(port);
-        let mut job = DownloadJob::new(1, snapshot_dir.clone(), files.clone(), 1024, 1, factory);
+        let cleanup = StagingCleanup::new();
+        let mut job = DownloadJob::new(
+            1,
+            snapshot_dir.clone(),
+            files.clone(),
+            1024,
+            1,
+            factory,
+            cleanup.clone(),
+        );
         // The open request is still pending when the task is cancelled, as it
         // is when the report RPC connection resets mid-download.
         let handle = tokio::spawn(async move { job.run().await });
@@ -596,6 +595,8 @@ mod tests {
         assert!(err.is_cancelled(), "unexpected join error: {}", err);
         stop.notify_waiters();
 
+        // The removal runs on a blocking worker after cancellation.
+        cleanup.drain().await;
         assert!(
             !FileUtils::exists(&snapshot_dir),
             "a cancelled download must remove its staging directory: {}",

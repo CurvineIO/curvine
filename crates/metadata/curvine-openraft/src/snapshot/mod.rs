@@ -28,7 +28,10 @@ mod download_job;
 pub use download_job::DownloadJob;
 
 mod snapshot_fetcher;
-pub use snapshot_fetcher::SnapshotFetcher;
+pub use snapshot_fetcher::{FetchedSnapshot, SnapshotFetcher};
+
+mod staging;
+pub use staging::{StagingCleanup, StagingDir};
 
 use std::future::Future;
 
