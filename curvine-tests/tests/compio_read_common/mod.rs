@@ -215,9 +215,11 @@ pub fn run(verify: bool, splice: bool) -> CommonResult<()> {
     rt.block_on(async {
         let fs = testing.get_fs(Some(rt.clone()), Some(testing.get_active_cluster_conf()?))?;
         let path = Path::from_str("/compio_shard_read.data")?;
-        let expected: Vec<u8> = (0..4 * 1024 * 1024 + 17)
-            .map(|index: usize| ((index * 31 + 7) & 0xff) as u8)
+        // Numbered, so that no two chunks are the same.
+        let mut expected: Vec<u8> = (0..1024 * 1024 + 5_u32)
+            .flat_map(u32::to_le_bytes)
             .collect();
+        expected.truncate(4 * 1024 * 1024 + 17);
 
         let mut writer = fs.create(&path, true).await?;
         writer.write(&expected).await?;
