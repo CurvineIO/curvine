@@ -126,6 +126,19 @@ impl Reader for CosnReader {
         }
     }
 
+    /// Drop the remainder of the last chunk: `read_chunk0` buffers up to
+    /// `chunk_size` (8 MiB by default) and an idle handle would hold it until
+    /// close. `pos` already points at the start of the remainder and
+    /// `read_chunk0` reads by offset, so the next read refetches from there
+    /// without skipping bytes.
+    async fn reclaim_idle(&mut self) -> bool {
+        if self.chunk.is_empty() {
+            return false;
+        }
+        self.chunk = DataSlice::Empty;
+        true
+    }
+
     async fn seek(&mut self, pos: i64) -> FsResult<()> {
         if pos < 0 || pos > self.length {
             return err_box!("Invalid seek position");
