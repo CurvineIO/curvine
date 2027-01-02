@@ -41,6 +41,11 @@ mod compio_server;
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
 mod compio_shard;
 
+// Wired in by the next change, which stages reads in these pipes.
+#[allow(dead_code)]
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+mod compio_splice;
+
 #[cfg(all(test, feature = "compio-net", target_os = "linux"))]
 mod compio_test_util;
 
