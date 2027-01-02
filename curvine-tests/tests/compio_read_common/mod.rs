@@ -13,7 +13,8 @@
 // limitations under the License.
 
 //! A Tokio client against a Worker that serves its blocks on Compio shards.
-//! Shared by the plain, verified and splice runs, which need a process each.
+//! Shared by the plain, verified, splice and linked splice runs, which need a
+//! process each.
 
 use bytes::BytesMut;
 use curvine_config::ClusterConf;
@@ -54,6 +55,8 @@ struct Reads {
     forwarded: i64,
     spliced: i64,
     splice_fallbacks: i64,
+    linked: i64,
+    linked_failures: i64,
 }
 
 /// A Worker counter. It is a total of this process.
@@ -79,6 +82,8 @@ impl Reads {
             forwarded: value("compio_forwarded_requests"),
             spliced: value("compio_splice_read_count"),
             splice_fallbacks: value("compio_splice_read_fallbacks"),
+            linked: value("compio_linked_splice_read_count"),
+            linked_failures: value("compio_linked_splice_read_failures"),
         })
     }
 }
@@ -108,29 +113,48 @@ fn compio_shard_threads() -> usize {
 /// A length no other file of the test has.
 const CORRUPT_LEN: usize = 1_234_567;
 
-/// Change one byte of the block file that holds the `CORRUPT_LEN` file.
-fn corrupt_block_file(conf: &ClusterConf) {
+/// A length no other file of the test has.
+const TRUNCATED_LEN: usize = 3_456_789;
+
+/// The block file that holds the only file of `len` bytes.
+fn block_file(conf: &ClusterConf, len: usize) -> std::path::PathBuf {
     let mut dirs: Vec<std::path::PathBuf> = conf
         .worker
         .data_dir
         .iter()
         .map(|dir| dir.rsplit(']').next().unwrap().into())
         .collect();
-    let mut corrupted = 0;
+    let mut found = Vec::new();
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(dir).unwrap().flatten() {
             let path = entry.path();
             if path.is_dir() {
                 dirs.push(path);
-            } else if entry.metadata().unwrap().len() == CORRUPT_LEN as u64 {
-                let mut content = std::fs::read(&path).unwrap();
-                content[CORRUPT_LEN / 2] ^= 1;
-                std::fs::write(&path, content).unwrap();
-                corrupted += 1;
+            } else if entry.metadata().unwrap().len() == len as u64 {
+                found.push(path);
             }
         }
     }
-    assert_eq!(corrupted, 1, "block file not found");
+    assert_eq!(found.len(), 1, "block file not found");
+    found.remove(0)
+}
+
+/// Change one byte of the block file that holds the `CORRUPT_LEN` file.
+fn corrupt_block_file(conf: &ClusterConf) {
+    let path = block_file(conf, CORRUPT_LEN);
+    let mut content = std::fs::read(&path).unwrap();
+    content[CORRUPT_LEN / 2] ^= 1;
+    std::fs::write(&path, content).unwrap();
+}
+
+/// Failed reads, over all storage directories.
+fn read_errors() -> CommonResult<i64> {
+    let text = Worker::get_metrics()?.text_output()?;
+    Ok(text
+        .lines()
+        .filter(|line| line.starts_with("read_error_count{"))
+        .map(|line| line.rsplit(' ').next().unwrap().parse::<f64>().unwrap() as i64)
+        .sum())
 }
 
 async fn read_to_end(reader: &mut impl Reader) -> CommonResult<Vec<u8>> {
@@ -179,11 +203,14 @@ async fn read_in_chunks(
         forwarded: after.forwarded - before.forwarded,
         spliced: after.spliced - before.spliced,
         splice_fallbacks: after.splice_fallbacks - before.splice_fallbacks,
+        linked: after.linked - before.linked,
+        linked_failures: after.linked_failures - before.linked_failures,
     })
 }
 
-/// `verify` checks block checksums on read, `splice` enables `compio.splice_read`.
-pub fn run(verify: bool, splice: bool) -> CommonResult<()> {
+/// `verify` checks block checksums on read, `splice` enables `compio.splice_read`
+/// and `linked` `compio.linked_splice_read`.
+pub fn run(verify: bool, splice: bool, linked: bool) -> CommonResult<()> {
     if !io_uring_available() {
         let required = std::env::var("CURVINE_REQUIRE_IO_URING").as_deref() == Ok("1");
         assert!(!required, "io_uring is required but unavailable");
@@ -202,6 +229,7 @@ pub fn run(verify: bool, splice: bool) -> CommonResult<()> {
             conf.worker.io_stage_metrics_enabled = verify;
             conf.worker.compio.ring_capacity = 256;
             conf.worker.compio.splice_read = splice;
+            conf.worker.compio.linked_splice_read = linked;
             // Asks for file-backed read payloads on Tokio, which a shard does not use.
             conf.worker.enable_send_file = true;
             conf.client.short_circuit = false;
@@ -272,6 +300,8 @@ pub fn run(verify: bool, splice: bool) -> CommonResult<()> {
         };
         assert_eq!(plain.spliced - before.spliced, spliced);
         assert_eq!(plain.splice_fallbacks, before.splice_fallbacks);
+        let linked_reads = if linked { spliced } else { 0 };
+        assert_eq!(plain.linked - before.linked, linked_reads);
 
         if splice && !verify {
             // Larger than a new pipe, which is grown for them.
@@ -279,6 +309,7 @@ pub fn run(verify: bool, splice: bool) -> CommonResult<()> {
             assert!(large.spliced > 0);
             assert_eq!(large.spliced, large.on_shard);
             assert_eq!(large.splice_fallbacks, 0);
+            assert_eq!(large.linked, if linked { large.spliced } else { 0 });
             // Larger than any pipe: read into a buffer. The file's short last
             // chunk still fits one.
             let oversized = read_in_chunks(&testing, &path, &expected, 2048 * 1024).await?;
@@ -318,6 +349,7 @@ pub fn run(verify: bool, splice: bool) -> CommonResult<()> {
         );
         // The writes above were served on Tokio, from socket to disk.
         assert_eq!(after.forwarded, 0, "a shard received a write");
+        assert_eq!(after.linked_failures, 0, "a linked read was not sent");
 
         // Only the run that enables stage metrics exports them.
         let text = Worker::get_metrics()?.text_output()?;
@@ -327,6 +359,31 @@ pub fn run(verify: bool, splice: bool) -> CommonResult<()> {
         let on_tokio = r#"rpc_stage_duration_us_count{backend="tokio",stage="handler"}"#;
         assert_eq!(text.contains(on_tokio), verify, "where the writes ran");
         assert_eq!(text.contains("compio_shard_read_bytes"), verify);
+
+        if linked {
+            // A block file that loses bytes while it is read is a failing disk.
+            let path = Path::from_str("/compio_truncated.data")?;
+            let mut writer = fs.create(&path, true).await?;
+            writer.write(&vec![3; TRUNCATED_LEN]).await?;
+            writer.complete().await?;
+            let mut reader = fs.open(&path).await?;
+            reader.read_full(&mut vec![0; 1000]).await?;
+            let block = block_file(&cluster.worker_conf[0], TRUNCATED_LEN);
+            // Taken first: the client reads ahead, so the failure may come at once.
+            let errors = read_errors()?;
+            let failures = metric("compio_linked_splice_read_failures")?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(block)?
+                .set_len(0)?;
+
+            // The client gets the error of the disk, not a lost connection.
+            let error = read_to_end(&mut reader).await.unwrap_err().to_string();
+            assert!(error.contains("Compio file read"), "{error}");
+
+            assert!(read_errors()? > errors, "the read error was not recorded");
+            assert!(metric("compio_linked_splice_read_failures")? > failures);
+        }
 
         if verify {
             let path = Path::from_str("/compio_corrupt.data")?;

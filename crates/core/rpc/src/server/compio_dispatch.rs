@@ -57,6 +57,7 @@ pub struct CompioConnectionIo {
     read_time: Cell<Duration>,
     /// The shard's pipes, when splice is enabled.
     splice: Option<Rc<SplicePool>>,
+    linked_splice: bool,
     metrics: Option<ShardMetrics>,
 }
 
@@ -68,12 +69,18 @@ impl CompioConnectionIo {
             held: RefCell::default(),
             read_time: Cell::new(Duration::ZERO),
             splice: None,
+            linked_splice: false,
             metrics: None,
         }
     }
 
     pub(super) fn with_splice(mut self, pool: Option<Rc<SplicePool>>) -> Self {
         self.splice = pool;
+        self
+    }
+
+    pub(super) fn with_linked_splice(mut self, linked: bool) -> Self {
+        self.linked_splice = linked;
         self
     }
 
@@ -142,6 +149,11 @@ impl CompioConnectionIo {
     /// Whether [`Self::splice_local_file`] can serve a read.
     pub fn splice_enabled(&self) -> bool {
         self.splice.is_some()
+    }
+
+    /// Whether spliced reads are to use [`Self::link_local_file`].
+    pub fn linked_splice_enabled(&self) -> bool {
+        self.splice.is_some() && self.linked_splice
     }
 
     /// Stage `response`, followed by `len` bytes of the attached file from

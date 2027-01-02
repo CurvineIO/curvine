@@ -85,6 +85,12 @@ pub struct CompioConf {
     /// one are read into a buffer. Pipes not in use are kept up to a capacity of
     /// 32MB for all shards, and 8MB for each.
     pub splice_read: bool,
+    /// Submit the two splices of a spliced read as one linked pair, instead of
+    /// one after the other. Off by default, and needs `splice_read`.
+    /// The pair sends what the socket has room for, and the rest follows. A
+    /// block file that cannot be spliced is read into a buffer, as with
+    /// `splice_read` alone.
+    pub linked_splice_read: bool,
 }
 
 impl Default for CompioConf {
@@ -100,6 +106,7 @@ impl Default for CompioConf {
             max_read_ops_per_shard: 256,
             max_read_bytes_per_shard: "256MB".to_string(),
             splice_read: false,
+            linked_splice_read: false,
         }
     }
 }
@@ -182,6 +189,9 @@ impl CompioConf {
             );
         }
         self.read_bytes()?;
+        if self.linked_splice_read && !self.splice_read {
+            return err_box!("compio.linked_splice_read needs compio.splice_read");
+        }
         if !(MIN_FRAME_SIZE..=MAX_FRAME_SIZE as usize).contains(&self.max_frame_size) {
             return err_box!(
                 "compio.max_frame_size must be between {} and {}",
@@ -348,5 +358,17 @@ mod tests {
             conf.max_frame_size = invalid;
             assert!(error(&conf).contains("compio.max_frame_size"));
         }
+    }
+
+    #[test]
+    fn linked_splice_read_requires_the_splice_route() {
+        let mut conf = CompioConf {
+            linked_splice_read: true,
+            ..Default::default()
+        };
+        assert!(error(&conf).contains("needs compio.splice_read"));
+
+        conf.splice_read = true;
+        conf.validate().unwrap();
     }
 }
