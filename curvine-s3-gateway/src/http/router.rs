@@ -187,6 +187,29 @@ fn unsupported_sub_resource(query: Option<&str>) -> Option<&'static str> {
         })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostAction {
+    DeleteObjects,
+    CreateMultipartUpload,
+    CompleteMultipartUpload,
+    Unsupported,
+}
+
+/// Dispatch POST requests by exact query parameter key rather than raw query
+/// substrings, so an `uploadId` value containing `"delete"` or `"uploads"` is
+/// never misrouted to `DeleteObjects` or `CreateMultipartUpload`.
+fn classify_post_action(req: &Request) -> PostAction {
+    if req.get_query("delete").is_some() {
+        PostAction::DeleteObjects
+    } else if req.get_query("uploads").is_some() {
+        PostAction::CreateMultipartUpload
+    } else if req.get_query("uploadId").is_some() {
+        PostAction::CompleteMultipartUpload
+    } else {
+        PostAction::Unsupported
+    }
+}
+
 impl S3Router {
     pub async fn route(req: axum::extract::Request<axum::body::Body>) -> axum::response::Response {
         if let Some(sub_resource) = unsupported_sub_resource(req.uri().query()) {
@@ -415,38 +438,23 @@ impl S3Router {
             }
         };
 
-        // Handle DeleteObjects (POST ?delete)
-        if req
-            .uri()
-            .query()
-            .map(|q| q.contains("delete"))
-            .unwrap_or(false)
-        {
-            let mut resp = Response::default();
-            crate::s3::s3_api::handle_post_delete_objects(
-                Request::from(req),
-                &mut resp,
-                handlers.as_ref(),
-            )
-            .await;
-            return resp.into();
-        }
-
-        // Multipart-related POSTs
-        let query_string = req.uri().query();
-        let is_create_session = if let Some(query) = query_string {
-            query.contains("uploads=") || query.contains("uploads")
-        } else {
-            false
-        };
-
         let req = Request::from(req);
-        if is_create_session {
-            Self::handle_multipart_create_session_request(req, &handlers).await
-        } else if req.get_query("uploadId").is_some() {
-            Self::handle_multipart_complete_session_request(req, &handlers).await
-        } else {
-            s3_error("InvalidArgument: the request must carry uploads or uploadId")
+        match classify_post_action(&req) {
+            PostAction::DeleteObjects => {
+                let mut resp = Response::default();
+                crate::s3::s3_api::handle_post_delete_objects(req, &mut resp, handlers.as_ref())
+                    .await;
+                resp.into()
+            }
+            PostAction::CreateMultipartUpload => {
+                Self::handle_multipart_create_session_request(req, &handlers).await
+            }
+            PostAction::CompleteMultipartUpload => {
+                Self::handle_multipart_complete_session_request(req, &handlers).await
+            }
+            PostAction::Unsupported => {
+                s3_error("InvalidArgument: the request must carry uploads or uploadId")
+            }
         }
     }
 
@@ -1204,6 +1212,76 @@ mod list_v1_tests {
             "/bucket?versions&max-keys=2&key-marker=a",
         ] {
             assert!(!is_list_objects_v1_request(&request(uri)), "{uri}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod post_dispatch_tests {
+    use super::{classify_post_action, PostAction, Request};
+    use axum::body::Body;
+
+    fn post(uri: &str) -> Request {
+        axum::extract::Request::builder()
+            .method("POST")
+            .uri(uri)
+            .body(Body::empty())
+            .expect("build request")
+            .into()
+    }
+
+    #[test]
+    fn post_subresources_match_exact_query_keys() {
+        for uri in [
+            "/bucket?delete",
+            "/bucket?delete=",
+            "/bucket?x-id=DeleteObjects&delete=",
+        ] {
+            assert_eq!(
+                classify_post_action(&post(uri)),
+                PostAction::DeleteObjects,
+                "{uri}"
+            );
+        }
+
+        for uri in [
+            "/bucket/key?uploads",
+            "/bucket/key?uploads=",
+            "/bucket/key?x-id=CreateMultipartUpload&uploads=",
+        ] {
+            assert_eq!(
+                classify_post_action(&post(uri)),
+                PostAction::CreateMultipartUpload,
+                "{uri}"
+            );
+        }
+
+        for uri in [
+            "/bucket/key?uploadId=abc123",
+            // Substrings inside query values must not hijack CompleteMultipartUpload.
+            "/bucket/key?uploadId=delete-123",
+            "/bucket/key?uploadId=uploads-123",
+            "/bucket/key?x-id=CompleteMultipartUpload&uploadId=my-delete-uploads-id",
+        ] {
+            assert_eq!(
+                classify_post_action(&post(uri)),
+                PostAction::CompleteMultipartUpload,
+                "{uri}"
+            );
+        }
+
+        for uri in [
+            "/bucket/key",
+            "/bucket?foo=delete",
+            "/bucket/key?foo=uploads",
+            "/bucket?delete-extra=1",
+            "/bucket/key?myuploads=1",
+        ] {
+            assert_eq!(
+                classify_post_action(&post(uri)),
+                PostAction::Unsupported,
+                "{uri}"
+            );
         }
     }
 }
