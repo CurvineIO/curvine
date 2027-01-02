@@ -456,6 +456,10 @@ impl crate::snapshot::SnapshotReportHandler for KVStateMachine {
         self.remove_previous(previous, &new_dir).await;
         Ok(true)
     }
+
+    async fn remove_unselected_staging_dir(&mut self, dir: &str) {
+        self.remove_unselected_checkpoint(dir).await;
+    }
 }
 
 impl RaftStateMachine<Config> for KVStateMachine {

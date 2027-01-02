@@ -33,6 +33,7 @@ pub use snapshot_fetcher::SnapshotFetcher;
 use std::future::Future;
 
 use crate::{Config, LabResult, SnapshotData, StoredSnapshot};
+use log::warn;
 use openraft_core::storage::RaftStateMachine;
 use openraft_core::OptionalSend;
 
@@ -41,4 +42,19 @@ pub trait SnapshotReportHandler: RaftStateMachine<Config, SnapshotData = Snapsho
         &mut self,
         snapshot: StoredSnapshot,
     ) -> impl Future<Output = LabResult<bool>> + OptionalSend;
+
+    /// Removes the staging directory of a rejected snapshot report. The
+    /// directory must be preserved when it is the selected snapshot or when
+    /// selection cannot be verified.
+    fn remove_unselected_staging_dir(
+        &mut self,
+        dir: &str,
+    ) -> impl Future<Output = ()> + OptionalSend {
+        async move {
+            warn!(
+                "keeping rejected snapshot staging directory {}: this state machine does not support cleanup",
+                dir
+            );
+        }
+    }
 }

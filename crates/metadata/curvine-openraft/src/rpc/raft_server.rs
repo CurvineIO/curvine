@@ -17,14 +17,13 @@ use std::sync::{Arc, Mutex};
 use crate::codec::{FullSnapshot, LabCodec, ReportSnapshotRequest, ReportSnapshotResponse};
 use crate::rpc::{RaftClientFactory, RaftCode};
 use crate::snapshot::{SnapshotDownloadHandler, SnapshotFetcher, SnapshotReportHandler};
-use crate::{Config, LabError, LabRaft, LabResult, RaftUtils};
+use crate::{Config, LabError, LabRaft, LabResult};
 use curvine_config::JournalConf;
 use curvine_core_error::{err_box, err_ext};
 use curvine_net::net::ConnState;
 use curvine_rpc::handler::{HandlerService, LimitConf, MessageHandler};
 use curvine_rpc::message::Message;
 use curvine_rpc::server::{RpcServer, ServerStateListener};
-use curvine_runtime::common::FileUtils;
 use log::warn;
 use openraft_core::raft::{
     AppendEntriesRequest, StreamAppendError, StreamAppendResult, TransferLeaderRequest, VoteRequest,
@@ -148,6 +147,12 @@ impl<SM: SnapshotReportHandler> RaftHandler<SM> {
         } else {
             None
         };
+        // Leadership can change while the download is in flight; never adopt a
+        // report on a node that is no longer the leader.
+        if !self.raft.is_leader() {
+            self.remove_staging_dir(staging_dir.as_deref()).await;
+            return Err(self.leader_hint().await);
+        }
         data.node_id = self.node_id;
         let snapshot = crate::StoredSnapshot {
             meta: snapshot.meta,
@@ -163,38 +168,36 @@ impl<SM: SnapshotReportHandler> RaftHandler<SM> {
         let accepted = match result {
             Ok(Ok(accepted)) => accepted,
             Ok(Err(e)) => {
-                self.remove_rejected_staging(staging_dir);
+                self.remove_staging_dir(staging_dir.as_deref()).await;
                 return Err(e);
             }
             Err(e) => {
-                self.remove_rejected_staging(staging_dir);
+                self.remove_staging_dir(staging_dir.as_deref()).await;
                 return Err(e.into());
             }
         };
         if !accepted {
-            self.remove_rejected_staging(staging_dir);
+            self.remove_staging_dir(staging_dir.as_deref()).await;
         }
 
         Ok(ReportSnapshotResponse { accepted })
     }
 
-    fn remove_rejected_staging(&self, dir: Option<String>) {
+    /// Asks the state machine to drop a rejected staging directory; it keeps
+    /// the directory when the snapshot was already selected.
+    async fn remove_staging_dir(&self, dir: Option<&str>) {
         let Some(dir) = dir else {
             return;
         };
-        match RaftUtils::confined_dir(&self.checkpoint_root, &dir) {
-            Ok(dir) => {
-                if let Err(e) = FileUtils::delete_path(&dir, true) {
-                    warn!(
-                        "failed to remove rejected snapshot staging directory {}: {}",
-                        dir, e
-                    );
-                }
-            }
-            Err(e) => warn!(
-                "refusing to remove rejected snapshot directory {} outside checkpoint root: {}",
-                dir, e
-            ),
+        let staging_dir = dir.to_string();
+        let result = self
+            .raft
+            .with_state_machine(move |sm| {
+                Box::pin(async move { sm.remove_unselected_staging_dir(&staging_dir).await })
+            })
+            .await;
+        if let Err(e) = result {
+            warn!("keeping rejected snapshot staging directory {}: {}", dir, e);
         }
     }
 

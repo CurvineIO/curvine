@@ -28,6 +28,37 @@ use crate::snapshot::{FileWriter, SnapshotClient};
 use crate::types::{SnapshotFileInfo, SnapshotFileList};
 use crate::{LabError, LabResult, RaftUtils};
 
+/// Removes the staging directory unless the caller takes ownership of it after
+/// a successful download. A cancelled or dropped job therefore leaves no
+/// partial checkpoint behind.
+struct StagingGuard {
+    dir: Option<String>,
+}
+
+impl StagingGuard {
+    fn new(dir: String) -> Self {
+        Self { dir: Some(dir) }
+    }
+
+    fn disarm(&mut self) {
+        self.dir = None;
+    }
+}
+
+impl Drop for StagingGuard {
+    fn drop(&mut self) {
+        let Some(dir) = self.dir.take() else {
+            return;
+        };
+        if let Err(err) = FileUtils::delete_path(&dir, true) {
+            warn!(
+                "failed to clean up snapshot staging directory {}: {}",
+                dir, err
+            );
+        }
+    }
+}
+
 /// Downloads every file of one snapshot in parallel into `snapshot_dir`.
 ///
 /// Each file is pulled over its own connection in chunks; the last chunk
@@ -41,6 +72,7 @@ pub struct DownloadJob {
     snapshot_dir: String,
     files: SnapshotFileList,
     factory: RaftClientFactory,
+    staging: StagingGuard,
 }
 
 impl DownloadJob {
@@ -56,6 +88,7 @@ impl DownloadJob {
             node_id,
             chunk_size,
             parallel,
+            staging: StagingGuard::new(snapshot_dir.clone()),
             snapshot_dir,
             files,
             factory,
@@ -71,7 +104,10 @@ impl DownloadJob {
     /// removes the partial directory.
     pub async fn run(&mut self) -> LabResult<()> {
         match self.run0().await {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.staging.disarm();
+                Ok(())
+            }
             Err(e) => {
                 if let Err(err) = FileUtils::delete_path(&self.snapshot_dir, true) {
                     warn!(
@@ -500,6 +536,69 @@ mod tests {
         assert!(
             !FileUtils::exists(&snapshot_dir),
             "failed download must remove its staging directory: {}",
+            snapshot_dir
+        );
+
+        let _ = FileUtils::delete_path(&source, true);
+        let _ = FileUtils::delete_path(&target_root, true);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_download_removes_its_staging_directory() {
+        let source = Utils::test_sub_dir(format!("openraft-dl-cancel-src-{}", Utils::rand_id()));
+        let data: Vec<u8> = (0..5000).map(|i| (i % 233) as u8).collect();
+        std::fs::write(Path::new(&source).join("000008.sst"), &data).unwrap();
+        let files = SnapshotFileList::scan(&source).unwrap();
+        assert_eq!(files.files.len(), 1);
+
+        let target_root =
+            Utils::test_sub_dir(format!("openraft-dl-cancel-dst-{}", Utils::rand_id()));
+        let snapshot_dir = format!("{}/ck-1", target_root);
+        let port = NetUtils::hold_available_port();
+        let service = DownloadTestService {
+            chunk_size: 1024,
+            checkpoint_root: Path::new(&source)
+                .parent()
+                .expect("source has a parent")
+                .display()
+                .to_string(),
+            stats: Arc::new(DownloadStats::default()),
+            open_delay: Duration::from_millis(500),
+            corrupt_checksum: false,
+        };
+
+        let mut server_conf = ServerConf::with_hostname("127.0.0.1", port);
+        server_conf.io_threads = 2;
+        server_conf.worker_threads = 8;
+        let server = RpcServer::new(server_conf, service);
+        let stop = server.stop_handle();
+        let mut listener = RpcServer::run_server(server);
+        listener.wait_startup().await.unwrap();
+
+        let factory = client_factory(port);
+        let mut job = DownloadJob::new(1, snapshot_dir.clone(), files.clone(), 1024, 1, factory);
+        // The open request is still pending when the task is cancelled, as it
+        // is when the report RPC connection resets mid-download.
+        let handle = tokio::spawn(async move { job.run().await });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !FileUtils::exists(&snapshot_dir) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            FileUtils::exists(&snapshot_dir),
+            "staging directory must exist before cancellation: {}",
+            snapshot_dir
+        );
+        handle.abort();
+        let err = handle
+            .await
+            .expect_err("an aborted download task must be cancelled");
+        assert!(err.is_cancelled(), "unexpected join error: {}", err);
+        stop.notify_waiters();
+
+        assert!(
+            !FileUtils::exists(&snapshot_dir),
+            "a cancelled download must remove its staging directory: {}",
             snapshot_dir
         );
 

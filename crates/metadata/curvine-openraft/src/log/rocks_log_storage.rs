@@ -795,6 +795,7 @@ impl LogStorage for RocksLogStorage {
                 "node" => node_id as i64,
                 "snapshot_id" => snapshot_id as i64,
             },
+            return_error: |fault| async move { Err(LabError::other(fault.message)) },
         }
         Ok(previous)
     }

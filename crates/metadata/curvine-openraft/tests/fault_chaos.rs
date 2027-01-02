@@ -21,14 +21,14 @@ use std::time::{Duration, Instant};
 use curvine_config::{JournalConf, RaftPeer};
 use curvine_fault::{FaultRuleBuilder, FaultRuntime};
 use curvine_net::net::NetUtils;
-use curvine_openraft::log::RocksLogStorage;
+use curvine_openraft::log::{LogStorage, RocksLogStorage};
 use curvine_openraft::rpc::{RaftClientFactory, RaftCode, RaftServer};
 use curvine_openraft::state_machine::{KVStateMachine, KvCommand};
-use curvine_openraft::{LabGroup, LabNode, LabResponse, RaftNode};
+use curvine_openraft::{LabGroup, LabNode, LabResponse, RaftNode, StoredSnapshot};
 use curvine_rocksdb::{DBConf, DBEngine};
 use curvine_rpc::handler::LimitConf;
 use curvine_rpc::server::ServerStateListener;
-use curvine_runtime::common::{FastHashMap, Utils};
+use curvine_runtime::common::{FastHashMap, FileUtils, Utils};
 use curvine_runtime::runtime::Runtime;
 use openraft_core::type_config::async_runtime::WatchReceiver;
 use openraft_core::ReadPolicy;
@@ -247,6 +247,28 @@ async fn wait_all_see_leader(nodes: &[TestNode], leader: u64, timeout: Duration)
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+async fn wait_for_snapshot(node: &TestNode, min_index: u64, timeout: Duration) -> StoredSnapshot {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(snapshot) = node.log_storage().read_snapshot().await.unwrap() {
+            if snapshot.index() >= min_index {
+                return snapshot;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node {} did not persist snapshot index >= {}",
+            node.id(),
+            min_index
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn checkpoint_entry_count(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir).unwrap().count()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -490,6 +512,98 @@ async fn pre_vote_keeps_an_isolated_follower_from_disrupting_the_leader() {
             Some(b"v3".to_vec())
         );
     }
+
+    faults.clear().unwrap();
+    for node in nodes {
+        node.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn snapshot_save_failure_after_metadata_write_keeps_the_selected_staging_dir() {
+    let _guard = lock_fault_tests();
+    let faults = FaultRuntime::process();
+    faults.clear().unwrap();
+
+    let peers = test_peers();
+    let rt = Arc::new(Runtime::new("openraft-fault-chaos", 2, 2));
+    let mut nodes = Vec::new();
+    for peer in &peers {
+        nodes.push(start_node(peer, &peers, rt.clone()).await);
+    }
+    for node in nodes.iter().skip(1) {
+        node.run();
+    }
+    let leader_id = nodes[0].start(TIMEOUT).await.unwrap();
+    wait_all_see_leader(&nodes, leader_id, TIMEOUT).await;
+    let leader = nodes.iter().find(|node| node.id() == leader_id).unwrap();
+    leader.wait_leader_ready(TIMEOUT).await.unwrap();
+
+    write(leader, KvCommand::set("k1", "v1")).await;
+    leader.trigger_snapshot().await.unwrap();
+    let snapshot = wait_for_snapshot(leader, 1, TIMEOUT).await;
+
+    write(leader, KvCommand::set("k2", "v2")).await;
+    let follower = nodes.iter().find(|node| node.id() != leader_id).unwrap();
+    assert_eq!(
+        follower_read(leader, follower, "k2").await,
+        Some(b"v2".to_vec())
+    );
+    follower.trigger_snapshot().await.unwrap();
+    let newer = wait_for_snapshot(follower, snapshot.index() + 1, TIMEOUT).await;
+    assert_eq!(newer.index(), snapshot.index() + 1);
+
+    let checkpoint_root = std::path::Path::new(&snapshot.data.files_data.dir)
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let before = checkpoint_entry_count(&checkpoint_root);
+
+    let rule = FaultRuleBuilder::named("openraft.storage.after_save_snapshot")
+        .times(1)
+        .unwrap()
+        .return_error("snapshot metadata saved before the report failed")
+        .unwrap();
+    faults.configure("fail-after-save-snapshot", rule).unwrap();
+
+    let reporter_conf = test_conf(&peers, follower.id());
+    let reporter = test_factory(&reporter_conf, &peers, follower.id(), rt.clone());
+    let err = reporter
+        .client(leader_id)
+        .report_snapshot(&newer)
+        .await
+        .expect_err("the injected failure must fail the snapshot report");
+    assert!(
+        err.to_string()
+            .contains("snapshot metadata saved before the report failed"),
+        "unexpected error: {err}"
+    );
+    wait_rule_executed(faults, "fail-after-save-snapshot", Duration::from_secs(5)).await;
+
+    let selected = leader.log_storage().read_snapshot().await.unwrap().unwrap();
+    assert_eq!(selected.index(), newer.index());
+    assert_eq!(selected.data.node_id, leader_id);
+    assert_ne!(
+        selected.data.files_data.dir, newer.data.files_data.dir,
+        "the leader must select its locally downloaded staging copy"
+    );
+    assert!(
+        FileUtils::exists(&selected.data.files_data.dir),
+        "a staging directory selected before the failure must be preserved"
+    );
+    for file in &selected.data.files_data.files {
+        let path = std::path::Path::new(&selected.data.files_data.dir).join(&file.path);
+        assert!(
+            path.exists(),
+            "staging file {} must survive the failed report",
+            path.display()
+        );
+    }
+    assert_eq!(
+        checkpoint_entry_count(&checkpoint_root),
+        before + 1,
+        "the failed report must keep only its selected staging directory"
+    );
 
     faults.clear().unwrap();
     for node in nodes {
