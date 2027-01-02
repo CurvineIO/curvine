@@ -3178,6 +3178,7 @@ dependencies = [
  "curvine-ufs-api",
  "futures",
  "lance-io",
+ "libc",
  "log",
  "object_store",
  "once_cell",

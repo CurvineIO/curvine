@@ -33,6 +33,14 @@ pub struct WorkerMetrics {
     pub(crate) read_count: Counter,
     pub(crate) read_blocks: CounterVec,
     pub(crate) read_error_count: CounterVec,
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    pub(crate) compio_read_sessions: Counter,
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    pub(crate) compio_read_count: Counter,
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    pub(crate) compio_read_bytes: Counter,
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    pub(crate) compio_forwarded_requests: Counter,
     pub(crate) checksum_invalidated_count: Counter,
     pub(crate) truncated_invalidated_count: Counter,
     pub(crate) replication_bytes_total: Counter,
@@ -93,6 +101,26 @@ impl WorkerMetrics {
             read_time_us: m::new_counter("read_time_us", "Microseconds spent read")?,
             read_count: m::new_counter("read_count", "Number of reads")?,
             read_blocks: m::new_counter_vec("read_blocks", "read_blocks", &["type"])?,
+            #[cfg(all(feature = "compio-net", target_os = "linux"))]
+            compio_read_sessions: m::new_counter(
+                "compio_read_sessions",
+                "Block read sessions opened on a Compio shard",
+            )?,
+            #[cfg(all(feature = "compio-net", target_os = "linux"))]
+            compio_read_count: m::new_counter(
+                "compio_read_count",
+                "Reads served on a Compio shard",
+            )?,
+            #[cfg(all(feature = "compio-net", target_os = "linux"))]
+            compio_read_bytes: m::new_counter(
+                "compio_read_bytes",
+                "Bytes read on a Compio shard",
+            )?,
+            #[cfg(all(feature = "compio-net", target_os = "linux"))]
+            compio_forwarded_requests: m::new_counter(
+                "compio_forwarded_requests",
+                "Requests a Compio shard received and handed to Tokio",
+            )?,
             read_error_count: m::new_counter_vec(
                 "read_error_count",
                 "Reads that failed with an IO error",

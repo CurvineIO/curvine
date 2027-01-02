@@ -236,6 +236,28 @@ struct VerifiedReadCache {
     data: Bytes,
 }
 
+/// The next read of a session, for a caller that does the file I/O itself, such
+/// as with io_uring. Read `device_len` bytes at `device_offset` of the block
+/// file, then give them to [`BlockReadContext::finish_read`].
+#[derive(Debug)]
+pub struct PositionalRead {
+    block_start: i64,
+    len: usize,
+    device_offset: u64,
+    device_len: usize,
+}
+
+impl PositionalRead {
+    pub fn device_offset(&self) -> u64 {
+        self.device_offset
+    }
+
+    /// Zero when the whole range is in the sparse tail.
+    pub fn device_len(&self) -> usize {
+        self.device_len
+    }
+}
+
 /// Block-relative read session produced by layout.
 pub struct BlockReadContext {
     device: Box<dyn BlockIO>,
@@ -391,7 +413,8 @@ impl BlockReadContext {
         }
     }
 
-    pub fn read_region(&mut self, enable_send_file: bool, len: i32) -> IOResult<DataSlice> {
+    /// How many bytes a read of up to `len` returns from the current position.
+    fn next_read_len(&self, len: i32) -> IOResult<i64> {
         let remaining = self.block_size - self.block_pos;
         let read_len = (len as i64).min(remaining);
         if read_len <= 0 {
@@ -401,6 +424,65 @@ impl BlockReadContext {
                 self.block_pos
             );
         }
+        Ok(read_len)
+    }
+
+    /// The block file, for reads planned by [`Self::plan_read`]. `None` when the
+    /// backing device is not a local file.
+    pub fn local_file(&self) -> IOResult<Option<std::fs::File>> {
+        self.device
+            .as_local()
+            .map(LocalFile::clone_file)
+            .transpose()
+    }
+
+    /// Plan the next read of up to `len` bytes without doing it. The cursor does
+    /// not move until [`Self::finish_read`]. Not for verified sessions.
+    pub fn plan_read(&self, len: i32) -> IOResult<PositionalRead> {
+        if self.checksum.is_some() {
+            return err_box!(
+                "block {} is verified and cannot be read by position",
+                self.device.path()
+            );
+        }
+        let read_len = self.next_read_len(len)?;
+        let start = self.block_pos.min(self.physical_len);
+        let physical = (self.physical_len - start).min(read_len);
+        Ok(PositionalRead {
+            block_start: self.block_pos,
+            len: read_len as usize,
+            device_offset: absolute_offset(self.device_base, start)? as u64,
+            device_len: physical as usize,
+        })
+    }
+
+    /// Complete a planned read with the `device_len` bytes read from the file:
+    /// append the sparse tail and move the cursor.
+    pub fn finish_read(&mut self, read: PositionalRead, mut data: BytesMut) -> IOResult<DataSlice> {
+        if read.block_start != self.block_pos {
+            return err_box!(
+                "read of block {} planned at {} finished at {}",
+                self.device.path(),
+                read.block_start,
+                self.block_pos
+            );
+        }
+        if data.len() != read.device_len {
+            return err_box!(
+                "short physical read: expected {}, got {}, block {} position {}",
+                read.device_len,
+                data.len(),
+                self.device.path(),
+                self.block_pos
+            );
+        }
+        data.resize(read.len, 0);
+        self.seek_to(self.block_pos + read.len as i64)?;
+        Ok(DataSlice::buffer(data))
+    }
+
+    pub fn read_region(&mut self, enable_send_file: bool, len: i32) -> IOResult<DataSlice> {
+        let read_len = self.next_read_len(len)?;
 
         // Entirely past physical bytes: synthesize sparse zeros.
         if self.block_pos >= self.physical_len {
@@ -703,6 +785,59 @@ mod tests {
         assert!(ctx.take_checksum().is_none());
 
         let _ = remove_file(&path);
+        Ok(())
+    }
+
+    fn read_planned(context: &mut BlockReadContext, len: i32) -> IOResult<(u64, Vec<u8>)> {
+        use std::os::unix::fs::FileExt;
+        let read = context.plan_read(len)?;
+        let (offset, mut data) = (read.device_offset(), BytesMut::zeroed(read.device_len()));
+        context
+            .local_file()?
+            .unwrap()
+            .read_exact_at(&mut data, offset)?;
+        let region = context.finish_read(read, data)?;
+        Ok((offset, slice_bytes(&region).to_vec()))
+    }
+
+    #[test]
+    fn positional_reads_match_the_device_range_and_zero_fill_the_tail(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let path = Utils::test_file();
+        ensure_parent(&path)?;
+        std::fs::write(&path, b"....0123456789")?;
+        // The block starts 4 bytes into the device and has 6 physical bytes.
+        let mut context = BlockReadContext::with_physical(shared_read_device(&path)?, 4, 10, 6, 0)?;
+
+        assert_eq!(read_planned(&mut context, 4)?, (4, b"0123".to_vec()));
+        assert_eq!(read_planned(&mut context, 4)?, (8, b"45\0\0".to_vec()));
+        assert_eq!(context.plan_read(4)?.device_len(), 0);
+        assert_eq!(read_planned(&mut context, 4)?.1, b"\0\0");
+        assert!(context.plan_read(4).is_err());
+
+        context.seek_to(1)?;
+        assert_eq!(read_planned(&mut context, 2)?, (5, b"12".to_vec()));
+        // Both ways of reading share the cursor.
+        assert_eq!(slice_bytes(&context.read_region(false, 2)?), b"34");
+        remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_planned_read_does_not_finish_short_or_out_of_place(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let path = Utils::test_file();
+        ensure_parent(&path)?;
+        std::fs::write(&path, b"0123456789")?;
+        let mut context = BlockReadContext::new(shared_read_device(&path)?, 0, 10, 0)?;
+
+        let short = context.plan_read(4)?;
+        assert!(context.finish_read(short, BytesMut::zeroed(3)).is_err());
+        let stale = context.plan_read(4)?;
+        context.seek_to(5)?;
+        assert!(context.finish_read(stale, BytesMut::zeroed(4)).is_err());
+        assert_eq!(context.block_pos(), 5);
+        remove_file(path)?;
         Ok(())
     }
 

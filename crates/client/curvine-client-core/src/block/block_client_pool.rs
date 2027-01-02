@@ -22,6 +22,17 @@ use log::{debug, info, warn};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+/// What a pooled connection carries. An idle connection is only reused for the
+/// same thing, so its first request tells a worker what all the later ones on
+/// it will be, and the worker can choose how to serve the connection.
+// TODO: Merge the two uses once Workers serve block writes on Compio shards.
+// Until then, a write followed by a read opens a second connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum BlockUse {
+    Read,
+    Write,
+}
+
 /// Block client connection pool for reusing connections to block storage workers.
 ///
 /// ## Design Principles
@@ -39,14 +50,14 @@ use std::sync::Arc;
 ///
 /// ## How It Works
 ///
-/// - Connections are organized by worker address, with each worker maintaining a queue of idle
-///   connections using LIFO (Last In First Out) strategy
+/// - Connections are organized by worker address and by use (read or write), each with a queue
+///   of idle connections using LIFO (Last In First Out) strategy
 /// - Automatically cleans up idle connections that exceed `idle_time_ms`
 /// - Thread-safe, using `FastDashMap` for concurrent access
 ///
 pub struct BlockClientPool {
     enable: bool,
-    pool: FastDashMap<WorkerAddress, VecDeque<BlockClient>>,
+    pool: FastDashMap<(WorkerAddress, BlockUse), VecDeque<BlockClient>>,
     id: u64,
     cur_idle_size: AtomicLen,
     max_idle_size: usize,
@@ -84,7 +95,7 @@ impl BlockClientPool {
             return context.block_client(addr).await;
         }
 
-        self.acquire(context, addr).await
+        self.acquire(context, addr, BlockUse::Write).await
     }
 
     pub async fn acquire_read(
@@ -96,17 +107,18 @@ impl BlockClientPool {
             return context.block_client(addr).await;
         }
 
-        self.acquire(context, addr).await
+        self.acquire(context, addr, BlockUse::Read).await
     }
 
     async fn acquire(
         self: &Arc<Self>,
         context: &FsContext,
         addr: &WorkerAddress,
+        block_use: BlockUse,
     ) -> IOResult<BlockClient> {
         let current_time = LocalTime::mills();
 
-        let mut pool = self.pool.entry(addr.clone()).or_default();
+        let mut pool = self.pool.entry((addr.clone(), block_use)).or_default();
 
         while let Some(mut client) = pool.pop_back() {
             let idle_duration = current_time.saturating_sub(client.uptime());
@@ -115,7 +127,7 @@ impl BlockClientPool {
             if idle_duration < self.idle_time_ms && client.is_active() {
                 FsContext::get_metrics().block_connections.reused.inc();
                 debug!("acquiring connection for worker {} from pool", addr);
-                client.set_pool(self.clone());
+                client.set_pool(self.clone(), block_use);
                 return Ok(client);
             } else {
                 debug!(
@@ -127,7 +139,7 @@ impl BlockClientPool {
         drop(pool);
 
         let mut client = context.block_client(addr).await?;
-        client.set_pool(self.clone());
+        client.set_pool(self.clone(), block_use);
 
         Ok(client)
     }
@@ -142,7 +154,7 @@ impl BlockClientPool {
                 // Only checked-out clients hold the pool. An idle client would
                 // otherwise keep its own queue alive through a strong reference cycle.
                 client.clear_pool();
-                let addr = client.worker_addr().clone();
+                let key = (client.worker_addr().clone(), client.block_use());
 
                 if !client.is_active() {
                     debug!(
@@ -157,7 +169,7 @@ impl BlockClientPool {
                     );
                 } else {
                     client.set_uptime();
-                    let mut queue = self.pool.entry(addr.clone()).or_default();
+                    let mut queue = self.pool.entry(key).or_default();
                     queue.push_back(client);
                     FsContext::get_metrics().block_connections.returned.inc();
 
@@ -188,7 +200,7 @@ impl BlockClientPool {
         let mut total_cleared = 0;
         let mut idle_count = 0;
 
-        self.pool.retain(|_addr, queue| {
+        self.pool.retain(|_key, queue| {
             let before_len = queue.len();
 
             let mut valid_clients = VecDeque::with_capacity(queue.len());

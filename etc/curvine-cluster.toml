@@ -243,6 +243,15 @@ dir_reserved = "0"
 # threads, so their synchronous block I/O cannot stall RPC handling. 0 runs
 # them on the RPC runtime instead.
 # transfer_io_threads = 32
+# Network transport of the data plane: "tokio" (default) or "compio". compio needs
+# io_uring (Linux 5.19 or newer) and a build with `compio-net`; tune it under
+# [worker.compio] below. A connection that reads blocks is then served on its own
+# shard thread, network and disk. Every other connection, such as one that
+# writes, is served on Tokio exactly as with "tokio". It cannot be used with
+# spdk_disk or block_checksum_verify, and the Worker does not start when the
+# shards cannot. Reads on a shard skip the Worker's read-ahead, even for a
+# client that has enable_read_ahead set.
+# network_backend = "tokio"
 # Optional follower worker-state mirroring. The byte budget must accommodate
 # the full block inventory plus per-peer Start messages and queue descriptors;
 # otherwise follower location reads fall back to the leader. Limits: 1..4096
@@ -292,6 +301,23 @@ log = { level = "info", log_dir = "logs", file_name = "worker.log" }
 # subnqn = "nqn.2024-01.io.curvine:subsystem1"
 #
 # One [[worker.spdk_disk.targets]] block per subsystem.
+
+# Used only when network_backend = "compio". Each shard is one thread with its
+# own io_uring ring, pinned to one CPU. With cpus empty, shards take the first
+# CPUs the Worker may use, so Workers on one host must list different CPUs.
+# [worker.compio]
+# cpus = []                        # one shard per listed CPU
+# shards = 1                       # used when cpus is empty
+# command_capacity = 1024          # accepted connections waiting for a shard, at most 65536
+# ring_capacity = 4096             # at most 32768
+# event_interval = 128
+# Connections that read blocks, per shard. Each open block reader holds one, also
+# a short-circuit reader, and so does each idle read connection a client keeps.
+# Further connections are closed: the read fails with "There is no available
+# worker", and the Worker logs "Compio shard connection limit reached". Raise
+# this, or shards, for more readers.
+# max_connections_per_shard = 1024
+# max_frame_size = 67108864        # largest RPC frame, in bytes
 
 # Customer service configuration.
 # [job.adaptive_concurrency]

@@ -315,6 +315,12 @@ impl LocalFile {
         self.path.as_str()
     }
 
+    /// A second handle to the same open file, for I/O done outside this type.
+    pub fn clone_file(&self) -> IOResult<fs::File> {
+        let file = try_err!(self.inner.try_clone());
+        Ok(file)
+    }
+
     pub fn read_ahead(
         &mut self,
         os_cache: &CacheManager,
