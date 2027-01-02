@@ -216,3 +216,41 @@ fn trash_purge_waits_for_the_term_start_noop() {
     assert!(outcome.inodes > 0);
     assert!(fs.scan_pending_trash(16, None).unwrap().paths.is_empty());
 }
+
+#[test]
+fn create_leader_snapshot_waits_for_the_term_start_noop() {
+    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    Master::init_test_metrics();
+    let mut conf = ClusterConf {
+        testing: true,
+        format_master: true,
+        ..Default::default()
+    };
+    conf.journal.enable = true;
+    let base = Utils::test_sub_dir(format!("serving-gate/snapshot-{}", Utils::rand_str(6)));
+    conf.master.meta_dir = format!("{base}/meta");
+    conf.journal.journal_dir = format!("{base}/journal");
+
+    let js = JournalSystem::from_conf(&conf).unwrap();
+    let fs = js.fs();
+    fs.master_monitor.set_role_for_test(RoleState::Leader);
+    // Elected for term 2 while the inherited tail of term 1 is still unapplied.
+    fs.master_monitor.set_term_for_test(2);
+    fs.master_monitor.set_applied_term_for_test(1);
+
+    let err = fs
+        .create_leader_snapshot(true)
+        .expect_err("a replaying leader must not checkpoint an incomplete metadata store");
+    assert!(
+        matches!(err, FsError::NotLeaderMaster(_)),
+        "unexpected error: {err}"
+    );
+
+    // Once the term-start entry has been applied, the snapshot succeeds.
+    fs.master_monitor.set_applied_term_for_test(2);
+    let info = fs.create_leader_snapshot(true).unwrap();
+    assert!(std::path::Path::new(&info.dir).exists());
+
+    js.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
+}
