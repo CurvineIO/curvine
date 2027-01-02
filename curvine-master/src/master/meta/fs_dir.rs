@@ -1339,6 +1339,7 @@ impl FsDir {
     pub fn restore<T: AsRef<str>>(&mut self, path: T, checkpoint_size: u64) -> CommonResult<()> {
         let mut spend = TimeSpent::new();
         let path = path.as_ref();
+        self.store.validate_restore_checkpoint(path)?;
 
         // Set to other value first to facilitate memory recycling.
         self.root_dir = Self::create_root();

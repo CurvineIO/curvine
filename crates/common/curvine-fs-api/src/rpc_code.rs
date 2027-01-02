@@ -50,10 +50,10 @@ pub enum RpcCode {
     CompleteFilesBatch = 25,
     Free = 26,
     ListOptions = 27,
-    GetCvMetadataSnapshotPage = 28,
     // Expands a glob pattern into matching paths. `ListStatus` and
     // `ListOptions` are literal: glob metacharacters are file-name characters.
     GlobStatus = 64,
+    // 28: retired (GetCvMetadataSnapshotPage), do not reuse.
     // 29: retired (GetCvMetadataDeltaPage), do not reuse.
 
     // manager interface.

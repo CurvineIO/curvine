@@ -407,7 +407,11 @@ mod tests {
         let stats = Arc::new(DownloadStats::default());
         let service = DownloadTestService {
             chunk_size: 1024,
-            checkpoint_root: Path::new(&source).parent().unwrap().display().to_string(),
+            checkpoint_root: Path::new(&source)
+                .parent()
+                .expect("source has a parent")
+                .display()
+                .to_string(),
             stats: stats.clone(),
             open_delay: Duration::from_millis(150),
             corrupt_checksum: false,
@@ -462,7 +466,11 @@ mod tests {
         let port = NetUtils::hold_available_port();
         let service = DownloadTestService {
             chunk_size: 1024,
-            checkpoint_root: Path::new(&source).parent().unwrap().display().to_string(),
+            checkpoint_root: Path::new(&source)
+                .parent()
+                .expect("source has a parent")
+                .display()
+                .to_string(),
             stats: Arc::new(DownloadStats::default()),
             open_delay: Duration::ZERO,
             corrupt_checksum: true,

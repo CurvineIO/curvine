@@ -730,10 +730,21 @@ fn list_one_directory_child() -> &'static str {
     })
 }
 
+/// A directory: OpenDAL resolves its stat with LIST.
 fn answer_directory_stat(req: &Request) -> Option<&'static str> {
     match req.method.as_str() {
-        "HEAD" => Some(NOT_FOUND),
-        "GET" => Some(list_one_directory_child()),
+        "GET" if req.target.contains("prefix=") => Some(list_one_directory_child()),
+        _ => Some(NOT_FOUND),
+    }
+}
+
+/// A directory that also carries a `dir/` marker object; stat must ignore it.
+fn answer_directory_with_marker(req: &Request) -> Option<&'static str> {
+    match req.method.as_str() {
+        "GET" if req.target.contains("prefix=") => Some(list_one_directory_child()),
+        "GET" if req.target.contains("model.pt/") => {
+            Some("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nETag: \"etag\"\r\n\r\n")
+        }
         _ => Some(NOT_FOUND),
     }
 }
@@ -771,7 +782,32 @@ fn dir_status_hint_probes_the_directory_shape_only() {
 }
 
 #[test]
-fn unhinted_status_keeps_both_probes_for_ambiguous_names() {
+fn dir_status_hint_does_not_read_a_dir_marker() {
+    let (fs, log) = scripted_fs(answer_directory_with_marker);
+    let path = Path::new("s3://bucket/model.pt").unwrap();
+    let rt = AsyncRuntime::single();
+
+    rt.block_on(async move {
+        fs.get_status_hinted(&path, true)
+            .await
+            .expect("a hinted directory stat must resolve");
+    });
+    let seen = log.seen();
+    assert_eq!(
+        seen.len(),
+        1,
+        "a marker object must not add a probe, requests: {:?}",
+        seen
+    );
+    assert!(
+        seen[0].contains("prefix=model.pt%2F"),
+        "hinted dir stat must go straight to LIST, requests: {:?}",
+        seen
+    );
+}
+
+#[test]
+fn unhinted_status_probes_the_object_before_the_directory() {
     let (fs, log) = scripted_fs(answer_directory_stat);
     let path = Path::new("s3://bucket/model.pt").unwrap();
     let rt = AsyncRuntime::single();
@@ -785,12 +821,66 @@ fn unhinted_status_keeps_both_probes_for_ambiguous_names() {
     assert_eq!(
         seen.len(),
         2,
-        "an ambiguous name without a hint keeps both probes, requests: {:?}",
+        "an unhinted stat keeps both probes, requests: {:?}",
         seen
     );
     assert!(
-        seen[0].starts_with("HEAD") && seen[1].starts_with("GET"),
+        seen[0].starts_with("HEAD")
+            && seen[1].starts_with("GET")
+            && seen[1].contains("prefix=model.pt%2F"),
         "without a hint the file shape is probed before the directory, requests: {:?}",
+        seen
+    );
+}
+
+#[test]
+fn unhinted_status_for_extensionless_object_costs_one_head() {
+    let (fs, log) = scripted_fs(answer_object_stat);
+    let path = Path::new("s3://bucket/README").unwrap();
+    let rt = AsyncRuntime::single();
+
+    rt.block_on(async move {
+        fs.get_status(&path)
+            .await
+            .expect("an unhinted file stat must resolve");
+    });
+    let seen = log.seen();
+    assert_eq!(
+        seen.len(),
+        1,
+        "an unhinted file stat must cost one HEAD, requests: {:?}",
+        seen
+    );
+    assert!(
+        seen[0].starts_with("HEAD"),
+        "an unhinted file stat must probe the object first, requests: {:?}",
+        seen
+    );
+}
+
+#[test]
+fn unhinted_status_for_directory_falls_back_to_list() {
+    let (fs, log) = scripted_fs(answer_directory_stat);
+    let path = Path::new("s3://bucket/model.pt").unwrap();
+    let rt = AsyncRuntime::single();
+
+    rt.block_on(async move {
+        fs.get_status(&path)
+            .await
+            .expect("an unhinted directory stat must resolve");
+    });
+    let seen = log.seen();
+    assert_eq!(
+        seen.len(),
+        2,
+        "an unhinted dir stat probes HEAD, then LIST, requests: {:?}",
+        seen
+    );
+    assert!(
+        seen[0].starts_with("HEAD")
+            && seen[1].starts_with("GET")
+            && seen[1].contains("prefix=model.pt%2F"),
+        "an unhinted dir must probe HEAD, then LIST, requests: {:?}",
         seen
     );
 }
@@ -821,6 +911,56 @@ fn file_status_hint_probes_the_object_shape_only() {
 }
 
 #[test]
+fn file_status_hint_falls_back_to_the_directory() {
+    let (fs, log) = scripted_fs(answer_directory_stat);
+    let path = Path::new("s3://bucket/model.pt").unwrap();
+    let rt = AsyncRuntime::single();
+
+    rt.block_on(async move {
+        let status = fs
+            .get_status_hinted(&path, false)
+            .await
+            .expect("a file hint on a directory must still resolve");
+        assert!(status.is_dir, "the directory must resolve as a directory");
+    });
+    let seen = log.seen();
+    assert_eq!(
+        seen.len(),
+        2,
+        "a file hint on a directory probes HEAD then LIST, requests: {:?}",
+        seen
+    );
+    assert!(
+        seen[0].starts_with("HEAD")
+            && seen[1].starts_with("GET")
+            && seen[1].contains("prefix=model.pt%2F"),
+        "a file hint on a directory must probe the object, then LIST, requests: {:?}",
+        seen
+    );
+}
+
+#[test]
+fn status_for_root_costs_no_request_and_is_dir() {
+    let (fs, log) = scripted_fs(answer_object_stat);
+    let path = Path::new("s3://bucket").unwrap();
+    let rt = AsyncRuntime::single();
+
+    rt.block_on(async move {
+        let status = fs
+            .get_status(&path)
+            .await
+            .expect("root status must resolve");
+        assert!(status.is_dir, "root must be a directory");
+    });
+    let seen = log.seen();
+    assert!(
+        seen.is_empty(),
+        "root status must not send any request, requests: {:?}",
+        seen
+    );
+}
+
+#[test]
 fn dir_status_hint_falls_back_to_the_object_shape() {
     let (fs, log) = scripted_fs(answer_object_stat);
     let path = Path::new("s3://bucket/model.pt").unwrap();
@@ -835,11 +975,13 @@ fn dir_status_hint_falls_back_to_the_object_shape() {
     assert_eq!(
         seen.len(),
         2,
-        "a hint miss must fall back to the other shape, requests: {:?}",
+        "a hint miss probes LIST, then the object, requests: {:?}",
         seen
     );
     assert!(
-        seen[0].starts_with("GET") && seen[1].starts_with("HEAD"),
+        seen[0].starts_with("GET")
+            && seen[0].contains("prefix=model.pt%2F")
+            && seen[1].starts_with("HEAD"),
         "a dir hint miss must probe the directory shape first, requests: {:?}",
         seen
     );

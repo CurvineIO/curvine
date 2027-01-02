@@ -19,7 +19,8 @@ use crate::master::meta::inode::ttl::TtlBucket;
 use crate::master::Master;
 use curvine_core_error::CommonResult;
 use curvine_metrics::{
-    Counter, CounterVec, Gauge, GaugeVec, HistogramVec, MetricFamilyType, Metrics, Metrics as m,
+    Counter, CounterVec, Gauge, GaugeVec, Histogram, HistogramVec, MetricFamilyType, Metrics,
+    Metrics as m,
 };
 use curvine_model::{
     MetricType, MetricValue, ReadCacheReservationEvents, ReadCacheSkipReason, WorkerInfo,
@@ -208,11 +209,9 @@ pub struct MasterMetrics {
     // periodic snapshot runs under the fs_dir write lock, so a slow checkpoint
     // stalls every metadata RPC. `checkpoint_count` counts
     // every attempt, including the failed ones in `checkpoint_fail_count`.
-    // `checkpoint_flush_time` is the memtable flush part of `checkpoint_time`.
     pub(crate) checkpoint_count: Counter,
     pub(crate) checkpoint_fail_count: Counter,
     pub(crate) checkpoint_time: Counter,
-    pub(crate) checkpoint_flush_time: Counter,
     pub(crate) checkpoint_last_duration_ms: Gauge,
 
     pub(crate) inode_dir_num: Gauge,
@@ -238,6 +237,8 @@ pub struct MasterMetrics {
     // metadata burst: a stall longer than master.client_session_timeout would
     // expire every session and release its lock ownership.
     pub(crate) rpc_queue_duration: HistogramVec,
+
+    pub(crate) rpc_wait_journal_duration: Histogram,
 
     // for quota eviction (LRU)
     pub(crate) eviction_lru_cache_size: Gauge,
@@ -399,10 +400,6 @@ impl MasterMetrics {
                 "checkpoint_time",
                 "Total time spent creating metadata checkpoints (ms); divide by checkpoint_count for the average",
             )?,
-            checkpoint_flush_time: m::new_counter(
-                "checkpoint_flush_time",
-                "Part of checkpoint_time spent flushing memtables before the checkpoint (ms)",
-            )?,
             checkpoint_last_duration_ms: m::new_gauge(
                 "checkpoint_last_duration_ms",
                 "Duration of the last metadata checkpoint attempt (ms)",
@@ -444,6 +441,12 @@ impl MasterMetrics {
                 "rpc_queue_duration",
                 "Latency(us) from request receipt to handler execution start, by executor pool (main/actor)",
                 &["executor"],
+                &buckets,
+            )?,
+
+            rpc_wait_journal_duration: m::new_histogram_with_buckets(
+                "rpc_wait_journal_duration",
+                "Latency(us) waiting for journal confirmation before reply",
                 &buckets,
             )?,
 
@@ -602,18 +605,14 @@ impl MasterMetrics {
         }
     }
 
-    /// Records one metadata checkpoint attempt. `total_ms` covers the memtable
-    /// flush (`flush_ms`) and the checkpoint creation; a failed attempt records
-    /// the time spent until it failed.
-    pub(crate) fn record_checkpoint(&self, flush_ms: u64, total_ms: u64, succeeded: bool) {
+    /// Records one metadata checkpoint attempt; a failed attempt records the
+    /// time spent until it failed.
+    pub(crate) fn record_checkpoint(&self, total_ms: u64, succeeded: bool) {
         self.checkpoint_count.inc();
         if !succeeded {
             self.checkpoint_fail_count.inc();
         }
-        // Total before flush: a reader that samples the flush time first then
-        // always sees checkpoint_time >= checkpoint_flush_time.
         self.checkpoint_time.inc_by(total_ms as i64);
-        self.checkpoint_flush_time.inc_by(flush_ms as i64);
         self.checkpoint_last_duration_ms.set(total_ms as i64);
     }
 
@@ -1086,15 +1085,13 @@ mod tests {
         let count = metrics.checkpoint_count.get();
         let fail_count = metrics.checkpoint_fail_count.get();
         let time = metrics.checkpoint_time.get();
-        let flush_time = metrics.checkpoint_flush_time.get();
 
-        metrics.record_checkpoint(3, 10, true);
-        metrics.record_checkpoint(4, 5, false);
+        metrics.record_checkpoint(10, true);
+        metrics.record_checkpoint(5, false);
 
         assert!(metrics.checkpoint_count.get() >= count + 2);
         assert!(metrics.checkpoint_fail_count.get() > fail_count);
         assert!(metrics.checkpoint_time.get() >= time + 15);
-        assert!(metrics.checkpoint_flush_time.get() >= flush_time + 7);
     }
 
     fn live_worker(ip: &str, rpc_port: u32, scheduled_bytes: i64) -> WorkerInfo {

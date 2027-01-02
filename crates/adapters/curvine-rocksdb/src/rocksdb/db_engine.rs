@@ -308,16 +308,13 @@ impl DBEngine {
         &self.conf.data_dir
     }
 
-    // Create a checkpoint.
+    /// Create a checkpoint and return its directory.
+    ///
+    /// With WAL disabled the database is SST-only, so RocksDB's default
+    /// checkpoint API flushes the memtables itself. With WAL enabled the
+    /// checkpoint carries the WAL files and `log_size_for_flush = u64::MAX`
+    /// skips that flush; the WAL is replayed when the checkpoint is restored.
     pub fn create_checkpoint(&self, id: u64) -> CommonResult<String> {
-        self.flush(true)?;
-        self.create_flushed_checkpoint(id)
-    }
-
-    // Create a checkpoint without flushing first. The caller must call `flush(true)`
-    // before, so the checkpoint holds every write. Callers that time the flush and the
-    // checkpoint separately use this; everyone else uses `create_checkpoint`.
-    pub fn create_flushed_checkpoint(&self, id: u64) -> CommonResult<String> {
         let checkpoint_path = self.get_checkpoint_path(id);
         let existed = FileUtils::exists(&checkpoint_path);
 
@@ -331,7 +328,11 @@ impl DBEngine {
 
         FileUtils::create_parent_dir(&checkpoint_path, true)?;
         let checkpoint = try_err!(Checkpoint::new(&self.db));
-        checkpoint.create_checkpoint(&checkpoint_path)?;
+        if self.conf.disable_wal {
+            try_err!(checkpoint.create_checkpoint(&checkpoint_path));
+        } else {
+            try_err!(checkpoint.create_checkpoint_with_log_size(&checkpoint_path, u64::MAX));
+        }
 
         info!(
             "created checkpoint successfully, id: {}, path: {}, existed_before: {}",
@@ -648,7 +649,36 @@ impl Iterator for RocksIterator<'_> {
 #[cfg(test)]
 mod tests {
     use super::DBEngine;
+    use crate::rocksdb::DBConf;
+    use curvine_core_error::CommonResult;
+    use curvine_runtime::common::Utils;
     use rocksdb::statistics::Ticker;
+
+    #[test]
+    fn checkpoint_with_wal_restores_unflushed_writes() -> CommonResult<()> {
+        let dir = Utils::test_sub_dir(format!("db-engine-wal-{}", Utils::rand_str(8)));
+        let conf = DBConf::new(&dir).set_disable_wal(false);
+        let mut db = DBEngine::new(conf, true)?;
+        db.put(b"wal-key", b"wal-value")?;
+
+        let checkpoint = db.create_checkpoint(1)?;
+        let has_wal = std::fs::read_dir(&checkpoint)?
+            .filter_map(|e| e.ok())
+            .any(|entry| entry.file_name().to_string_lossy().ends_with(".log"));
+        assert!(
+            has_wal,
+            "WAL-enabled checkpoint must carry a WAL file: {}",
+            checkpoint
+        );
+
+        db.restore(&checkpoint)?;
+        assert_eq!(
+            db.get(b"wal-key")?,
+            Some(b"wal-value".to_vec()),
+            "unflushed writes must survive restore through WAL replay"
+        );
+        Ok(())
+    }
 
     #[test]
     fn parse_statistics_ticker_reads_stall_micros() {

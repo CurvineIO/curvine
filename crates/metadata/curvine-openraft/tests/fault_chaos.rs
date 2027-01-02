@@ -53,7 +53,7 @@ impl TestNode {
     async fn shutdown(mut self) {
         self.node.shutdown().await.unwrap();
         self.stop.notify_one();
-        self.listener.wait_shutdown().await.unwrap();
+        self.listener.wait_stop().await.unwrap();
     }
 }
 
@@ -119,7 +119,9 @@ async fn start_node(peer: &RaftPeer, peers: &[RaftPeer], rt: Arc<Runtime>) -> Te
         .unwrap()
         .with_node_id(peer.id);
     let kv_dir = Utils::test_sub_dir(format!("openraft-fault-chaos-kv-{}", Utils::rand_id()));
-    let db = DBEngine::new(DBConf::new(kv_dir), true).unwrap();
+    let kv_conf = DBConf::new(kv_dir);
+    let checkpoint_root = kv_conf.checkpoint_dir.clone();
+    let db = DBEngine::new(kv_conf, true).unwrap();
     let sm = KVStateMachine::new(db, log_storage.clone(), peer.id);
 
     let node = RaftNode::build(conf.clone(), log_storage, sm, factory.clone())
@@ -132,6 +134,7 @@ async fn start_node(peer: &RaftPeer, peers: &[RaftPeer], rt: Arc<Runtime>) -> Te
         factory,
         conf,
         LimitConf::new(64, 1024),
+        checkpoint_root,
     )
     .start_with_stop();
     listener.wait_startup().await.unwrap();
