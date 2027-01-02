@@ -605,14 +605,17 @@ pub async fn handle_get_list_buckets<
             };
 
             match quick_xml::se::to_string(&res) {
-                Ok(v) => match resp.get_body_writer().await {
-                    Ok(mut w) => {
-                        if let Err(err) = w.poll_write(v.as_bytes()).await {
-                            log::info!("write to client body error {err}");
+                Ok(v) => {
+                    resp.set_header("content-type", "application/xml");
+                    match resp.get_body_writer().await {
+                        Ok(mut w) => {
+                            if let Err(err) = w.poll_write(v.as_bytes()).await {
+                                log::info!("write to client body error {err}");
+                            }
                         }
+                        Err(e) => log::error!("get_body_writer error: {e}"),
                     }
-                    Err(e) => log::error!("get_body_writer error: {e}"),
-                },
+                }
                 Err(e) => {
                     log::error!("xml serde error: {e}");
                     send_error(resp, "failed to serialize the buckets response").await;
@@ -1228,16 +1231,19 @@ pub async fn handle_multipart_create_session<
             };
 
             let is_err = match quick_xml::se::to_string(&r) {
-                Ok(content) => match resp.get_body_writer().await {
-                    Ok(mut w) => {
-                        let _ = w.poll_write(content.as_bytes()).await;
-                        None
+                Ok(content) => {
+                    resp.set_header("content-type", "application/xml");
+                    match resp.get_body_writer().await {
+                        Ok(mut w) => {
+                            let _ = w.poll_write(content.as_bytes()).await;
+                            None
+                        }
+                        Err(err) => {
+                            log::error!("get body writer error {err}");
+                            Some(())
+                        }
                     }
-                    Err(err) => {
-                        log::error!("get body writer error {err}");
-                        Some(())
-                    }
-                },
+                }
                 Err(err) => {
                     log::error!("xml encode error {err}");
                     Some(())
@@ -1601,6 +1607,7 @@ pub async fn handle_multipart_complete_session<
 
                                 match quick_xml::se::to_string(&r) {
                                     Ok(content) => {
+                                        resp.set_header("content-type", "application/xml");
                                         let err = match resp.get_body_writer().await {
                                             Ok(mut w) => {
                                                 let _ = w.poll_write(content.as_bytes()).await;
@@ -2491,6 +2498,117 @@ mod tests {
         assert!(xml.starts_with(root), "{xml}");
         assert!(xml.contains("<Name>b</Name>"), "{xml}");
         assert!(!xml.contains("<xmlns>"), "{xml}");
+    }
+
+    #[tokio::test]
+    async fn xml_responses_set_application_xml_content_type() {
+        struct MockMultipart;
+
+        #[async_trait::async_trait]
+        impl MultiUploadObjectHandler for MockMultipart {
+            async fn handle_create_session(
+                &self,
+                _bucket: String,
+                _key: String,
+            ) -> Result<String, String> {
+                Ok("upload-1".to_string())
+            }
+
+            async fn handle_upload_part<R: crate::utils::io::PollRead + Send>(
+                &self,
+                _bucket: String,
+                _key: String,
+                _upload_id: String,
+                _part_number: u32,
+                _body: &mut R,
+                _expect: crate::utils::temp_storage::StageExpect<'_>,
+            ) -> Result<String, String> {
+                unreachable!("not called")
+            }
+
+            async fn handle_complete(
+                &self,
+                _bucket: String,
+                _key: String,
+                _upload_id: String,
+                _data: Vec<(String, u32)>,
+                _opts: MultiUploadObjectCompleteOption,
+            ) -> Result<String, String> {
+                Ok("\"etag-1\"".to_string())
+            }
+
+            async fn handle_abort(
+                &self,
+                _bucket: String,
+                _key: String,
+                _upload_id: String,
+            ) -> Result<(), String> {
+                unreachable!("not called")
+            }
+        }
+
+        // 1. ListBuckets
+        let req = crate::http::axum::Request::from(
+            axum::http::Request::builder()
+                .uri("/")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        );
+        let mut resp = crate::http::axum::Response::default();
+        handle_get_list_buckets(req, &mut resp, &OneBucket).await;
+        let response: axum::response::Response = resp.into();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("application/xml"),
+            "ListBuckets must set Content-Type: application/xml"
+        );
+
+        // 2. CreateMultipartUpload
+        let req = crate::http::axum::Request::from(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/b/k?uploads")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        );
+        let mut resp = crate::http::axum::Response::default();
+        handle_multipart_create_session(req, &mut resp, &MockMultipart).await;
+        let response: axum::response::Response = resp.into();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("application/xml"),
+            "CreateMultipartUpload must set Content-Type: application/xml"
+        );
+
+        // 3. CompleteMultipartUpload
+        let complete_xml = "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"d41d8cd98f00b204e9800998ecf8427e\"</ETag></Part></CompleteMultipartUpload>";
+        let req = crate::http::axum::Request::from(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/b/k?uploadId=upload-1")
+                .body(axum::body::Body::from(complete_xml))
+                .unwrap(),
+        );
+        let mut resp = crate::http::axum::Response::default();
+        handle_multipart_complete_session(req, &mut resp, &MockMultipart).await;
+        let response: axum::response::Response = resp.into();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("application/xml"),
+            "CompleteMultipartUpload must set Content-Type: application/xml"
+        );
     }
 
     struct Headers(HashMap<String, String>);
