@@ -29,7 +29,7 @@
 use super::compio_admission::ReadAdmission;
 use super::compio_dispatch::{CompioConnectionIo, CompioDispatch};
 use super::compio_frame::{CompioReadProgress, CompioRpcFrame, ReceiveTimeoutKind, SendProgress};
-use super::compio_shard::{stopping, CompioShards, ShardsStopped};
+use super::compio_shard::{shard_id, stopping, CompioShards, ShardsStopped};
 use crate::handler::stream_handler::{dispatch, frame_size, limit_response};
 use crate::handler::MessageHandler;
 use crate::message::{Builder, Message};
@@ -164,12 +164,8 @@ async fn serve_requests<M: MessageHandler>(
     let socket = stream.clone();
     let (mut reader, mut writer) = stream.into_split();
     let reads = ReadAdmission::of_current_shard(settings.read_ops, settings.read_bytes);
-    let thread = std::thread::current();
-    let shard = thread.name().and_then(|name| name.rsplit('-').next());
-    let io = CompioConnectionIo::new(reads).with_metrics(ShardMetrics::new(
-        settings.stage_metrics,
-        shard.unwrap_or("0"),
-    ));
+    let io = CompioConnectionIo::new(reads)
+        .with_metrics(ShardMetrics::new(settings.stage_metrics, shard_id()));
     let metrics = RequestMetrics::new(settings.stage_metrics, NetworkBackend::Compio);
     let metrics = metrics.as_ref();
     let mut state = M::CompioState::default();
@@ -1947,7 +1943,7 @@ mod tests {
         // Answered in order, so the read's response has been accounted for.
         assert!(call(&mut client, &request(ECHO, 3, b"")).is_success());
 
-        let metrics = ShardMetrics::new(true, "0").unwrap();
+        let metrics = ShardMetrics::new(true, 0).unwrap();
         assert!(metrics.admission.get_sample_count() >= 1);
         assert!(metrics.io.get_sample_count() >= 1);
         assert_eq!(metrics.read_bytes.get(), 0);

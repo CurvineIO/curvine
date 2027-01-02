@@ -62,6 +62,13 @@ pub(super) fn stopping() -> CancellationToken {
     STOPPING.with(Clone::clone)
 }
 
+thread_local!(static SHARD_ID: Cell<usize> = const { Cell::new(0) });
+
+/// The index of the shard of the calling thread.
+pub(super) fn shard_id() -> usize {
+    SHARD_ID.get()
+}
+
 /// A connection on its way to a shard.
 struct Attachment<C> {
     stream: StdTcpStream,
@@ -217,6 +224,7 @@ impl<C: Send + 'static> Shard<C> {
         thread::Builder::new()
             .name(format!("orpc-compio-{id}"))
             .spawn(move || {
+                SHARD_ID.set(id);
                 run_shard(config, attachments, serve, ready);
                 drop(stopped);
             })
@@ -515,8 +523,8 @@ pub(super) fn allowed_cpus() -> IOResult<Vec<usize>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        allowed_cpus, select_cpus, stopping, CompioShards, Shard, ShardConfig, ShardsStopped,
-        SHUTDOWN_GRACE,
+        allowed_cpus, select_cpus, shard_id, stopping, CompioShards, Shard, ShardConfig,
+        ShardsStopped, SHUTDOWN_GRACE,
     };
     use crate::server::compio_file::CompioLocalFile;
     use crate::server::compio_test_util::ring_runtime;
@@ -706,6 +714,23 @@ mod tests {
         assert_stops(stopped);
         // The connection task ended because its socket was shut down.
         assert!(started.elapsed() < SHUTDOWN_GRACE);
+    }
+
+    #[test]
+    fn each_shard_thread_knows_its_index() {
+        if ring_runtime().is_none() || allowed_cpus().unwrap().len() < 2 {
+            return;
+        }
+        let (shards, _stopped) =
+            CompioShards::start(&conf(2), |_stream, ids: mpsc::Sender<usize>| async move {
+                ids.send(shard_id()).unwrap();
+            })
+            .unwrap();
+        let (ids, served) = mpsc::channel();
+        for expected in [0, 1, 0] {
+            let _client = attach(&shards, ids.clone());
+            assert_eq!(served.recv_timeout(WAIT).unwrap(), expected);
+        }
     }
 
     #[test]

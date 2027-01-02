@@ -143,15 +143,16 @@ pub(crate) struct ShardMetrics {
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
 impl ShardMetrics {
     /// `None` when disabled.
-    pub(crate) fn new(enabled: bool, shard: &str) -> Option<Self> {
+    pub(crate) fn new(enabled: bool, shard: usize) -> Option<Self> {
         if !enabled {
             return None;
         }
         let all = registered()?;
+        let shard = shard.to_string();
         Some(Self {
-            connections: all.connections.with_label_values(&[shard]),
-            read_ops: all.read_ops.with_label_values(&[shard]),
-            read_bytes: all.read_bytes.with_label_values(&[shard]),
+            connections: all.connections.with_label_values(&[&shard]),
+            read_ops: all.read_ops.with_label_values(&[&shard]),
+            read_bytes: all.read_bytes.with_label_values(&[&shard]),
             admission: all.read_stages.with_label_values(&["admission"]),
             io: all.read_stages.with_label_values(&["io"]),
         })
