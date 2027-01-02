@@ -1350,11 +1350,16 @@ impl UnifiedFileSystem {
                     }
                     let res = mount.ufs()?.rename(&src_ufs, &dst_ufs).await?;
 
-                    // The cv entry only mirrors ufs data here; purge it instead
-                    // of leaving an orphan in the recycle bin.
-                    if let Err(e) = self.cv.delete_with_opts(src, true, true).await {
-                        if !matches!(e, FsError::FileNotFound(_)) {
-                            warn!("failed to delete cache for {}: {}", src, e);
+                    // The cv entries only mirror ufs data here; purge both src
+                    // and any overwritten dst cache instead of leaving an orphan
+                    // or serving stale cached bytes for dst on later reads.
+                    if res {
+                        for cache_path in [&src_canonical, &dst_canonical] {
+                            if let Err(e) = self.cv.delete_with_opts(cache_path, true, true).await {
+                                if !matches!(e, FsError::FileNotFound(_)) {
+                                    warn!("failed to delete cache for {}: {}", cache_path, e);
+                                }
+                            }
                         }
                     }
 
