@@ -451,6 +451,9 @@ impl ClientConf {
         if self.max_read_parallel <= 0 {
             self.max_read_parallel = Self::DEFAULT_MAX_READ_PARALLEL;
         }
+        if self.master_conn_pool_size == 0 {
+            return err_box!("client.master_conn_pool_size must be greater than zero");
+        }
 
         self.block_size = ByteUnit::from_str(&self.block_size_str)?.as_byte() as i64;
 

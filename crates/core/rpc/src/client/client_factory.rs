@@ -39,6 +39,7 @@ impl ClientPool {
 
 impl ClientPool {
     pub fn new(size: usize) -> Self {
+        let size = size.max(1);
         let mut clients = vec![];
         for _ in 0..size {
             clients.push(None);
@@ -351,6 +352,36 @@ mod tests {
             assert!(pool.clients[1]
                 .as_ref()
                 .is_some_and(|pooled| pooled.same_connection(&second)));
+        });
+
+        let _ = release_server.send(());
+        server.join().unwrap();
+        drop(factory);
+        drop(runtime);
+    }
+
+    #[test]
+    fn zero_conn_size_clamps_pool_to_one_instead_of_panicking() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr: InetAddr = listener.local_addr().unwrap().into();
+        let (release_server, wait_for_release) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (_conn, _) = listener.accept().unwrap();
+            wait_for_release.recv().unwrap();
+        });
+
+        let conf = ClientConf {
+            io_threads: 1,
+            worker_threads: 1,
+            conn_size: 0,
+            ..Default::default()
+        };
+        let factory = ClientFactory::new(conf);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let first = factory.get(&addr).await.unwrap();
+            let second = factory.get(&addr).await.unwrap();
+            assert!(first.same_connection(&second));
         });
 
         let _ = release_server.send(());
