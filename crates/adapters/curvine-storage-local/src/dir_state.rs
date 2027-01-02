@@ -128,18 +128,35 @@ impl BdevOffsetAllocator {
 
         // Fall back to bump
         let offset = inner.cursor;
-        let end = offset.checked_add(aligned_size).ok_or_else(|| {
-            format!(
-                "bdev allocation overflow: offset {}, size {}",
-                offset, aligned_size
-            )
-        })?;
-        if end > inner.capacity {
-            return Err(format!(
-                "bdev full: need {} bytes at offset {}, capacity {}",
-                aligned_size, offset, inner.capacity
-            ));
+        let end = offset.checked_add(aligned_size);
+        if end.is_none_or(|end| end > inner.capacity) {
+            // Reclaim a trailing free-list hole adjacent to `cursor` so
+            // contiguous free space across `[tail_off..capacity)` is usable
+            // without falsely reporting `bdev full`.
+            if let Some((&tail_off, &tail_size)) = inner.free_list.last_key_value() {
+                if tail_off.checked_add(tail_size) == Some(inner.cursor) {
+                    if let Some(reclaimed_end) = tail_off.checked_add(aligned_size) {
+                        if reclaimed_end <= inner.capacity {
+                            inner.free_list.remove(&tail_off);
+                            inner.cursor = reclaimed_end;
+                            inner.map.insert(block_id, (tail_off, aligned_size));
+                            return Ok(tail_off);
+                        }
+                    }
+                }
+            }
+            return match end {
+                Some(_) => Err(format!(
+                    "bdev full: need {} bytes at offset {}, capacity {}",
+                    aligned_size, offset, inner.capacity
+                )),
+                None => Err(format!(
+                    "bdev allocation overflow: offset {}, size {}",
+                    offset, aligned_size
+                )),
+            };
         }
+        let end = end.unwrap();
         inner.cursor = end;
         inner.map.insert(block_id, (offset, aligned_size));
         Ok(offset)
@@ -521,5 +538,34 @@ mod test {
         // Small allocs still work
         assert_eq!(a.allocate(5, 4096).unwrap(), 0);
         assert_eq!(a.allocate(6, 4096).unwrap(), 8192);
+    }
+
+    #[test]
+    fn allocate_reclaims_trailing_free_space_on_empty_bdev() {
+        let a = BdevOffsetAllocator::new(16384, 4096);
+        a.allocate(1, 4096).unwrap();
+        a.allocate(2, 4096).unwrap();
+        a.free(1);
+        a.free(2);
+        assert_eq!(a.allocated_count(), 0);
+
+        // Entire 16 KiB bdev is free ([0..8192) in free_list + [8192..16384) unbumped).
+        assert_eq!(a.allocate(3, 12288).unwrap(), 0);
+        assert_eq!(a.cursor(), 12288);
+        assert_eq!(a.free_list_size(), 0);
+        assert_eq!(a.allocate(4, 4096).unwrap(), 12288);
+    }
+
+    #[test]
+    fn allocate_merges_trailing_hole_with_unbumped_tail() {
+        let a = BdevOffsetAllocator::new(16384, 4096);
+        a.allocate(1, 4096).unwrap(); // [0..4096)
+        a.allocate(2, 4096).unwrap(); // [4096..8192), cursor=8192
+        a.free(2); // trailing hole [4096..8192) + unbumped [8192..16384) = 12288 contiguous bytes
+
+        assert_eq!(a.allocate(3, 12288).unwrap(), 4096);
+        assert_eq!(a.cursor(), 16384);
+        assert_eq!(a.free_list_size(), 0);
+        assert!(a.allocate(4, 4096).is_err());
     }
 }
