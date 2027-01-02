@@ -819,23 +819,23 @@ impl S3Handlers {
     ) -> Result<String, String> {
         use curvine_fs_api::Reader;
 
-        let src = self
-            .cv_object_path(source_bucket, source_key)
-            .map_err(|e| format!("Invalid copy source: {e}"))?;
-        let dst = self
-            .cv_object_path(dest_bucket, dest_key)
-            .map_err(|e| format!("Invalid copy destination: {e}"))?;
-        // The staging prefix is reserved; a copy cannot create an object that
-        // listings would have to hide.
-        reject_reserved_key(dest_key)?;
-
-        let status = self.fs.get_status(&src).await.map_err(|_| {
-            format!("NoSuchKey: copy source {source_bucket}/{source_key} does not exist")
-        })?;
+        let (src, dst, status) = resolve_copy_object_source(
+            source_bucket,
+            source_key,
+            dest_bucket,
+            dest_key,
+            |bucket| self.cv_bucket_path(bucket),
+            |bucket, key| self.cv_object_path(bucket, key),
+            |path| async move { self.fs.get_status(&path).await },
+        )
+        .await?;
 
         // `x-amz-copy-source-if-*` constrains the SOURCE object, not the
         // destination, so the conditions are evaluated against `src`.
-        if let Some(code) = self.evaluate_preconditions(&src, source_conditions).await {
+        let source_etag = crate::utils::s3_utils::generate_etag(&status);
+        if let Some(code) =
+            evaluate_precondition_headers(source_conditions, Some(&source_etag), Some(status.mtime))
+        {
             return Err(format!(
                 "PreconditionFailed: copy source condition returned {code}"
             ));
@@ -1199,6 +1199,58 @@ fn copy_lookup_error(err: curvine_error::FsError, missing: &str) -> String {
         curvine_error::FsError::FileNotFound(_) => missing.to_string(),
         other => format!("Failed to stat copy path: {other}"),
     }
+}
+
+/// Validate `CopyObject` source/destination buckets and source key before
+/// creating any staging file.
+///
+/// Mirrors `upload_part_copy`: both buckets must already exist as directories
+/// (preventing `create(&staging, true)` from materializing ghost buckets when
+/// `dest_bucket` is absent), transient stat errors remain retryable 500s via
+/// `copy_lookup_error`, and a directory source maps to `NoSuchKey` (404)
+/// instead of failing later in `open()` with 500.
+async fn resolve_copy_object_source<FB, FO, FS, Fut>(
+    source_bucket: &str,
+    source_key: &str,
+    dest_bucket: &str,
+    dest_key: &str,
+    cv_bucket_path: FB,
+    cv_object_path: FO,
+    mut stat: FS,
+) -> Result<(Path, Path, curvine_model::FileStatus), String>
+where
+    FB: Fn(&str) -> FsResult<Path>,
+    FO: Fn(&str, &str) -> FsResult<Path>,
+    FS: FnMut(Path) -> Fut,
+    Fut: std::future::Future<Output = FsResult<curvine_model::FileStatus>>,
+{
+    // The staging prefix is reserved; a copy cannot create an object that
+    // listings would have to hide.
+    reject_reserved_key(dest_key)?;
+    let dst = cv_object_path(dest_bucket, dest_key)
+        .map_err(|e| format!("InvalidArgument: invalid copy destination: {e}"))?;
+
+    for bucket in [dest_bucket, source_bucket] {
+        let path = cv_bucket_path(bucket).map_err(|_| NO_SUCH_BUCKET.to_string())?;
+        if !stat(path)
+            .await
+            .map_err(|e| copy_lookup_error(e, NO_SUCH_BUCKET))?
+            .is_dir
+        {
+            return Err(NO_SUCH_BUCKET.to_string());
+        }
+    }
+
+    let missing = || format!("NoSuchKey: copy source {source_bucket}/{source_key} does not exist");
+    let src = cv_object_path(source_bucket, source_key).map_err(|_| missing())?;
+    let status = stat(src.clone())
+        .await
+        .map_err(|e| copy_lookup_error(e, &missing()))?;
+    if status.is_dir {
+        return Err(missing());
+    }
+
+    Ok((src, dst, status))
 }
 
 /// The `(start, length)` an `x-amz-copy-source-range` selects from a source of
@@ -2243,5 +2295,161 @@ mod part_validation_tests {
                 "{r}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn copy_object_validates_buckets_and_rejects_directory_sources() {
+        use super::{resolve_copy_object_source, NO_SUCH_BUCKET};
+        use crate::s3::s3_api::status_for_error;
+        use curvine_error::{FsError, FsResult};
+        use curvine_fs_api::Path;
+        use curvine_model::FileStatus;
+        use std::collections::HashMap;
+
+        let bucket_path = |b: &str| {
+            if b.is_empty() || b.contains('/') {
+                Err(FsError::invalid_path(b, "invalid bucket"))
+            } else {
+                Ok(Path::from_str(format!("/{b}"))?)
+            }
+        };
+        let object_path = |b: &str, k: &str| {
+            if b.is_empty() || k.is_empty() || b.contains('/') {
+                Err(FsError::invalid_path(b, "invalid object path"))
+            } else {
+                Ok(Path::from_str(format!("/{b}/{k}"))?)
+            }
+        };
+
+        let mut entries: HashMap<String, FsResult<FileStatus>> = HashMap::new();
+        entries.insert(
+            "/src-bucket".to_string(),
+            Ok(FileStatus::with_name(1, "src-bucket".into(), true)),
+        );
+        entries.insert(
+            "/dst-bucket".to_string(),
+            Ok(FileStatus::with_name(2, "dst-bucket".into(), true)),
+        );
+        entries.insert(
+            "/file-not-bucket".to_string(),
+            Ok(FileStatus::with_name(3, "file-not-bucket".into(), false)),
+        );
+        entries.insert(
+            "/src-bucket/dir".to_string(),
+            Ok(FileStatus::with_name(4, "dir".into(), true)),
+        );
+        entries.insert(
+            "/src-bucket/dir/obj.bin".to_string(),
+            Ok(FileStatus::with_name(5, "obj.bin".into(), false)),
+        );
+        entries.insert(
+            "/src-bucket/transient".to_string(),
+            Err(FsError::common("master timeout")),
+        );
+
+        let lookup = |entries: &HashMap<String, FsResult<FileStatus>>| {
+            let snapshot: HashMap<String, Result<FileStatus, String>> = entries
+                .iter()
+                .map(|(k, v)| (k.clone(), v.as_ref().cloned().map_err(|e| e.to_string())))
+                .collect();
+            move |path: Path| {
+                let key = path.path().to_string();
+                let res = match snapshot.get(&key) {
+                    Some(Ok(st)) => Ok(st.clone()),
+                    Some(Err(msg)) => Err(FsError::common(msg.clone())),
+                    None => Err(FsError::file_not_found(key)),
+                };
+                async move { res }
+            }
+        };
+
+        // 1. Missing destination bucket must fail with 404 NoSuchBucket (never create a ghost bucket).
+        let err = resolve_copy_object_source(
+            "src-bucket",
+            "dir/obj.bin",
+            "ghost-bucket",
+            "copied.bin",
+            bucket_path,
+            object_path,
+            lookup(&entries),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, NO_SUCH_BUCKET);
+        assert_eq!(status_for_error(&err), 404);
+
+        // 2. Missing source bucket must fail with 404 NoSuchBucket (not NoSuchKey).
+        let err = resolve_copy_object_source(
+            "missing-src",
+            "dir/obj.bin",
+            "dst-bucket",
+            "copied.bin",
+            bucket_path,
+            object_path,
+            lookup(&entries),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, NO_SUCH_BUCKET);
+        assert_eq!(status_for_error(&err), 404);
+
+        // 3. Regular file at bucket path is not a bucket -> NoSuchBucket.
+        let err = resolve_copy_object_source(
+            "src-bucket",
+            "dir/obj.bin",
+            "file-not-bucket",
+            "copied.bin",
+            bucket_path,
+            object_path,
+            lookup(&entries),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, NO_SUCH_BUCKET);
+
+        // 4. Implicit prefix directory as copy source must return 404 NoSuchKey (not 500 on open).
+        let err = resolve_copy_object_source(
+            "src-bucket",
+            "dir",
+            "dst-bucket",
+            "copied.bin",
+            bucket_path,
+            object_path,
+            lookup(&entries),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.starts_with("NoSuchKey:"), "{err}");
+        assert_eq!(status_for_error(&err), 404);
+
+        // 5. Transient RPC/storage stat error must stay a retryable 500 (not false 404 NoSuchKey).
+        let err = resolve_copy_object_source(
+            "src-bucket",
+            "transient",
+            "dst-bucket",
+            "copied.bin",
+            bucket_path,
+            object_path,
+            lookup(&entries),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status_for_error(&err), 500, "{err}");
+
+        // 6. Existing buckets and regular file source succeed.
+        let (src, dst, status) = resolve_copy_object_source(
+            "src-bucket",
+            "dir/obj.bin",
+            "dst-bucket",
+            "copied.bin",
+            bucket_path,
+            object_path,
+            lookup(&entries),
+        )
+        .await
+        .unwrap();
+        assert_eq!(src.path(), "/src-bucket/dir/obj.bin");
+        assert_eq!(dst.path(), "/dst-bucket/copied.bin");
+        assert!(!status.is_dir);
     }
 }
