@@ -599,6 +599,20 @@ pub fn get_uid_by_name(username: &str) -> Option<u32> {
     }
 }
 
+/// Cached UID lookup without calling NSS. Outer `None` means cache absent/expired.
+pub fn peek_uid_by_name(username: &str) -> Option<Option<u32>> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::nss_cache::UID_BY_NAME.peek(username)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = username;
+        None
+    }
+}
+
 /// Get username by UID (cached `getpwuid_r`).
 pub fn get_username_by_uid(uid: u32) -> Option<String> {
     #[cfg(target_os = "linux")]
@@ -607,6 +621,20 @@ pub fn get_username_by_uid(uid: u32) -> Option<String> {
             nss_not_found(nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid)))
                 .map(|u| u.map(|u| u.name))
         })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = uid;
+        None
+    }
+}
+
+/// Cached username lookup without calling NSS. Outer `None` means cache absent/expired.
+pub fn peek_username_by_uid(uid: u32) -> Option<Option<String>> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::nss_cache::NAME_BY_UID.peek(&uid)
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -633,6 +661,20 @@ pub fn get_gid_by_name(groupname: &str) -> Option<u32> {
     }
 }
 
+/// Cached GID lookup without calling NSS. Outer `None` means cache absent/expired.
+pub fn peek_gid_by_name(groupname: &str) -> Option<Option<u32>> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::nss_cache::GID_BY_NAME.peek(groupname)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = groupname;
+        None
+    }
+}
+
 /// Get group name by GID (cached `getgrgid_r`).
 pub fn get_groupname_by_gid(gid: u32) -> Option<String> {
     #[cfg(target_os = "linux")]
@@ -643,6 +685,20 @@ pub fn get_groupname_by_gid(gid: u32) -> Option<String> {
             )))
             .map(|g| g.map(|g| g.name))
         })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = gid;
+        None
+    }
+}
+
+/// Cached groupname lookup without calling NSS. Outer `None` means cache absent/expired.
+pub fn peek_groupname_by_gid(gid: u32) -> Option<Option<String>> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::nss_cache::NAME_BY_GID.peek(&gid)
     }
 
     #[cfg(not(target_os = "linux"))]

@@ -23,6 +23,7 @@ use crate::fuse_metrics::{
     INVAL_REASON_MKDIR, INVAL_REASON_RELEASE, INVAL_REASON_RENAME, INVAL_REASON_RESIZE,
     INVAL_REASON_SYMLINK, INVAL_REASON_UNLINK,
 };
+use crate::fuse_utils::{CallerCredentials, CallerProcessStatus};
 use crate::raw::fuse_abi::*;
 use crate::raw::FuseDirentList;
 use crate::session::{FuseBuf, FuseResponse};
@@ -59,6 +60,64 @@ struct ReaddirEntry {
     is_child: bool,
 }
 
+const READDIR_MAX_IDENTITY_RESOLUTION_ROUNDS: usize = 4;
+
+#[derive(Default)]
+struct ReaddirIdentities {
+    uids: HashMap<String, u32>,
+    gids: HashMap<String, u32>,
+}
+
+impl ReaddirIdentities {
+    fn cached(&mut self, conf: &FuseConf, status: &FileStatus) -> Option<(u32, u32)> {
+        if !self.uids.contains_key(&status.owner) {
+            if let Some(uid) = FuseUtils::cached_status_uid(conf.uid, &status.owner) {
+                self.uids.insert(status.owner.clone(), uid);
+            }
+        }
+        if !self.gids.contains_key(&status.group) {
+            if let Some(gid) = FuseUtils::cached_status_gid(conf.gid, &status.group) {
+                self.gids.insert(status.group.clone(), gid);
+            }
+        }
+        Some((
+            *self.uids.get(&status.owner)?,
+            *self.gids.get(&status.group)?,
+        ))
+    }
+
+    async fn resolve(&mut self, conf: &FuseConf, status: &FileStatus) -> (u32, u32) {
+        let uid = self.uids.get(&status.owner).copied();
+        let gid = self.gids.get(&status.group).copied();
+        let (uid, gid) = tokio::join!(
+            async {
+                match uid {
+                    Some(uid) => uid,
+                    None => FuseUtils::resolve_status_uid_async(conf.uid, &status.owner).await,
+                }
+            },
+            async {
+                match gid {
+                    Some(gid) => gid,
+                    None => FuseUtils::resolve_status_gid_async(conf.gid, &status.group).await,
+                }
+            }
+        );
+        self.uids.insert(status.owner.clone(), uid);
+        self.gids.insert(status.group.clone(), gid);
+        (uid, gid)
+    }
+}
+
+async fn status_to_attr_with_request_identities(
+    conf: &FuseConf,
+    status: &FileStatus,
+    identities: &mut ReaddirIdentities,
+) -> FuseResult<fuse_attr> {
+    let (uid, gid) = identities.resolve(conf, status).await;
+    FuseUtils::status_to_attr_with_identities(conf, status, uid, gid)
+}
+
 pub struct CurvineFileSystem {
     fs: UnifiedFileSystem,
     state: Arc<NodeState>,
@@ -81,10 +140,13 @@ impl CurvineFileSystem {
 
         let parent = self.state.fs_stat(header.nodeid, None).await?;
         let created_gid = if parent.mode & libc::S_ISGID as u32 != 0 {
-            FuseUtils::resolve_group_gid(&parent.group)
+            self.resolve_optional_gid_async(&parent.group).await
         } else {
             Some(header.gid)
         };
+        // Creation authorization needs the live effective capability set; a
+        // process can regain or drop CAP_FSETID in place without a PID change
+        // (LTP creat08/open10 switch nobody -> root in the same process).
         let caller_status = FuseUtils::caller_process_status(header.pid).await;
         let caller_in_created_group =
             created_gid.is_some_and(|gid| caller_status.in_group(header.gid, gid));
@@ -516,13 +578,15 @@ impl CurvineFileSystem {
         // the smallest dirent header bounds the number of entries the reply can hold.
         let max_fit = budget / std::mem::size_of::<fuse_dirent>();
         let mut pending = Vec::with_capacity(batch.len().min(max_fit));
+        let mut identities = ReaddirIdentities::default();
         while let Some(status) = batch.pop_front() {
             let len = FuseDirentList::dirent_len(plus, &status.name);
             if len > budget {
                 break;
             }
             budget -= len;
-            let attr = FuseUtils::status_to_attr(&self.conf, &status)?;
+            let attr = status_to_attr_with_request_identities(&self.conf, &status, &mut identities)
+                .await?;
             let is_child = status.name != FUSE_CURRENT_DIR && status.name != FUSE_PARENT_DIR;
             pending.push(ReaddirEntry {
                 status,
@@ -531,32 +595,64 @@ impl CurvineFileSystem {
             });
         }
 
-        {
-            let mut dir = self.state.dir_write();
+        let mut rounds = 0;
+        loop {
+            rounds += 1;
+            let unresolved = {
+                let mut unresolved = Vec::new();
+                let mut dir = self.state.dir_write();
 
-            // Phase 1: preflight the whole batch without mutating the dcache.
-            // A later entry may be stale (concurrent unlink); committing earlier
-            // entries first would bump their lookup refs for dirents the kernel
-            // never receives, i.e. refs it can never repay with FORGET.
-            for entry in pending.iter_mut().filter(|e| e.is_child) {
-                let display_status = dir.preview_lookup_status(
-                    header.nodeid,
-                    &entry.status.name,
-                    entry.status.as_ref(),
-                )?;
-                entry.attr = FuseUtils::status_to_attr(&self.conf, &display_status)?;
+                // Phase 1: preflight the whole batch without mutating the dcache.
+                // A later entry may be stale (concurrent unlink); committing earlier
+                // entries first would bump their lookup refs for dirents the kernel
+                // never receives, i.e. refs it can never repay with FORGET.
+                for entry in pending.iter_mut().filter(|e| e.is_child) {
+                    let display_status = dir.preview_lookup_status(
+                        header.nodeid,
+                        &entry.status.name,
+                        entry.status.as_ref(),
+                    )?;
+                    let resolved = identities.cached(&self.conf, &display_status);
+                    if let Some((uid, gid)) = resolved {
+                        entry.attr = FuseUtils::status_to_attr_with_identities(
+                            &self.conf,
+                            &display_status,
+                            uid,
+                            gid,
+                        )?;
+                    } else {
+                        unresolved.push(display_status);
+                    }
+                }
+
+                if unresolved.is_empty() {
+                    // Phase 2: commit. Any failure here is still propagated, but the
+                    // expected failure modes were already rejected by the preflight.
+                    for entry in pending.iter_mut().filter(|e| e.is_child) {
+                        let inode = dir.lookup(
+                            header.nodeid,
+                            &entry.status.name,
+                            entry.status.as_ref().clone(),
+                            plus,
+                        )?;
+                        entry.attr.ino = inode.ino;
+                    }
+                }
+                unresolved
+            };
+
+            if unresolved.is_empty() {
+                break;
             }
-
-            // Phase 2: commit. Any failure here is still propagated, but the
-            // expected failure modes were already rejected by the preflight.
-            for entry in pending.iter_mut().filter(|e| e.is_child) {
-                let inode = dir.lookup(
-                    header.nodeid,
-                    &entry.status.name,
-                    entry.status.as_ref().clone(),
-                    plus,
-                )?;
-                entry.attr.ino = inode.ino;
+            if rounds >= READDIR_MAX_IDENTITY_RESOLUTION_ROUNDS {
+                return err_fuse!(
+                    libc::EIO,
+                    "directory entry identity resolution did not converge after {} rounds",
+                    READDIR_MAX_IDENTITY_RESOLUTION_ROUNDS
+                );
+            }
+            for status in unresolved {
+                identities.resolve(&self.conf, &status).await;
             }
         }
 
@@ -593,19 +689,6 @@ impl CurvineFileSystem {
         uid != 0 || (mask & libc::X_OK as u32) != 0
     }
 
-    async fn check_permissions_on_node(
-        &self,
-        header: &fuse_in_header,
-        nodeid: u64,
-        mask: u32,
-    ) -> FuseResult<()> {
-        if header.uid == 0 || !self.conf.check_permission {
-            return Ok(());
-        }
-        let status = self.state.fs_stat(nodeid, None).await?;
-        self.check_access_permissions(&status, header, mask)
-    }
-
     async fn check_rename_permissions(
         &self,
         header: &fuse_in_header,
@@ -619,26 +702,24 @@ impl CurvineFileSystem {
             return Ok(());
         }
 
+        let caller = CallerCredentials::new(header, self.conf.check_permission);
         let dir_mask = (libc::W_OK | libc::X_OK) as u32;
-        self.check_permissions_on_node(header, old_parent, dir_mask)
+        let old_parent_status = self.state.fs_stat(old_parent, None).await?;
+        self.check_access_permissions_for_caller(&old_parent_status, header, dir_mask, &caller)
             .await?;
         let new_parent_status = if new_parent != old_parent {
-            self.check_permissions_on_node(header, new_parent, dir_mask)
+            let status = self.state.fs_stat(new_parent, None).await?;
+            self.check_access_permissions_for_caller(&status, header, dir_mask, &caller)
                 .await?;
-            self.state.fs_stat(new_parent, None).await?
+            status
         } else {
-            self.state.fs_stat(old_parent, None).await?
-        };
-        let old_parent_status = if new_parent == old_parent {
-            new_parent_status.clone()
-        } else {
-            self.state.fs_stat(old_parent, None).await?
+            old_parent_status.clone()
         };
 
         if old_parent_status.mode & libc::S_ISVTX as u32 != 0 {
             let file_status = self.state.fs_stat(old_parent, Some(old_name)).await?;
-            let parent_uid = self.resolve_file_uid(&old_parent_status.owner);
-            let file_uid = self.resolve_file_uid(&file_status.owner);
+            let parent_uid = self.resolve_file_uid_async(&old_parent_status.owner).await;
+            let file_uid = self.resolve_file_uid_async(&file_status.owner).await;
             if header.uid != parent_uid && header.uid != file_uid {
                 return err_fuse!(
                     libc::EPERM,
@@ -647,12 +728,19 @@ impl CurvineFileSystem {
             }
         }
 
-        let dest_exists =
-            flags.exchange_mode() || self.state.fs_stat(new_parent, Some(new_name)).await.is_ok();
+        let mut dest_status = if flags.exchange_mode() {
+            None
+        } else {
+            self.state.fs_stat(new_parent, Some(new_name)).await.ok()
+        };
+        let dest_exists = flags.exchange_mode() || dest_status.is_some();
         if dest_exists && new_parent_status.mode & libc::S_ISVTX as u32 != 0 {
-            let dest_status = self.state.fs_stat(new_parent, Some(new_name)).await?;
-            let parent_uid = self.resolve_file_uid(&new_parent_status.owner);
-            let dest_uid = self.resolve_file_uid(&dest_status.owner);
+            if dest_status.is_none() {
+                dest_status = Some(self.state.fs_stat(new_parent, Some(new_name)).await?);
+            }
+            let dest_status = dest_status.as_ref().expect("destination status resolved");
+            let parent_uid = self.resolve_file_uid_async(&new_parent_status.owner).await;
+            let dest_uid = self.resolve_file_uid_async(&dest_status.owner).await;
             if header.uid != parent_uid && header.uid != dest_uid {
                 return err_fuse!(
                     libc::EPERM,
@@ -662,14 +750,6 @@ impl CurvineFileSystem {
         }
 
         Ok(())
-    }
-
-    async fn check_permissions(&self, header: &fuse_in_header, mask: u32) -> FuseResult<()> {
-        if header.uid == 0 || !self.conf.check_permission {
-            return Ok(());
-        }
-        let status = self.state.fs_stat(header.nodeid, None).await?;
-        self.check_access_permissions(&status, header, mask)
     }
 
     /// Read-only FUSE opens cannot distinguish an executable load from a normal
@@ -707,14 +787,36 @@ impl CurvineFileSystem {
         ino: u64,
         header: &fuse_in_header,
     ) -> FuseResult<()> {
+        let caller = CallerCredentials::new(header, self.conf.check_permission);
+        self.check_traverse_permissions_with_caller(ino, header, &caller)
+            .await
+    }
+
+    async fn check_traverse_permissions_with_caller(
+        &self,
+        ino: u64,
+        header: &fuse_in_header,
+        caller: &CallerCredentials,
+    ) -> FuseResult<()> {
+        self.check_traverse_permissions_with_caller_and_parent(ino, header, caller)
+            .await
+            .map(|_| ())
+    }
+
+    async fn check_traverse_permissions_with_caller_and_parent(
+        &self,
+        ino: u64,
+        header: &fuse_in_header,
+        caller: &CallerCredentials,
+    ) -> FuseResult<Option<FileStatus>> {
         if header.uid == 0 || !self.conf.check_permission {
-            return Ok(());
+            return Ok(None);
         }
 
         let meta_ttl = self.conf.effective_meta_cache_ttl().as_millis() as u64;
         // Snapshot the whole ancestor chain under one read guard so traversal cost
         // does not grow lock acquisitions with path depth.
-        let (ancestors, missing) = {
+        let (ancestors, missing, cached_inos) = {
             let dir = self.state.dir_read();
             let mut dir_ino = match dir.get_inode(ino, None) {
                 None => {
@@ -724,16 +826,21 @@ impl CurvineFileSystem {
                         ino
                     );
                 }
-                Some(inode) if inode.is_root() => return Ok(()),
+                Some(inode) if inode.is_root() => return Ok(None),
                 Some(inode) => inode.parent,
             };
 
             let mut ancestors = Vec::new();
+            let mut cached_inos = Vec::new();
             let mut missing = None;
             while dir_ino != 0 {
                 match dir.get_inode(dir_ino, None) {
                     Some(inode) => {
-                        ancestors.push((dir_ino, Self::traversal_cached_status(inode, meta_ttl)));
+                        let cached = Self::traversal_cached_status(inode, meta_ttl);
+                        if cached.is_some() {
+                            cached_inos.push(dir_ino);
+                        }
+                        ancestors.push((dir_ino, cached));
                         if inode.is_root() {
                             break;
                         }
@@ -746,10 +853,11 @@ impl CurvineFileSystem {
                     }
                 }
             }
-            (ancestors, missing)
+            (ancestors, missing, cached_inos)
         };
 
-        for (dir_ino, cached_status) in ancestors {
+        let mut direct_parent_status = None;
+        for (index, (dir_ino, cached_status)) in ancestors.into_iter().enumerate() {
             let check_header = fuse_in_header {
                 uid: header.uid,
                 gid: header.gid,
@@ -757,36 +865,94 @@ impl CurvineFileSystem {
                 nodeid: dir_ino,
                 ..Default::default()
             };
-            if let Some(status) = cached_status {
-                self.check_access_permissions(&status, &check_header, libc::X_OK as u32)?;
-            } else {
-                self.check_permissions(&check_header, libc::X_OK as u32)
-                    .await?;
+            let status = match cached_status {
+                Some(status) => status,
+                None => self.state.fs_stat(dir_ino, None).await?,
+            };
+            self.check_access_permissions_for_caller(
+                &status,
+                &check_header,
+                libc::X_OK as u32,
+                caller,
+            )
+            .await?;
+            if index == 0 {
+                direct_parent_status = Some(status);
             }
         }
 
-        match missing {
-            Some(dir_ino) => err_fuse!(libc::ENOENT, "inode {} not exists", dir_ino),
-            None => Ok(()),
+        if let Some(dir_ino) = missing {
+            return err_fuse!(libc::ENOENT, "inode {} not exists", dir_ino);
         }
+
+        let dir = self.state.dir_read();
+        for dir_ino in cached_inos {
+            if let Some(inode) = dir.get_inode(dir_ino, None) {
+                let _ = inode.refresh_cache_access(meta_ttl);
+            }
+        }
+        Ok(direct_parent_status)
+    }
+
+    async fn check_access_permissions_for_caller(
+        &self,
+        status: &FileStatus,
+        header: &fuse_in_header,
+        mask: u32,
+        caller: &CallerCredentials,
+    ) -> FuseResult<()> {
+        let (file_uid, file_gid) = tokio::join!(
+            self.resolve_file_uid_async(&status.owner),
+            self.resolve_file_gid_async(&status.group)
+        );
+        let caller_status = caller.access_status(file_uid, file_gid).await;
+        self.check_access_permissions_resolved(
+            status,
+            file_uid,
+            file_gid,
+            header,
+            mask,
+            caller_status,
+        )
     }
 
     /// Check if the current user has the requested access permissions
+    #[cfg(test)]
     fn check_access_permissions(
         &self,
         status: &FileStatus,
         header: &fuse_in_header,
         mask: u32,
+        caller_status: &CallerProcessStatus,
     ) -> FuseResult<()> {
         let file_uid = self.resolve_file_uid(&status.owner);
         let file_gid = self.resolve_file_gid(&status.group);
+        self.check_access_permissions_resolved(
+            status,
+            file_uid,
+            file_gid,
+            header,
+            mask,
+            caller_status,
+        )
+    }
+
+    fn check_access_permissions_resolved(
+        &self,
+        status: &FileStatus,
+        file_uid: u32,
+        file_gid: u32,
+        header: &fuse_in_header,
+        mask: u32,
+        caller_status: &CallerProcessStatus,
+    ) -> FuseResult<()> {
         let permission_bits = self.get_effective_permission_bits(
             status.mode,
             header.uid,
             header.gid,
-            header.pid,
             file_uid,
             file_gid,
+            caller_status,
         );
 
         debug!(
@@ -852,6 +1018,100 @@ impl CurvineFileSystem {
         }
     }
 
+    async fn resolve_file_uid_async(&self, owner: &str) -> u32 {
+        if owner.is_empty() {
+            return self.conf.uid;
+        }
+        if let Ok(numeric_uid) = owner.parse::<u32>() {
+            return numeric_uid;
+        }
+        if let Some(cached) = sys::peek_uid_by_name(owner) {
+            return cached.unwrap_or_else(|| {
+                debug!(
+                    "Failed to resolve username '{}', using fallback UID {}",
+                    owner, self.conf.uid
+                );
+                self.conf.uid
+            });
+        }
+
+        let lookup_name = owner.to_string();
+        match tokio::task::spawn_blocking(move || sys::get_uid_by_name(&lookup_name)).await {
+            Ok(Some(uid)) => uid,
+            _ => {
+                debug!(
+                    "Failed to resolve username '{}', using fallback UID {}",
+                    owner, self.conf.uid
+                );
+                self.conf.uid
+            }
+        }
+    }
+
+    async fn resolve_file_gid_async(&self, group: &str) -> u32 {
+        if group.is_empty() {
+            return self.conf.gid;
+        }
+        if let Ok(numeric_gid) = group.parse::<u32>() {
+            return numeric_gid;
+        }
+        if let Some(cached) = sys::peek_gid_by_name(group) {
+            return cached.unwrap_or_else(|| {
+                debug!(
+                    "Failed to resolve group '{}', using fallback GID {}",
+                    group, self.conf.gid
+                );
+                self.conf.gid
+            });
+        }
+
+        let lookup_name = group.to_string();
+        match tokio::task::spawn_blocking(move || sys::get_gid_by_name(&lookup_name)).await {
+            Ok(Some(gid)) => gid,
+            _ => {
+                debug!(
+                    "Failed to resolve group '{}', using fallback GID {}",
+                    group, self.conf.gid
+                );
+                self.conf.gid
+            }
+        }
+    }
+
+    async fn resolve_optional_gid_async(&self, group: &str) -> Option<u32> {
+        if let Ok(gid) = group.parse::<u32>() {
+            return Some(gid);
+        }
+        if let Some(cached) = sys::peek_gid_by_name(group) {
+            return cached;
+        }
+        let lookup_name = group.to_string();
+        tokio::task::spawn_blocking(move || sys::get_gid_by_name(&lookup_name))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn resolve_username_async(&self, uid: u32) -> String {
+        if let Some(cached) = sys::peek_username_by_uid(uid) {
+            return cached.unwrap_or_else(|| uid.to_string());
+        }
+        match tokio::task::spawn_blocking(move || sys::get_username_by_uid(uid)).await {
+            Ok(Some(name)) => name,
+            _ => uid.to_string(),
+        }
+    }
+
+    async fn resolve_groupname_async(&self, gid: u32) -> String {
+        if let Some(cached) = sys::peek_groupname_by_gid(gid) {
+            return cached.unwrap_or_else(|| gid.to_string());
+        }
+        match tokio::task::spawn_blocking(move || sys::get_groupname_by_gid(gid)).await {
+            Ok(Some(name)) => name,
+            _ => gid.to_string(),
+        }
+    }
+
     /// Determine which permission bits to check based on user relationship to file.
     ///
     /// Group membership includes the caller's effective gid and supplementary groups
@@ -861,13 +1121,13 @@ impl CurvineFileSystem {
         mode: u32,
         current_uid: u32,
         current_gid: u32,
-        caller_pid: u32,
         file_uid: u32,
         file_gid: u32,
+        caller_status: &CallerProcessStatus,
     ) -> u32 {
         if current_uid == file_uid {
             (mode >> 6) & 0o7
-        } else if FuseUtils::caller_in_file_group(current_gid, file_gid, caller_pid) {
+        } else if caller_status.in_group(current_gid, file_gid) {
             // Group permissions (bits 5-7)
             (mode >> 3) & 0o7
         } else {
@@ -993,6 +1253,7 @@ impl CurvineFileSystem {
     /// bit is set and the value is not the (uid_t/gid_t)-1 sentinel; it may still equal the
     /// current id and be a no-op ownership change (see `chown_effectively_changes`).
     /// Setuid/setgid clearing uses `chown_should_clear_setid_bits` on raw `valid`.
+    #[cfg(test)]
     fn check_setattr_permission(
         check_permission: bool,
         header: &fuse_in_header,
@@ -1002,9 +1263,33 @@ impl CurvineFileSystem {
         target_uid: Option<u32>,
         target_gid: Option<u32>,
     ) -> FuseResult<()> {
+        let target_gid_in_group = target_gid.is_none_or(|gid| {
+            gid == file_gid || FuseUtils::caller_in_file_group(header.gid, gid, header.pid)
+        });
+        Self::check_setattr_permission_with_membership(
+            check_permission,
+            header,
+            file_uid,
+            file_gid,
+            valid,
+            target_uid,
+            target_gid,
+            target_gid_in_group,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_setattr_permission_with_membership(
+        check_permission: bool,
+        header: &fuse_in_header,
+        file_uid: u32,
+        file_gid: u32,
+        valid: u32,
+        target_uid: Option<u32>,
+        target_gid: Option<u32>,
+        target_gid_in_group: bool,
+    ) -> FuseResult<()> {
         let caller_uid = header.uid;
-        let caller_gid = header.gid;
-        let caller_pid = header.pid;
         if !check_permission || caller_uid == 0 {
             return Ok(());
         }
@@ -1035,7 +1320,7 @@ impl CurvineFileSystem {
                     file_uid
                 );
             }
-            if gid != file_gid && !FuseUtils::caller_in_file_group(caller_gid, gid, caller_pid) {
+            if gid != file_gid && !target_gid_in_group {
                 return err_fuse!(
                     libc::EPERM,
                     "setattr gid change denied for gid {} not in caller groups",
@@ -1140,6 +1425,7 @@ impl CurvineFileSystem {
     }
 
     /// Linux utime(2): owner/root may always set times; NULL/`*_NOW` also allow W_OK.
+    #[cfg(test)]
     fn check_utime_setattr_permission(
         check_permission: bool,
         valid: u32,
@@ -1148,21 +1434,37 @@ impl CurvineFileSystem {
         file_gid: u32,
         mode: u32,
     ) -> FuseResult<()> {
+        let in_file_group = FuseUtils::caller_in_file_group(header.gid, file_gid, header.pid);
+        Self::check_utime_setattr_permission_with_membership(
+            check_permission,
+            valid,
+            header,
+            file_uid,
+            mode,
+            in_file_group,
+        )
+    }
+
+    fn check_utime_setattr_permission_with_membership(
+        check_permission: bool,
+        valid: u32,
+        header: &fuse_in_header,
+        file_uid: u32,
+        mode: u32,
+        in_file_group: bool,
+    ) -> FuseResult<()> {
         let caller_uid = header.uid;
-        let caller_gid = header.gid;
-        let caller_pid = header.pid;
         if !check_permission || caller_uid == 0 || caller_uid == file_uid {
             return Ok(());
         }
 
         let setting_now = (valid & (FATTR_ATIME_NOW | FATTR_MTIME_NOW)) != 0;
         if setting_now {
-            let permission_bits =
-                if FuseUtils::caller_in_file_group(caller_gid, file_gid, caller_pid) {
-                    (mode >> 3) & 0o7
-                } else {
-                    mode & 0o7
-                };
+            let permission_bits = if in_file_group {
+                (mode >> 3) & 0o7
+            } else {
+                mode & 0o7
+            };
             if Self::permission_mask_allows(permission_bits, libc::W_OK as u32) {
                 return Ok(());
             }
@@ -1231,8 +1533,8 @@ impl CurvineFileSystem {
     /// on it must report 0 - including the SETATTR reply after ftruncate/fchmod
     /// on the open fd, which is why the dcache count (not the reply status)
     /// decides here.
-    fn attr_for_status(&self, ino: u64, status: &FileStatus) -> FuseResult<fuse_attr> {
-        let mut attr = FuseUtils::status_to_attr(&self.conf, status)?;
+    async fn attr_for_status(&self, ino: u64, status: &FileStatus) -> FuseResult<fuse_attr> {
+        let mut attr = FuseUtils::status_to_attr_async(&self.conf, status).await?;
         attr.ino = ino;
         if self.state.master_backed_nlink(ino) == Some(0) {
             attr.nlink = 0;
@@ -1323,8 +1625,10 @@ impl fs::FileSystem for CurvineFileSystem {
             return err_fuse!(libc::ENAMETOOLONG);
         }
 
-        self.check_permissions(op.header, libc::X_OK as u32).await?;
-
+        // With check_permission enabled, FuseConf forces the kernel
+        // default_permissions mount option, so VFS validates search permission on
+        // this parent before issuing LOOKUP. Re-checking it here would add a
+        // duplicate parent fs_stat/RPC to every cold lookup.
         let negative_entry = || fuse_entry_out {
             entry_valid: self.conf.negative_ttl.as_secs(),
             entry_valid_nsec: self.conf.negative_ttl.subsec_nanos(),
@@ -1545,7 +1849,7 @@ impl fs::FileSystem for CurvineFileSystem {
 
         let status = self.state.fs_stat_guarded(op.header.nodeid).await?;
 
-        let mut fuse_attr = self.attr_for_status(op.header.nodeid, &status)?;
+        let mut fuse_attr = self.attr_for_status(op.header.nodeid, &status).await?;
         self.state.update_writer_len(&mut fuse_attr).await;
         let (_, _, attr_valid, attr_valid_nsec) = FuseUtils::kernel_cache_timeouts(&self.conf);
         let attr = fuse_attr_out {
@@ -1564,8 +1868,11 @@ impl fs::FileSystem for CurvineFileSystem {
         self.ensure_writable_path(&path)?;
 
         let cur_status = self.state.fs_stat(op.header.nodeid, None).await?;
-        let file_uid = self.resolve_file_uid(&cur_status.owner);
-        let file_gid = self.resolve_file_gid(&cur_status.group);
+        let (file_uid, file_gid) = tokio::join!(
+            self.resolve_file_uid_async(&cur_status.owner),
+            self.resolve_file_gid_async(&cur_status.group)
+        );
+        let caller = CallerCredentials::new(op.header, self.conf.check_permission);
         // Normalize the (uid_t)-1 sentinel from chown(2)/fchown/lchown here so downstream
         // permission checks and SetAttrOpts persistence both see "attribute not present"
         // rather than the literal 4294967295.
@@ -1587,21 +1894,41 @@ impl fs::FileSystem for CurvineFileSystem {
         let skip_traverse = (op.arg.valid & FATTR_FH) != 0;
 
         if !skip_traverse {
-            self.check_traverse_permissions(op.header.nodeid, op.header)
+            self.check_traverse_permissions_with_caller(op.header.nodeid, op.header, &caller)
                 .await?;
         }
 
         if Self::is_time_only_setattr(op.arg.valid) {
-            Self::check_utime_setattr_permission(
+            let in_file_group = if op.header.uid != 0
+                && self.conf.check_permission
+                && op.header.uid != file_uid
+                && op.header.gid != file_gid
+            {
+                caller.in_group(op.header.gid, file_gid).await
+            } else {
+                op.header.gid == file_gid
+            };
+            Self::check_utime_setattr_permission_with_membership(
                 self.conf.check_permission,
                 op.arg.valid,
                 op.header,
                 file_uid,
-                file_gid,
                 cur_status.mode,
+                in_file_group,
             )?;
         } else {
-            Self::check_setattr_permission(
+            let target_gid_in_group = match target_gid {
+                Some(gid)
+                    if self.conf.check_permission
+                        && gid != file_gid
+                        && op.header.uid == file_uid
+                        && op.header.gid != gid =>
+                {
+                    caller.in_group(op.header.gid, gid).await
+                }
+                _ => true,
+            };
+            Self::check_setattr_permission_with_membership(
                 self.conf.check_permission,
                 op.header,
                 file_uid,
@@ -1609,6 +1936,7 @@ impl fs::FileSystem for CurvineFileSystem {
                 op.arg.valid,
                 target_uid,
                 target_gid,
+                target_gid_in_group,
             )?;
         }
 
@@ -1622,16 +1950,35 @@ impl fs::FileSystem for CurvineFileSystem {
             self.conf.check_permission,
             op.header.uid,
         ) {
-            self.check_access_permissions(&cur_status, op.header, libc::W_OK as u32)?;
+            self.check_access_permissions_for_caller(
+                &cur_status,
+                op.header,
+                libc::W_OK as u32,
+                &caller,
+            )
+            .await?;
         }
 
+        let owner = if (op.arg.valid & FATTR_UID) != 0 && op.arg.uid != u32::MAX {
+            Some(self.resolve_username_async(op.arg.uid).await)
+        } else {
+            None
+        };
+        let group = if (op.arg.valid & FATTR_GID) != 0 && op.arg.gid != u32::MAX {
+            Some(self.resolve_groupname_async(op.arg.gid).await)
+        } else {
+            None
+        };
         // Convert setattr to opts with UID/GID numeric fallback
-        let mut opts = FuseUtils::fuse_setattr_to_opts(op.arg)?;
+        let mut opts = FuseUtils::fuse_setattr_to_opts_with_identities(op.arg, owner, group)?;
 
         if (op.arg.valid & FATTR_MODE) != 0 {
             if let Some(mode) = opts.mode {
-                let in_file_group =
-                    FuseUtils::caller_in_file_group(op.header.gid, file_gid, op.header.pid);
+                let in_file_group = if op.header.uid != 0 && op.header.gid != file_gid {
+                    caller.in_group(op.header.gid, file_gid).await
+                } else {
+                    op.header.gid == file_gid
+                };
                 opts.mode = Some(FuseUtils::normalize_chmod_mode(
                     mode,
                     op.header.uid,
@@ -1668,7 +2015,7 @@ impl fs::FileSystem for CurvineFileSystem {
             }
         }
 
-        let mut attr = self.attr_for_status(op.header.nodeid, &status)?;
+        let mut attr = self.attr_for_status(op.header.nodeid, &status).await?;
         // Metadata-only setattr may race ahead of writer commit; never shrink below accepted bytes.
         self.state.update_writer_len(&mut attr).await;
         let (_, _, attr_valid, attr_valid_nsec) = FuseUtils::kernel_cache_timeouts(&self.conf);
@@ -1692,17 +2039,21 @@ impl fs::FileSystem for CurvineFileSystem {
         if op.header.uid == 0 {
             Self::check_root_access_permissions(&status)
         } else {
-            self.check_access_permissions(&status, op.header, op.arg.mask)
+            let caller = CallerCredentials::new(op.header, self.conf.check_permission);
+            self.check_access_permissions_for_caller(&status, op.header, op.arg.mask, &caller)
+                .await
         }
     }
 
     // Open the directory.
     async fn open_dir(&self, op: OpenDir<'_>) -> FuseResult<fuse_open_out> {
-        let action = OpenAction::try_from(op.arg.flags)?;
+        OpenAction::try_from(op.arg.flags)?;
 
-        // Check directory permissions based on open action
+        // With check_permission enabled, FuseConf forces the kernel
+        // default_permissions mount option, so VFS inode_permission validates
+        // directory read access before issuing OPENDIR. Re-checking it here
+        // would add a duplicate directory fs_stat/RPC.
         let dir_path = self.state.get_path(op.header.nodeid)?;
-        self.check_permissions(op.header, action.acl_mask()).await?;
 
         let handle = self
             .state
@@ -1848,7 +2199,11 @@ impl fs::FileSystem for CurvineFileSystem {
             self.ensure_writable_path(&path)?;
         }
         if let Some(mask) = Self::open_userspace_acl_mask(action) {
-            self.check_permissions(op.header, mask).await?;
+            if op.header.uid != 0 && self.conf.check_permission {
+                let caller = CallerCredentials::new(op.header, self.conf.check_permission);
+                self.check_access_permissions_for_caller(&status, op.header, mask, &caller)
+                    .await?;
+            }
         }
         let ino = op.header.nodeid;
         let opts = FuseUtils::open_opts(&self.fs);
@@ -1892,7 +2247,7 @@ impl fs::FileSystem for CurvineFileSystem {
             .await?;
         let opts = FuseUtils::create_opts(&op, &self.fs, mode);
         let handle = self.state.fs_create(ino, name, op.arg.flags, opts).await?;
-        let attr = FuseUtils::status_to_attr(&self.conf, &handle.status())?;
+        let attr = FuseUtils::status_to_attr_async(&self.conf, &handle.status()).await?;
 
         if attr.ino != handle.ino() {
             return err_fuse!(
@@ -2113,10 +2468,10 @@ impl fs::FileSystem for CurvineFileSystem {
 
     async fn unlink(&self, op: Unlink<'_>) -> FuseResult<()> {
         let name = try_option!(op.name.to_str());
-        // Linux VFS may_delete requires MAY_WRITE|MAY_EXEC on the parent directory
-        // (LTP unlink08: unwritable 0555 and unsearchable 0666 parents must EACCES).
-        self.check_permissions(op.header, (libc::W_OK | libc::X_OK) as u32)
-            .await?;
+        // With check_permission enabled, FuseConf forces the kernel
+        // default_permissions mount option, so VFS may_delete validates
+        // MAY_WRITE|MAY_EXEC on this parent (LTP unlink08) before issuing UNLINK.
+        // Re-checking it here would add a duplicate parent fs_stat/RPC.
         let path = self.state.get_path_common(op.header.nodeid, Some(name))?;
         self.ensure_writable_path(&path)?;
         // Unlink can be served from the dcache: the last link of a file that still has
@@ -2135,30 +2490,38 @@ impl fs::FileSystem for CurvineFileSystem {
         let name = try_option!(op.name.to_str());
         let oldnodeid = op.arg.oldnodeid;
         let parent_ino = op.header.nodeid;
+        let caller = CallerCredentials::new(op.header, self.conf.check_permission);
 
-        // Linux vfs_link requires MAY_WRITE|MAY_EXEC on the destination parent.
-        self.check_permissions(op.header, (libc::W_OK | libc::X_OK) as u32)
-            .await?;
+        // With check_permission enabled, FuseConf forces the kernel
+        // default_permissions mount option, so vfs_link validates
+        // MAY_WRITE|MAY_EXEC on the destination parent before issuing LINK.
+        // Re-checking it here would add a duplicate parent fs_stat/RPC.
 
         // Sticky may_link checks use dcache only. Missing dcache entries must not
         // abort the link: the kernel may still hold oldnodeid after FORGET, and
         // master link of dangling symlink inodes is valid (LTP link01 case 2).
-        {
+        let sticky_inputs = {
             let dir = self.state.dir_read();
-            if let (Some(src), Some(dest_dir)) = (
-                dir.get_inode(oldnodeid, None),
-                dir.get_inode(parent_ino, None),
-            ) {
-                let src_uid = self.resolve_file_uid(&src.status.owner);
-                let dest_dir_uid = self.resolve_file_uid(&dest_dir.status.owner);
-                FuseUtils::check_sticky_hardlink(
-                    self.conf.check_permission,
-                    op.header.uid,
-                    dest_dir_uid,
-                    src_uid,
-                    dest_dir.mode,
-                )?;
-            }
+            dir.get_inode(oldnodeid, None)
+                .zip(dir.get_inode(parent_ino, None))
+                .map(|(src, dest_dir)| {
+                    (
+                        src.status.owner.clone(),
+                        dest_dir.status.owner.clone(),
+                        dest_dir.mode,
+                    )
+                })
+        };
+        if let Some((src_owner, dest_dir_owner, dest_mode)) = sticky_inputs {
+            let src_uid = self.resolve_file_uid_async(&src_owner).await;
+            let dest_dir_uid = self.resolve_file_uid_async(&dest_dir_owner).await;
+            FuseUtils::check_sticky_hardlink(
+                self.conf.check_permission,
+                op.header.uid,
+                dest_dir_uid,
+                src_uid,
+                dest_mode,
+            )?;
         }
 
         self.state.fs_fsync(oldnodeid, None).await?;
@@ -2181,9 +2544,15 @@ impl fs::FileSystem for CurvineFileSystem {
                 Some(status) => status,
                 None => self.state.fs_stat(oldnodeid, None).await?,
             };
-            let file_uid = self.resolve_file_uid(&src_status.owner);
+            let file_uid = self.resolve_file_uid_async(&src_status.owner).await;
             let has_read_write = self
-                .check_access_permissions(&src_status, op.header, (libc::R_OK | libc::W_OK) as u32)
+                .check_access_permissions_for_caller(
+                    &src_status,
+                    op.header,
+                    (libc::R_OK | libc::W_OK) as u32,
+                    &caller,
+                )
+                .await
                 .is_ok();
             Self::check_protected_hardlink(
                 true,
@@ -2216,10 +2585,10 @@ impl fs::FileSystem for CurvineFileSystem {
 
     async fn rm_dir(&self, op: RmDir<'_>) -> FuseResult<()> {
         let name = try_option!(op.name.to_str());
-        // Linux VFS may_delete / vfs_rmdir require MAY_WRITE|MAY_EXEC on the parent
-        // (same class as unlink: unwritable 0555 and unsearchable 0666 parents must EACCES).
-        self.check_permissions(op.header, (libc::W_OK | libc::X_OK) as u32)
-            .await?;
+        // With check_permission enabled, FuseConf forces the kernel
+        // default_permissions mount option, so VFS may_delete validates
+        // MAY_WRITE|MAY_EXEC on this parent (LTP unlink08 class) before
+        // issuing RMDIR. Re-checking it here would add a duplicate parent fs_stat/RPC.
         let path = self.state.get_path_common(op.header.nodeid, Some(name))?;
         self.ensure_writable_path(&path)?;
         self.state.fs_rmdir(op.header.nodeid, name).await?;
@@ -2270,16 +2639,14 @@ impl fs::FileSystem for CurvineFileSystem {
             return err_fuse!(libc::EIO, "not support name {}", linkname);
         }
 
-        // Linux vfs_symlink requires MAY_WRITE|MAY_EXEC on the parent directory
-        // (LTP link01: symlink into an unwritable/unsearchable parent must fail).
-        // Check parent ACL before mount read-only so denial prefers EACCES,
-        // matching link/unlink/rmdir ordering.
-        self.check_permissions(op.header, (libc::W_OK | libc::X_OK) as u32)
-            .await?;
+        // With check_permission enabled, FuseConf forces the kernel
+        // default_permissions mount option, so vfs_symlink validates
+        // MAY_WRITE|MAY_EXEC on this parent (LTP link01) before issuing SYMLINK.
+        // Re-checking it here would add a duplicate parent fs_stat/RPC.
         let link_path = self.state.get_path_common(id, Some(linkname))?;
         self.ensure_writable_path(&link_path)?;
-        let owner = sys::get_username_by_uid(op.header.uid).unwrap_or(op.header.uid.to_string());
-        let group = sys::get_groupname_by_gid(op.header.gid).unwrap_or(op.header.gid.to_string());
+        let owner = self.resolve_username_async(op.header.uid).await;
+        let group = self.resolve_groupname_async(op.header.gid).await;
         self.fs
             .symlink_with_owner_group(target, &link_path, false, Some(owner), Some(group))
             .await?;
@@ -2293,7 +2660,9 @@ impl fs::FileSystem for CurvineFileSystem {
     async fn readlink(&self, op: Readlink<'_>) -> FuseResult<BytesMut> {
         // Path-based readlink(2) requires search permission on every directory in
         // the path prefix (LTP readlink03 EACCES).
-        self.check_traverse_permissions(op.header.nodeid, op.header)
+        let caller = CallerCredentials::new(op.header, self.conf.check_permission);
+        let traversed_parent = self
+            .check_traverse_permissions_with_caller_and_parent(op.header.nodeid, op.header, &caller)
             .await?;
 
         // Get file status to read the symlink target
@@ -2308,11 +2677,20 @@ impl fs::FileSystem for CurvineFileSystem {
         // reliably enforced for this FUSE mount, so apply the same sticky-dir policy
         // when the kernel issues READLINK to follow a symlink. Root is not exempt.
         if self.conf.check_permission {
-            let symlink_uid = self.resolve_file_uid(&status.owner);
-            let parent_ino = self.state.get_parent_ino(op.header.nodeid)?;
-            if parent_ino != 0 {
-                let parent_status = self.state.fs_stat(parent_ino, None).await?;
-                let parent_uid = self.resolve_file_uid(&parent_status.owner);
+            let symlink_uid = self.resolve_file_uid_async(&status.owner).await;
+            let parent_status = match traversed_parent {
+                Some(status) => Some(status),
+                None => {
+                    let parent_ino = self.state.get_parent_ino(op.header.nodeid)?;
+                    if parent_ino != 0 {
+                        Some(self.state.fs_stat(parent_ino, None).await?)
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(parent_status) = parent_status {
+                let parent_uid = self.resolve_file_uid_async(&parent_status.owner).await;
                 Self::check_protected_symlink_follow(
                     true,
                     op.header.uid,
@@ -2808,17 +3186,24 @@ mod tests {
             assert_eq!((attr.uid, attr.gid), (id, id));
             for action in [OpenAction::WriteOnly, OpenAction::ReadWrite] {
                 let mask = CurvineFileSystem::open_userspace_acl_mask(action).unwrap();
-                fs.check_access_permissions(&status, &caller, mask).unwrap();
+                let no_groups = crate::fuse_utils::CallerProcessStatus::default();
+                fs.check_access_permissions(&status, &caller, mask, &no_groups)
+                    .unwrap();
                 // Non-Linux builds bypass permission bits entirely.
                 #[cfg(target_os = "linux")]
                 {
                     let denied = fs
-                        .check_access_permissions(&status, &hdr(id + 1, id + 1, 0), mask)
+                        .check_access_permissions(
+                            &status,
+                            &hdr(id + 1, id + 1, 0),
+                            mask,
+                            &no_groups,
+                        )
                         .unwrap_err();
                     assert_eq!(denied.errno(), libc::EACCES);
                 }
                 if mode == 0o660 {
-                    fs.check_access_permissions(&status, &hdr(id + 1, id, 0), mask)
+                    fs.check_access_permissions(&status, &hdr(id + 1, id, 0), mask, &no_groups)
                         .unwrap();
                 }
             }
@@ -2943,6 +3328,347 @@ mod tests {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = b_ino;
+    }
+
+    #[test]
+    fn traverse_permissions_resolve_caller_credentials_once_across_ancestors() {
+        use super::CurvineFileSystem;
+        use crate::FUSE_ROOT_ID;
+        use curvine_config::ClusterConf;
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use std::sync::Arc;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        let mut conf = ClusterConf::default();
+        conf.fuse.check_permission = true;
+        conf.fuse.enable_meta_cache = Some(true);
+        conf.fuse.metrics_enabled = false;
+        let fs = CurvineFileSystem::new(conf, rt.clone()).unwrap();
+
+        let dir_status = |id: i64, name: &str| {
+            let mut status = FileStatus::with_name(id, name.to_string(), true);
+            status.mode = 0o001;
+            status.owner = "0".to_string();
+            status.group = "4242".to_string();
+            status
+        };
+        #[cfg(target_os = "linux")]
+        {
+            let _ = fs
+                .state
+                .update_status(FUSE_ROOT_ID, None, &dir_status(1, ""));
+            let f_ino = {
+                let mut dir = fs.state.dir_write();
+                let a = dir
+                    .lookup(FUSE_ROOT_ID, "a", dir_status(2, "a"), true)
+                    .unwrap()
+                    .ino;
+                let b = dir.lookup(a, "b", dir_status(3, "b"), true).unwrap().ino;
+                dir.lookup(
+                    b,
+                    "f",
+                    FileStatus::with_name(4, "f".to_string(), false),
+                    true,
+                )
+                .unwrap()
+                .ino
+            };
+
+            let header = hdr(1000, 1000, std::process::id());
+            crate::FuseUtils::reset_proc_status_reads();
+            rt.block_on(fs.check_traverse_permissions(f_ino, &header))
+                .unwrap();
+            assert_eq!(crate::FuseUtils::proc_status_reads(), 1);
+        }
+    }
+
+    #[test]
+    fn traverse_permissions_refreshes_cached_ancestor_access_without_extending_freshness() {
+        use super::CurvineFileSystem;
+        use crate::FUSE_ROOT_ID;
+        use curvine_config::ClusterConf;
+        use curvine_runtime::common::LocalTime;
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use std::sync::Arc;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        let mut conf = ClusterConf::default();
+        conf.fuse.check_permission = true;
+        conf.fuse.enable_meta_cache = Some(true);
+        conf.fuse.metrics_enabled = false;
+        let fs = CurvineFileSystem::new(conf, rt.clone()).unwrap();
+        let meta_ttl = fs.conf.effective_meta_cache_ttl().as_millis() as u64;
+
+        let dir_status = |id: i64, name: &str| {
+            let mut status = FileStatus::with_name(id, name.to_string(), true);
+            status.mode = 0o755;
+            status.owner = "0".to_string();
+            status.group = "0".to_string();
+            status
+        };
+        let _ = fs
+            .state
+            .update_status(FUSE_ROOT_ID, None, &dir_status(1, ""));
+        let (a_ino, b_ino, f_ino) = {
+            let mut dir = fs.state.dir_write();
+            let a = dir
+                .lookup(FUSE_ROOT_ID, "a", dir_status(2, "a"), true)
+                .unwrap()
+                .ino;
+            let b = dir.lookup(a, "b", dir_status(3, "b"), true).unwrap().ino;
+            let f = dir
+                .lookup(
+                    b,
+                    "f",
+                    FileStatus::with_name(4, "f".to_string(), false),
+                    true,
+                )
+                .unwrap()
+                .ino;
+            (a, b, f)
+        };
+        let old = LocalTime::mills().saturating_sub(meta_ttl / 2);
+        for ino in [FUSE_ROOT_ID, a_ino, b_ino] {
+            fs.state
+                .dir_read()
+                .get_inode(ino, None)
+                .unwrap()
+                .last_access
+                .set(old);
+        }
+        let fetched_at: Vec<(u64, u64)> = [FUSE_ROOT_ID, a_ino, b_ino]
+            .into_iter()
+            .map(|ino| {
+                (
+                    ino,
+                    fs.state
+                        .dir_read()
+                        .get_inode(ino, None)
+                        .unwrap()
+                        .status_fetched_at
+                        .get(),
+                )
+            })
+            .collect();
+
+        let header = hdr(1000, 1000, 1);
+        rt.block_on(fs.check_traverse_permissions(f_ino, &header))
+            .unwrap();
+
+        let dir = fs.state.dir_read();
+        for ino in [FUSE_ROOT_ID, a_ino, b_ino] {
+            let inode = dir.get_inode(ino, None).unwrap();
+            assert!(
+                inode.last_access.get() > old,
+                "ancestor ino {ino} should have refreshed access timestamp"
+            );
+            let fetched = fetched_at
+                .iter()
+                .find_map(|(candidate, at)| (*candidate == ino).then_some(*at))
+                .unwrap();
+            assert_eq!(
+                inode.status_fetched_at.get(),
+                fetched,
+                "ancestor ino {ino} metadata freshness must not slide on traversal"
+            );
+        }
+    }
+
+    #[test]
+    fn lookup_defers_parent_search_checks_to_kernel_default_permissions() {
+        use super::CurvineFileSystem;
+        use crate::fs::operator::Lookup;
+        use crate::fs::FileSystem;
+        use crate::FUSE_ROOT_ID;
+        use curvine_config::ClusterConf;
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use std::ffi::OsStr;
+        use std::sync::Arc;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        let mut conf = ClusterConf::default();
+        conf.fuse.check_permission = true;
+        conf.fuse.metrics_enabled = false;
+        let fs = CurvineFileSystem::new(conf, rt.clone()).unwrap();
+
+        let mut root = FileStatus::with_name(1, String::new(), true);
+        root.mode = 0o000;
+        root.owner = "0".to_string();
+        root.group = "0".to_string();
+        let _ = fs.state.update_status(FUSE_ROOT_ID, None, &root);
+
+        let header = fuse_in_header {
+            nodeid: FUSE_ROOT_ID,
+            uid: 1000,
+            gid: 1000,
+            pid: 1,
+            ..Default::default()
+        };
+        let op = Lookup {
+            header: &header,
+            name: OsStr::new("."),
+        };
+        let entry = rt.block_on(fs.lookup(op)).unwrap();
+        assert_eq!(entry.nodeid, FUSE_ROOT_ID);
+    }
+
+    #[test]
+    fn open_dir_defers_read_permission_checks_to_kernel_default_permissions() {
+        use super::CurvineFileSystem;
+        use crate::fs::operator::OpenDir;
+        use crate::fs::FileSystem;
+        use crate::raw::fuse_abi::fuse_open_in;
+        use crate::FUSE_ROOT_ID;
+        use curvine_config::ClusterConf;
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use std::sync::Arc;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        let mut conf = ClusterConf::default();
+        conf.fuse.check_permission = true;
+        conf.fuse.enable_meta_cache = Some(true);
+        conf.fuse.metrics_enabled = false;
+        conf.client.enable_unified_fs = false;
+        conf.client.heartbeat_interval_ms = 0;
+        let fs = CurvineFileSystem::new(conf, rt.clone()).unwrap();
+
+        let mut root = FileStatus::with_name(1, String::new(), true);
+        root.mode = 0o000;
+        root.owner = "0".to_string();
+        root.group = "0".to_string();
+        let _ = fs.state.update_status(FUSE_ROOT_ID, None, &root);
+
+        let header = fuse_in_header {
+            nodeid: FUSE_ROOT_ID,
+            uid: 1000,
+            gid: 1000,
+            pid: 1,
+            ..Default::default()
+        };
+        let arg = fuse_open_in {
+            flags: libc::O_RDONLY as u32,
+            unused: 0,
+        };
+
+        // A userspace directory read check would reject the mode-000 root
+        // with EACCES via an extra fs_stat. Deferring to kernel
+        // default_permissions lets OPENDIR proceed without that stat.
+        let out = rt
+            .block_on(fs.open_dir(OpenDir {
+                header: &header,
+                arg: &arg,
+            }))
+            .unwrap();
+        assert!(out.fh > 0);
+    }
+
+    #[test]
+    fn namespace_mutations_defer_parent_checks_to_kernel_default_permissions() {
+        use super::CurvineFileSystem;
+        use crate::fs::operator::{Link, RmDir, Symlink, Unlink};
+        use crate::fs::FileSystem;
+        use crate::raw::fuse_abi::fuse_link_in;
+        use crate::FUSE_ROOT_ID;
+        use curvine_config::ClusterConf;
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use std::ffi::OsStr;
+        use std::sync::Arc;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        let mut conf = ClusterConf::default();
+        conf.fuse.check_permission = true;
+        conf.fuse.readonly = true;
+        conf.fuse.metrics_enabled = false;
+        let fs = CurvineFileSystem::new(conf, rt.clone()).unwrap();
+
+        let mut root = FileStatus::with_name(1, String::new(), true);
+        root.mode = 0o000;
+        root.owner = "0".to_string();
+        root.group = "0".to_string();
+        let _ = fs.state.update_status(FUSE_ROOT_ID, None, &root);
+
+        let header = fuse_in_header {
+            nodeid: FUSE_ROOT_ID,
+            uid: 1000,
+            gid: 1000,
+            pid: 1,
+            ..Default::default()
+        };
+
+        // A userspace parent W|X check on the mode-000 root would return EACCES
+        // before the read-only gate. Deferring to kernel default_permissions lets
+        // the operation reach the mount read-only check and report EROFS.
+        let err = rt
+            .block_on(fs.unlink(Unlink {
+                header: &header,
+                name: OsStr::new("child"),
+            }))
+            .unwrap_err();
+        assert_eq!(err.errno(), libc::EROFS);
+
+        let err = rt
+            .block_on(fs.rm_dir(RmDir {
+                header: &header,
+                name: OsStr::new("dir"),
+            }))
+            .unwrap_err();
+        assert_eq!(err.errno(), libc::EROFS);
+
+        let link_arg = fuse_link_in {
+            oldnodeid: FUSE_ROOT_ID,
+        };
+        let err = rt
+            .block_on(fs.link(Link {
+                header: &header,
+                arg: &link_arg,
+                name: OsStr::new("hard"),
+            }))
+            .unwrap_err();
+        assert_eq!(err.errno(), libc::EROFS);
+
+        let err = rt
+            .block_on(fs.symlink(Symlink {
+                header: &header,
+                linkname: OsStr::new("soft"),
+                target: OsStr::new("target"),
+            }))
+            .unwrap_err();
+        assert_eq!(err.errno(), libc::EROFS);
+    }
+
+    #[test]
+    fn async_nss_resolution_matches_sync_permission_path() {
+        use super::CurvineFileSystem;
+        use curvine_config::ClusterConf;
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use std::sync::Arc;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        let mut conf = ClusterConf::default();
+        conf.fuse.uid = 4242;
+        conf.fuse.gid = 4343;
+        conf.fuse.metrics_enabled = false;
+        let fs = CurvineFileSystem::new(conf, rt.clone()).unwrap();
+
+        for owner in ["", "1234"] {
+            assert_eq!(
+                rt.block_on(fs.resolve_file_uid_async(owner)),
+                fs.resolve_file_uid(owner)
+            );
+        }
+        for group in ["", "2345"] {
+            assert_eq!(
+                rt.block_on(fs.resolve_file_gid_async(group)),
+                fs.resolve_file_gid(group)
+            );
+        }
+
+        let missing_user = format!("curvine-async-missing-user-{}", std::process::id());
+        let async_uid = rt.block_on(fs.resolve_file_uid_async(&missing_user));
+        assert_eq!(async_uid, fs.resolve_file_uid(&missing_user));
+        let missing_group = format!("curvine-async-missing-group-{}", std::process::id());
+        let async_gid = rt.block_on(fs.resolve_file_gid_async(&missing_group));
+        assert_eq!(async_gid, fs.resolve_file_gid(&missing_group));
     }
 
     #[test]
@@ -3977,6 +4703,208 @@ mod tests {
         );
     }
 
+    fn check_readdir_shared_identity_snapshot(shared_owner: bool) {
+        use super::CurvineFileSystem;
+        use crate::fs::state::DirHandle;
+        use crate::raw::fuse_abi::{fuse_attr, fuse_direntplus, fuse_entry_out, fuse_read_in};
+        use crate::raw::FuseDirentList;
+        use crate::{FuseUtils, FUSE_ROOT_ID};
+        use curvine_config::ClusterConf;
+        use curvine_fs_api::ListStream;
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use std::mem::offset_of;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        let mut conf = ClusterConf::default();
+        conf.fuse.metrics_enabled = false;
+        conf.fuse.uid = 4321;
+        conf.fuse.gid = 4322;
+        let fs = CurvineFileSystem::new(conf, rt.clone()).unwrap();
+        let owner = "curvine-sequenced-nss-owner-3196";
+        let group = "curvine-sequenced-nss-group-3196";
+        let children = ["a", "b"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let mut status = FileStatus::with_name(800 + i as i64, name.to_string(), false);
+                status.owner = if shared_owner {
+                    owner.to_string()
+                } else {
+                    (100 + i).to_string()
+                };
+                status.group = if shared_owner {
+                    (200 + i).to_string()
+                } else {
+                    group.to_string()
+                };
+                status
+            })
+            .collect();
+        let path = fs.state.get_path(FUSE_ROOT_ID).unwrap();
+        fs.state.insert_dir_handle(Arc::new(DirHandle::new(
+            FUSE_ROOT_ID,
+            12,
+            &path,
+            16,
+            ListStream::from_vec(children),
+        )));
+        let stride = FuseDirentList::dirent_len(true, "a");
+        let arg = fuse_read_in {
+            fh: 12,
+            size: (stride * 2) as u32,
+            ..Default::default()
+        };
+        let mut header = hdr(0, 0, 0);
+        header.nodeid = FUSE_ROOT_ID;
+        FuseUtils::set_nss_identity_sequences(owner, group);
+        let result = rt.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                fs.read_dir_common_inner(&header, &arg, true),
+            )
+            .await
+            .expect("READDIR identity resolution must remain bounded")
+            .unwrap()
+        });
+        let (reply, emitted) = result;
+        assert_eq!(emitted, 2);
+        let reply = reply.take();
+        let attr_offset = offset_of!(fuse_direntplus, entry_out) + offset_of!(fuse_entry_out, attr);
+        let field_offset = attr_offset
+            + if shared_owner {
+                offset_of!(fuse_attr, uid)
+            } else {
+                offset_of!(fuse_attr, gid)
+            };
+        let ids: Vec<u32> = reply
+            .chunks_exact(stride)
+            .map(|entry| {
+                u32::from_ne_bytes(entry[field_offset..field_offset + 4].try_into().unwrap())
+            })
+            .collect();
+        assert_eq!(ids, vec![if shared_owner { 4321 } else { 4322 }; 2]);
+        if shared_owner {
+            assert_eq!(FuseUtils::nss_uid_lookup_override_reads(), 1);
+            assert_eq!(
+                rt.block_on(FuseUtils::resolve_status_uid_async(4321, owner)),
+                1000
+            );
+        } else {
+            assert_eq!(FuseUtils::nss_gid_lookup_override_reads(), 1);
+            assert_eq!(
+                rt.block_on(FuseUtils::resolve_status_gid_async(4322, group)),
+                2000
+            );
+        }
+        FuseUtils::clear_nss_identity_sequences();
+        let tree = fs.state.dir_read();
+        for name in ["a", "b"] {
+            assert_eq!(
+                tree.get_inode(FUSE_ROOT_ID, Some(name)).unwrap().n_lookup(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn readdir_same_owner_different_groups_share_uid_snapshot() {
+        check_readdir_shared_identity_snapshot(true);
+    }
+
+    #[test]
+    fn readdir_same_group_different_owners_share_gid_snapshot() {
+        check_readdir_shared_identity_snapshot(false);
+    }
+
+    #[test]
+    fn readdir_bounds_identity_resolution_when_nss_keeps_failing() {
+        use super::CurvineFileSystem;
+        use crate::fs::state::DirHandle;
+        use crate::raw::fuse_abi::fuse_read_in;
+        use crate::raw::FuseDirentList;
+        use crate::FuseUtils;
+        use crate::FUSE_ROOT_ID;
+        use curvine_config::ClusterConf;
+        use curvine_fs_api::ListStream;
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        let mut conf = ClusterConf::default();
+        conf.fuse.metrics_enabled = false;
+        conf.fuse.uid = 4321;
+        conf.fuse.gid = 4322;
+        let fs = CurvineFileSystem::new(conf, rt.clone()).unwrap();
+
+        let owner = "curvine-transient-nss-user-3196";
+        let names = ["nss-a", "nss-b"];
+        let children: Vec<FileStatus> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let mut status = FileStatus::with_name(700 + i as i64, name.to_string(), false);
+                status.owner = owner.to_string();
+                status.group = "2000".to_string();
+                status
+            })
+            .collect();
+        let path = fs.state.get_path(FUSE_ROOT_ID).unwrap();
+        let fh = 11;
+        fs.state.insert_dir_handle(Arc::new(DirHandle::new(
+            FUSE_ROOT_ID,
+            fh,
+            &path,
+            16,
+            ListStream::from_vec(children),
+        )));
+
+        let size: usize = names
+            .iter()
+            .map(|name| FuseDirentList::dirent_len(true, name))
+            .sum();
+        let arg = fuse_read_in {
+            fh,
+            offset: 0,
+            size: size as u32,
+            ..Default::default()
+        };
+        let mut header = hdr(0, 0, 0);
+        header.nodeid = FUSE_ROOT_ID;
+
+        FuseUtils::clear_nss_uid_lookup_overrides();
+        FuseUtils::set_nss_uid_lookup_override(owner, None);
+        let result = rt.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                fs.read_dir_common_inner(&header, &arg, true),
+            )
+            .await
+        });
+        let (res, emitted) = match result {
+            Ok(res) => res.unwrap(),
+            Err(_) => panic!("readdir looped on a persistent NSS failure"),
+        };
+        assert_eq!(emitted, 2);
+        assert_eq!(res.take().len(), size);
+        assert_eq!(
+            FuseUtils::nss_uid_lookup_override_reads(),
+            1,
+            "both entries share one request-scoped resolution attempt"
+        );
+        FuseUtils::clear_nss_uid_lookup_overrides();
+
+        let dir = fs.state.dir_read();
+        for name in names {
+            let inode = dir
+                .get_inode(FUSE_ROOT_ID, Some(name))
+                .expect("resolved entry must commit atomically");
+            assert_eq!(inode.n_lookup(), 1);
+        }
+    }
+
     // A stale entry later in the batch must fail the preflight BEFORE any earlier
     // entry is committed: committing first would bump lookup refs for dirents the
     // kernel never receives, i.e. refs it can never repay with FORGET.
@@ -4362,7 +5290,7 @@ mod tests {
                     .unwrap()
                     .ino;
                 tree.forget(ino, 1).unwrap();
-                tree.get_inode_mut(ino, None).unwrap().last_access = 0;
+                tree.get_inode_mut(ino, None).unwrap().last_access.set(0);
                 ino
             };
             fs.state.clear().unwrap();
@@ -4498,7 +5426,8 @@ mod tests {
                     .dir_write()
                     .get_inode_mut(dir_ino, None)
                     .unwrap()
-                    .last_access = 0;
+                    .last_access
+                    .set(0);
                 fs.state.clear().unwrap();
                 assert!(fs.state.get_path(ino).is_err(), "ancestor must be evicted");
                 assert!(
@@ -4605,7 +5534,8 @@ mod tests {
                     .dir_write()
                     .get_inode_mut(dir_b, None)
                     .unwrap()
-                    .last_access = 0;
+                    .last_access
+                    .set(0);
                 fs.state.clear().unwrap();
                 assert!(fs.state.get_path(a_ino).is_err());
 
@@ -4685,7 +5615,8 @@ mod tests {
                     .dir_write()
                     .get_inode_mut(dir_ino, None)
                     .unwrap()
-                    .last_access = 0;
+                    .last_access
+                    .set(0);
                 fs.state.clear().unwrap();
                 assert!(fs.state.get_path(ino).is_err());
 
@@ -4757,7 +5688,8 @@ mod tests {
                     .dir_write()
                     .get_inode_mut(dir_a, None)
                     .unwrap()
-                    .last_access = 0;
+                    .last_access
+                    .set(0);
                 fs.state.clear().unwrap();
                 assert!(
                     fs.state.get_path(ino).is_err(),
@@ -4875,7 +5807,7 @@ mod tests {
 
                 let mut master_status = FileStatus::with_name(310, "gone".to_string(), false);
                 master_status.nlink = 1;
-                let attr = fs.attr_for_status(ino, &master_status).unwrap();
+                let attr = fs.attr_for_status(ino, &master_status).await.unwrap();
                 assert_eq!(attr.nlink, 0, "deferred unlink must report nlink 0");
 
                 // UFS-origin entries have no master inode; their nlink 0 still
@@ -4889,7 +5821,7 @@ mod tests {
                 };
                 let mut ufs_status = FileStatus::with_name(0, "ufs".to_string(), false);
                 ufs_status.nlink = 0;
-                let attr = fs.attr_for_status(ufs_ino, &ufs_status).unwrap();
+                let attr = fs.attr_for_status(ufs_ino, &ufs_status).await.unwrap();
                 assert_eq!(attr.nlink, 1, "UFS-origin rows keep the 0 -> 1 clamp");
 
                 // A buffered UFS open (and the read-only CREATE path) repoints
@@ -4898,7 +5830,7 @@ mod tests {
                 let mut opened = ufs_status.clone();
                 opened.id = ufs_ino as i64;
                 fs.state.keep_cache(ufs_ino, &opened);
-                let attr = fs.attr_for_status(ufs_ino, &opened).unwrap();
+                let attr = fs.attr_for_status(ufs_ino, &opened).await.unwrap();
                 assert_eq!(attr.nlink, 1, "UFS open must not report nlink 0");
             });
         }

@@ -255,20 +255,26 @@ impl NodeState {
         self.path_locks[idx].lock().await
     }
 
-    pub fn lookup_status(
+    pub async fn lookup_status(
         &self,
         parent: u64,
         name: &str,
         status: &FileStatus,
     ) -> FuseResult<fuse_attr> {
-        self.do_lookup(parent, name, status)
+        self.do_lookup(parent, name, status).await
     }
 
-    pub fn do_lookup(&self, parent: u64, name: &str, status: &FileStatus) -> FuseResult<fuse_attr> {
+    pub async fn do_lookup(
+        &self,
+        parent: u64,
+        name: &str,
+        status: &FileStatus,
+    ) -> FuseResult<fuse_attr> {
         self.do_lookup_recorded(parent, name, status, false, false)
+            .await
     }
 
-    pub fn do_lookup_recorded(
+    pub async fn do_lookup_recorded(
         &self,
         parent: u64,
         name: &str,
@@ -279,17 +285,19 @@ impl NodeState {
         let record = is_real_lookup && metrics_enabled;
 
         let caller_status = status.clone();
-        let mut dir = self.dir_write();
-        let cache_hit = record && dir.get_inode(parent, Some(name)).is_some();
-        let before = dir.inode_lens();
-        let status = dir
-            .lookup(parent, name, caller_status, true)?
-            .status
-            .clone();
-        let after = dir.inode_lens();
-        drop(dir);
+        let (cache_hit, status, before, after) = {
+            let mut dir = self.dir_write();
+            let cache_hit = record && dir.get_inode(parent, Some(name)).is_some();
+            let before = dir.inode_lens();
+            let status = dir
+                .lookup(parent, name, caller_status, true)?
+                .status
+                .clone();
+            let after = dir.inode_lens();
+            (cache_hit, status, before, after)
+        };
 
-        let attr = FuseUtils::status_to_attr(&self.conf, &status)?;
+        let attr = FuseUtils::status_to_attr_async(&self.conf, &status).await?;
 
         for _ in 0..after.saturating_sub(before) {
             FuseMetrics::with(|m| {
@@ -349,7 +357,7 @@ impl NodeState {
 
     pub async fn lookup_common(&self, parent: u64, name: &str) -> FuseResult<fuse_attr> {
         let status = self.fs_stat(parent, Some(name)).await?;
-        self.lookup_status(parent, name, &status)
+        self.lookup_status(parent, name, &status).await
     }
 
     pub async fn lookup_link(
@@ -360,9 +368,11 @@ impl NodeState {
     ) -> FuseResult<fuse_attr> {
         let status = self.fs_stat(parent, Some(name)).await?;
 
-        let mut dir = self.dir_write();
-        let inode = dir.link(link_id, parent, name, status)?;
-        inode.to_attr(&self.conf)
+        let status = {
+            let mut dir = self.dir_write();
+            dir.link(link_id, parent, name, status)?.status.clone()
+        };
+        FuseUtils::status_to_attr_async(&self.conf, &status).await
     }
 
     pub fn get_ino(&self, parent: u64, name: Option<&str>) -> Option<u64> {
@@ -1226,7 +1236,7 @@ impl NodeState {
             if self.conf.metrics_enabled {
                 FuseMetrics::with(|m| m.record_node_cache_lookup(CACHE_RESULT_HIT));
             }
-            let mut attr = FuseUtils::status_to_attr(&self.conf, &status)?;
+            let mut attr = FuseUtils::status_to_attr_async(&self.conf, &status).await?;
             attr.ino = FUSE_ROOT_ID;
             return Ok(attr);
         }
@@ -1237,7 +1247,7 @@ impl NodeState {
             if self.conf.metrics_enabled {
                 FuseMetrics::with(|m| m.record_node_cache_lookup(CACHE_RESULT_HIT));
             }
-            return FuseUtils::status_to_attr(&self.conf, &status);
+            return FuseUtils::status_to_attr_async(&self.conf, &status).await;
         }
 
         let path = {
@@ -1253,7 +1263,9 @@ impl NodeState {
         let status = self.fs.get_status(&path).await?;
         // Real FUSE Lookup path: record `node_cache_total{operation=lookup}` via the
         // existing `do_lookup_recorded` hit/miss machinery (is_real_lookup=true).
-        let attr = self.do_lookup_recorded(ino, name, &status, true, self.conf.metrics_enabled)?;
+        let attr = self
+            .do_lookup_recorded(ino, name, &status, true, self.conf.metrics_enabled)
+            .await?;
         if self.enable_meta_cache {
             self.record_status_cache(CACHE_RESULT_PUT);
         }
@@ -1431,7 +1443,7 @@ impl NodeState {
             None => self.fs.get_status(&path).await?,
         };
 
-        self.lookup_status(ino, name, &status)
+        self.lookup_status(ino, name, &status).await
     }
 
     pub async fn fs_create(
@@ -1458,7 +1470,7 @@ impl NodeState {
 
             let child_ino = self.next_ino(&status)?;
             status.id = child_ino as i64;
-            let _ = self.lookup_status(ino, name, &status)?;
+            let _ = self.lookup_status(ino, name, &status).await?;
             // The lookup status was re-stamped with the FUSE ino, so an inode
             // first materialized there would record the ino as its master id;
             // the writer still carries the true backend id (#2692).
@@ -1467,7 +1479,7 @@ impl NodeState {
         } else {
             self.new_handle(None, &path, flags, opts).await?
         };
-        self.lookup_status(ino, name, &handle.status())?;
+        self.lookup_status(ino, name, &handle.status()).await?;
         // Same recording as the read_only branch: `handle.status()` is
         // re-stamped with the FUSE ino, the handle's writer is not (#2692).
         if let Some(backend_status) = handle.writer_status() {
@@ -1994,7 +2006,7 @@ mod test {
                 .unwrap()
                 .ino;
             tree.forget(ino, 1).unwrap();
-            tree.get_inode_mut(ino, None).unwrap().last_access = 0;
+            tree.get_inode_mut(ino, None).unwrap().last_access.set(0);
             ino
         };
 
@@ -2031,7 +2043,7 @@ mod test {
                 let status = FileStatus::with_name(0, name.clone(), false);
                 let ino = tree.lookup(FUSE_ROOT_ID, &name, status, true).unwrap().ino;
                 tree.forget(ino, 1).unwrap();
-                tree.get_inode_mut(ino, None).unwrap().last_access = 0;
+                tree.get_inode_mut(ino, None).unwrap().last_access.set(0);
             }
         }
         let before = state.dir_read().inode_lens();
@@ -3321,7 +3333,7 @@ mod test {
                 .ino;
             // Simulate kernel FORGET; `clear()` then evicts the expired inode.
             tree.forget(ino, 1).unwrap();
-            tree.get_inode_mut(ino, None).unwrap().last_access = 0;
+            tree.get_inode_mut(ino, None).unwrap().last_access.set(0);
             ino
         };
         state.clear().unwrap();

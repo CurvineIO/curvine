@@ -16,7 +16,8 @@
 
 use crate::fs::operator::{Create, MkDir, MkNod};
 use crate::raw::fuse_abi::{
-    fuse_attr, fuse_entry_out, fuse_ioctl_iovec, fuse_ioctl_out, fuse_setattr_in, FUSE_IOCTL_RETRY,
+    fuse_attr, fuse_entry_out, fuse_in_header, fuse_ioctl_iovec, fuse_ioctl_out, fuse_setattr_in,
+    FUSE_IOCTL_RETRY,
 };
 use crate::*;
 use bytes::BytesMut;
@@ -34,6 +35,7 @@ use curvine_sys::{FFIUtils, RawIO};
 use std::collections::HashMap;
 use std::process::Command;
 use std::slice;
+use std::sync::LazyLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum XattrOp {
@@ -44,7 +46,19 @@ pub enum XattrOp {
 
 pub struct FuseUtils;
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[cfg(test)]
+thread_local! {
+    static PROC_STATUS_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PROC_STATUS_OVERRIDE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    static NSS_UID_OVERRIDE: std::cell::RefCell<HashMap<String, std::collections::VecDeque<Option<u32>>>> =
+        std::cell::RefCell::new(HashMap::new());
+    static NSS_UID_OVERRIDE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static NSS_GID_OVERRIDE: std::cell::RefCell<HashMap<String, std::collections::VecDeque<Option<u32>>>> =
+        std::cell::RefCell::new(HashMap::new());
+    static NSS_GID_OVERRIDE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CallerProcessStatus {
     supplementary_groups: Vec<u32>,
     effective_capabilities: u64,
@@ -57,6 +71,69 @@ impl CallerProcessStatus {
 
     pub(crate) fn has_effective_capability(&self, capability: u32) -> bool {
         capability < u64::BITS && self.effective_capabilities & (1_u64 << capability) != 0
+    }
+}
+
+static EMPTY_CALLER_PROCESS_STATUS: LazyLock<CallerProcessStatus> =
+    LazyLock::new(CallerProcessStatus::default);
+
+/// Per-request caller credential snapshot. The `/proc` lookup is delayed until a
+/// permission check actually needs supplementary groups, and initialized at most
+/// once for the whole request.
+pub(crate) struct CallerCredentials {
+    effective_uid: u32,
+    effective_gid: u32,
+    pid: u32,
+    enabled: bool,
+    process_status: tokio::sync::OnceCell<CallerProcessStatus>,
+}
+
+impl CallerCredentials {
+    pub(crate) fn new(header: &fuse_in_header, check_permission: bool) -> Self {
+        Self {
+            effective_uid: header.uid,
+            effective_gid: header.gid,
+            pid: header.pid,
+            enabled: check_permission,
+            process_status: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    fn can_resolve_identity(&self) -> bool {
+        self.effective_uid != 0 && self.pid != 0
+    }
+
+    fn can_resolve_access(&self) -> bool {
+        self.enabled && self.can_resolve_identity()
+    }
+
+    async fn process_status(&self) -> &CallerProcessStatus {
+        self.process_status
+            .get_or_init(|| async { FuseUtils::caller_process_status(self.pid).await })
+            .await
+    }
+
+    pub(crate) async fn access_status(&self, file_uid: u32, file_gid: u32) -> &CallerProcessStatus {
+        if !self.can_resolve_access()
+            || self.effective_uid == file_uid
+            || self.effective_gid == file_gid
+        {
+            &EMPTY_CALLER_PROCESS_STATUS
+        } else {
+            self.process_status().await
+        }
+    }
+
+    pub(crate) async fn in_group(&self, effective_gid: u32, target_gid: u32) -> bool {
+        if effective_gid == target_gid {
+            return true;
+        }
+        if !self.can_resolve_identity() {
+            return false;
+        }
+        self.process_status()
+            .await
+            .in_group(effective_gid, target_gid)
     }
 }
 
@@ -488,7 +565,154 @@ impl FuseUtils {
         (left.0 as i64, left.1) > (right.0 as i64, right.1)
     }
 
+    fn resolve_status_uid(conf: &FuseConf, owner: &str) -> u32 {
+        if owner.is_empty() {
+            conf.uid
+        } else if let Ok(numeric_uid) = owner.parse::<u32>() {
+            numeric_uid
+        } else {
+            sys::get_uid_by_name(owner).unwrap_or(conf.uid)
+        }
+    }
+
+    fn resolve_status_gid(conf: &FuseConf, group: &str) -> u32 {
+        if group.is_empty() {
+            conf.gid
+        } else if let Ok(numeric_gid) = group.parse::<u32>() {
+            numeric_gid
+        } else {
+            sys::get_gid_by_name(group).unwrap_or(conf.gid)
+        }
+    }
+
+    pub(crate) async fn resolve_status_uid_async(conf_uid: u32, owner: &str) -> u32 {
+        if owner.is_empty() {
+            return conf_uid;
+        }
+        if let Ok(numeric_uid) = owner.parse::<u32>() {
+            return numeric_uid;
+        }
+        #[cfg(test)]
+        if let Some(overridden) = NSS_UID_OVERRIDE.with(|overrides| {
+            let mut overrides = overrides.borrow_mut();
+            overrides.get_mut(owner).map(|values| {
+                NSS_UID_OVERRIDE_READS.with(|reads| reads.set(reads.get() + 1));
+                if values.len() > 1 {
+                    values.pop_front().unwrap()
+                } else {
+                    *values.front().unwrap()
+                }
+            })
+        }) {
+            return overridden.unwrap_or(conf_uid);
+        }
+        if let Some(cached) = sys::peek_uid_by_name(owner) {
+            return cached.unwrap_or(conf_uid);
+        }
+        let lookup_name = owner.to_string();
+        tokio::task::spawn_blocking(move || sys::get_uid_by_name(&lookup_name))
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(conf_uid)
+    }
+
+    pub(crate) async fn resolve_status_gid_async(conf_gid: u32, group: &str) -> u32 {
+        if group.is_empty() {
+            return conf_gid;
+        }
+        if let Ok(numeric_gid) = group.parse::<u32>() {
+            return numeric_gid;
+        }
+        #[cfg(test)]
+        if let Some(overridden) = NSS_GID_OVERRIDE.with(|overrides| {
+            let mut overrides = overrides.borrow_mut();
+            overrides.get_mut(group).map(|values| {
+                NSS_GID_OVERRIDE_READS.with(|reads| reads.set(reads.get() + 1));
+                if values.len() > 1 {
+                    values.pop_front().unwrap()
+                } else {
+                    *values.front().unwrap()
+                }
+            })
+        }) {
+            return overridden.unwrap_or(conf_gid);
+        }
+        if let Some(cached) = sys::peek_gid_by_name(group) {
+            return cached.unwrap_or(conf_gid);
+        }
+        let lookup_name = group.to_string();
+        tokio::task::spawn_blocking(move || sys::get_gid_by_name(&lookup_name))
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(conf_gid)
+    }
+
+    pub(crate) fn cached_status_uid(conf_uid: u32, owner: &str) -> Option<u32> {
+        if owner.is_empty() {
+            Some(conf_uid)
+        } else if let Ok(numeric_uid) = owner.parse::<u32>() {
+            Some(numeric_uid)
+        } else {
+            #[cfg(target_os = "linux")]
+            {
+                sys::peek_uid_by_name(owner).map(|uid| uid.unwrap_or(conf_uid))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Some(conf_uid)
+            }
+        }
+    }
+
+    pub(crate) fn cached_status_gid(conf_gid: u32, group: &str) -> Option<u32> {
+        if group.is_empty() {
+            Some(conf_gid)
+        } else if let Ok(numeric_gid) = group.parse::<u32>() {
+            Some(numeric_gid)
+        } else {
+            #[cfg(target_os = "linux")]
+            {
+                sys::peek_gid_by_name(group).map(|gid| gid.unwrap_or(conf_gid))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Some(conf_gid)
+            }
+        }
+    }
+
+    pub(crate) async fn resolve_status_identities_async(
+        conf: &FuseConf,
+        status: &FileStatus,
+    ) -> (u32, u32) {
+        tokio::join!(
+            Self::resolve_status_uid_async(conf.uid, &status.owner),
+            Self::resolve_status_gid_async(conf.gid, &status.group)
+        )
+    }
+
+    pub(crate) async fn status_to_attr_async(
+        conf: &FuseConf,
+        status: &FileStatus,
+    ) -> FuseResult<fuse_attr> {
+        let (uid, gid) = Self::resolve_status_identities_async(conf, status).await;
+        Self::status_to_attr_with_identities(conf, status, uid, gid)
+    }
+
     pub fn status_to_attr(conf: &FuseConf, status: &FileStatus) -> FuseResult<fuse_attr> {
+        let uid = Self::resolve_status_uid(conf, &status.owner);
+        let gid = Self::resolve_status_gid(conf, &status.group);
+        Self::status_to_attr_with_identities(conf, status, uid, gid)
+    }
+
+    pub(crate) fn status_to_attr_with_identities(
+        conf: &FuseConf,
+        status: &FileStatus,
+        uid: u32,
+        gid: u32,
+    ) -> FuseResult<fuse_attr> {
         // Derive blocks from reported size so size and blocks stay consistent.
         let size = FuseUtils::fuse_st_size(status)?;
         let blocks = size.div_ceil(512);
@@ -499,28 +723,6 @@ impl FuseUtils {
         // Legacy/object-store statuses may not provide ctime yet. Falling back to mtime
         // preserves the previous behavior without hiding a real independent ctime.
         let (ctime_sec, ctime_nsec) = Self::millis_to_fuse_timestamp(status.ctime());
-
-        let uid = if status.owner.is_empty() {
-            conf.uid
-        } else if let Ok(numeric_uid) = status.owner.parse::<u32>() {
-            numeric_uid
-        } else {
-            match sys::get_uid_by_name(&status.owner) {
-                Some(uid) => uid,
-                None => conf.uid,
-            }
-        };
-
-        let gid = if status.group.is_empty() {
-            conf.gid
-        } else if let Ok(numeric_gid) = status.group.parse::<u32>() {
-            numeric_gid
-        } else {
-            match sys::get_gid_by_name(&status.group) {
-                Some(gid) => gid,
-                None => conf.gid,
-            }
-        };
 
         let perm = FuseUtils::effective_perm(status, conf.umask);
         let mode = FuseUtils::get_mode(perm, status.file_type);
@@ -619,11 +821,27 @@ impl FuseUtils {
     ///
     /// `fuse_in_header` exposes only the effective gid; chmod(2) setgid handling and
     /// chown gid changes must also consider supplementary groups of the caller pid.
+    #[cfg(test)]
+    pub(crate) fn reset_proc_status_reads() {
+        PROC_STATUS_READS.with(|reads| reads.set(0));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn proc_status_reads() -> usize {
+        PROC_STATUS_READS.with(|reads| reads.get())
+    }
+
+    fn record_proc_status_read() {
+        #[cfg(test)]
+        PROC_STATUS_READS.with(|reads| reads.set(reads.get() + 1));
+    }
+
     pub fn caller_supplementary_groups(pid: u32) -> Vec<u32> {
         if pid == 0 {
             return Vec::new();
         }
 
+        Self::record_proc_status_read();
         let status_path = format!("/proc/{pid}/status");
         let Ok(content) = std::fs::read_to_string(status_path) else {
             return Vec::new();
@@ -666,18 +884,84 @@ impl FuseUtils {
         status
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_proc_status_override(content: Option<&str>) {
+        PROC_STATUS_OVERRIDE.with(|override_content| {
+            *override_content.borrow_mut() = content.map(str::to_owned);
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_nss_uid_lookup_override(name: &str, value: Option<u32>) {
+        NSS_UID_OVERRIDE.with(|overrides| {
+            overrides
+                .borrow_mut()
+                .insert(name.to_owned(), std::collections::VecDeque::from([value]));
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_nss_uid_lookup_overrides() {
+        NSS_UID_OVERRIDE.with(|overrides| overrides.borrow_mut().clear());
+        NSS_UID_OVERRIDE_READS.with(|reads| reads.set(0));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn nss_uid_lookup_override_reads() -> usize {
+        NSS_UID_OVERRIDE_READS.with(|reads| reads.get())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_nss_identity_sequences(owner: &str, group: &str) {
+        NSS_UID_OVERRIDE.with(|overrides| {
+            overrides.borrow_mut().insert(
+                owner.to_owned(),
+                std::collections::VecDeque::from([None, Some(1000)]),
+            );
+        });
+        NSS_GID_OVERRIDE.with(|overrides| {
+            overrides.borrow_mut().insert(
+                group.to_owned(),
+                std::collections::VecDeque::from([None, Some(2000)]),
+            );
+        });
+        NSS_UID_OVERRIDE_READS.with(|reads| reads.set(0));
+        NSS_GID_OVERRIDE_READS.with(|reads| reads.set(0));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_nss_identity_sequences() {
+        Self::clear_nss_uid_lookup_overrides();
+        NSS_GID_OVERRIDE.with(|overrides| overrides.borrow_mut().clear());
+        NSS_GID_OVERRIDE_READS.with(|reads| reads.set(0));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn nss_gid_lookup_override_reads() -> usize {
+        NSS_GID_OVERRIDE_READS.with(|reads| reads.get())
+    }
+
+    async fn try_caller_process_status(pid: u32) -> Option<CallerProcessStatus> {
+        if pid == 0 {
+            return Some(CallerProcessStatus::default());
+        }
+
+        Self::record_proc_status_read();
+        #[cfg(test)]
+        if let Some(content) = PROC_STATUS_OVERRIDE.with(|content| content.borrow().clone()) {
+            return Some(Self::parse_caller_process_status(&content));
+        }
+        let status_path = format!("/proc/{pid}/status");
+        let content = tokio::fs::read_to_string(status_path).await.ok()?;
+        Some(Self::parse_caller_process_status(&content))
+    }
+
     /// Read all process credentials needed by create authorization without blocking
     /// an async FUSE executor thread. Missing or malformed fields fail closed.
     pub(crate) async fn caller_process_status(pid: u32) -> CallerProcessStatus {
-        if pid == 0 {
-            return CallerProcessStatus::default();
-        }
-
-        let status_path = format!("/proc/{pid}/status");
-        match tokio::fs::read_to_string(status_path).await {
-            Ok(content) => Self::parse_caller_process_status(&content),
-            Err(_) => CallerProcessStatus::default(),
-        }
+        Self::try_caller_process_status(pid)
+            .await
+            .unwrap_or_default()
     }
 
     /// Resolve a stored numeric GID or group name without a configuration fallback.
@@ -750,6 +1034,25 @@ impl FuseUtils {
                 Some(groupname) => Some(groupname),
                 None => Some(setattr.gid.to_string()),
             }
+        } else {
+            None
+        };
+
+        Self::fuse_setattr_to_opts_with_identities(setattr, owner, group)
+    }
+
+    pub fn fuse_setattr_to_opts_with_identities(
+        setattr: &fuse_setattr_in,
+        owner: Option<String>,
+        group: Option<String>,
+    ) -> FuseResult<SetAttrOpts> {
+        let owner = if (setattr.valid & FATTR_UID) != 0 && setattr.uid != u32::MAX {
+            Some(owner.unwrap_or_else(|| setattr.uid.to_string()))
+        } else {
+            None
+        };
+        let group = if (setattr.valid & FATTR_GID) != 0 && setattr.gid != u32::MAX {
+            Some(group.unwrap_or_else(|| setattr.gid.to_string()))
         } else {
             None
         };
@@ -1024,6 +1327,148 @@ mod tests {
     }
 
     #[test]
+    fn caller_supplementary_groups_are_resolved_per_request() {
+        use crate::raw::fuse_abi::fuse_in_header;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let header = fuse_in_header {
+            uid: 1000,
+            gid: 1000,
+            pid: std::process::id(),
+            ..Default::default()
+        };
+
+        rt.block_on(async {
+            FuseUtils::set_proc_status_override(Some("Groups:\t42\nCapEff:\t0\n"));
+            let first = CallerCredentials::new(&header, true);
+            assert!(first.in_group(1000, 42).await);
+
+            FuseUtils::set_proc_status_override(Some("Groups:\t7\nCapEff:\t0\n"));
+            let second = CallerCredentials::new(&header, true);
+            assert!(!second.in_group(1000, 42).await);
+            assert!(second.in_group(1000, 7).await);
+        });
+        FuseUtils::set_proc_status_override(None);
+    }
+
+    #[test]
+    fn caller_process_status_fails_closed_for_pid_zero_and_missing_process() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            assert_eq!(
+                FuseUtils::caller_process_status(0).await,
+                CallerProcessStatus::default()
+            );
+            assert_eq!(
+                FuseUtils::caller_process_status(u32::MAX).await,
+                CallerProcessStatus::default()
+            );
+        });
+    }
+
+    #[test]
+    fn caller_credentials_resolve_supplementary_groups_when_permission_disabled() {
+        use crate::raw::fuse_abi::fuse_in_header;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let header = fuse_in_header {
+            uid: 1000,
+            gid: 1000,
+            pid: std::process::id(),
+            ..Default::default()
+        };
+
+        rt.block_on(async {
+            FuseUtils::set_proc_status_override(Some("Groups:\t42\nCapEff:\t0\n"));
+            for check_permission in [true, false] {
+                let creds = CallerCredentials::new(&header, check_permission);
+                let in_file_group = creds.in_group(header.gid, 42).await;
+                assert!(in_file_group, "supplementary group should be resolved");
+                assert_eq!(
+                    FuseUtils::normalize_chmod_mode(0o2755, header.uid, in_file_group),
+                    0o2755,
+                    "setgid must be preserved with check_permission={check_permission}"
+                );
+            }
+
+            FuseUtils::set_proc_status_override(Some("Groups:\t7\nCapEff:\t0\n"));
+            for check_permission in [true, false] {
+                let creds = CallerCredentials::new(&header, check_permission);
+                let in_file_group = creds.in_group(header.gid, 42).await;
+                assert!(!in_file_group);
+                assert_eq!(
+                    FuseUtils::normalize_chmod_mode(0o2755, header.uid, in_file_group),
+                    0o0755
+                );
+            }
+        });
+        FuseUtils::set_proc_status_override(None);
+    }
+
+    #[test]
+    fn caller_credentials_skip_proc_for_owner_and_effective_gid_fast_paths() {
+        use crate::raw::fuse_abi::fuse_in_header;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let header = fuse_in_header {
+            uid: 1000,
+            gid: 2000,
+            pid: std::process::id(),
+            ..Default::default()
+        };
+        let creds = CallerCredentials::new(&header, true);
+        FuseUtils::reset_proc_status_reads();
+        rt.block_on(async {
+            assert_eq!(
+                *creds.access_status(1000, 9999).await,
+                CallerProcessStatus::default()
+            );
+            assert_eq!(
+                *creds.access_status(9999, 2000).await,
+                CallerProcessStatus::default()
+            );
+            assert!(creds.in_group(2000, 2000).await);
+        });
+        assert_eq!(FuseUtils::proc_status_reads(), 0);
+    }
+
+    #[test]
+    fn caller_credentials_resolve_supplementary_groups_once_per_request() {
+        use crate::raw::fuse_abi::fuse_in_header;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let header = fuse_in_header {
+            uid: 1000,
+            gid: 1000,
+            pid: std::process::id(),
+            ..Default::default()
+        };
+        let creds = CallerCredentials::new(&header, true);
+        FuseUtils::reset_proc_status_reads();
+        rt.block_on(async {
+            let _ = creds.access_status(1, 2).await;
+            let _ = creds.access_status(1, 3).await;
+            let _ = creds.in_group(1000, 424242).await;
+        });
+        assert_eq!(FuseUtils::proc_status_reads(), 1);
+    }
+
+    #[test]
     fn resolve_group_gid_has_no_configuration_fallback() {
         assert_eq!(FuseUtils::resolve_group_gid("12345"), Some(12345));
         assert_eq!(
@@ -1208,6 +1653,48 @@ mod tests {
         let mut link = file_status(FileType::Link, -1, 0);
         link.target = Some("x".to_string());
         assert!(FuseUtils::status_to_attr(&conf, &link).is_ok());
+    }
+
+    #[test]
+    fn status_to_attr_async_resolves_named_identities_with_fallback() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let conf = FuseConf {
+            uid: 4242,
+            gid: 4343,
+            ..Default::default()
+        };
+
+        let mut status = file_status(FileType::File, 12, 0o644);
+        status.owner = format!("curvine-missing-owner-{}", std::process::id());
+        status.group = format!("curvine-missing-group-{}", std::process::id());
+
+        let async_attr = rt
+            .block_on(FuseUtils::status_to_attr_async(&conf, &status))
+            .unwrap();
+        assert_eq!((async_attr.uid, async_attr.gid), (conf.uid, conf.gid));
+        assert_eq!(
+            (
+                FuseUtils::cached_status_uid(conf.uid, &status.owner),
+                FuseUtils::cached_status_gid(conf.gid, &status.group),
+            ),
+            (Some(conf.uid), Some(conf.gid))
+        );
+
+        let sync_attr = FuseUtils::status_to_attr(&conf, &status).unwrap();
+        assert_eq!(
+            (async_attr.uid, async_attr.gid),
+            (sync_attr.uid, sync_attr.gid)
+        );
+
+        status.owner = "1234".to_string();
+        status.group = "2345".to_string();
+        let attr = rt
+            .block_on(FuseUtils::status_to_attr_async(&conf, &status))
+            .unwrap();
+        assert_eq!((attr.uid, attr.gid), (1234, 2345));
     }
 
     #[test]
