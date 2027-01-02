@@ -51,7 +51,7 @@ pub struct CompioConf {
     pub shards: usize,
     /// Capacity of each shard's command queue, at most 65536.
     pub command_capacity: usize,
-    /// Submission queue entries of each shard's ring.
+    /// Submission queue entries of each shard's ring, at least 2.
     pub ring_capacity: u32,
     /// Tasks a shard runs between two ring polls, at most `u32::MAX`.
     pub event_interval: usize,
@@ -165,6 +165,11 @@ impl CompioConf {
         // runs its connections.
         if u32::try_from(self.event_interval).is_err() {
             return err_box!("compio.event_interval must be at most {}", u32::MAX);
+        }
+        // A linked pair is queued only once both of its entries fit. In a ring
+        // with one entry it would wait forever.
+        if self.ring_capacity < 2 {
+            return err_box!("compio.ring_capacity must be at least 2");
         }
         // The ring is not clamped, so a larger value would fail at shard start.
         if self.ring_capacity > MAX_RING_CAPACITY {
@@ -298,7 +303,7 @@ mod tests {
     }
 
     #[test]
-    fn ring_capacity_stays_within_the_kernel_limit() {
+    fn ring_capacity_holds_a_linked_pair_and_stays_within_the_kernel_limit() {
         let mut conf = CompioConf {
             ring_capacity: MAX_RING_CAPACITY,
             ..Default::default()
@@ -307,6 +312,11 @@ mod tests {
 
         conf.ring_capacity = MAX_RING_CAPACITY + 1;
         assert!(error(&conf).contains("compio.ring_capacity"));
+
+        conf.ring_capacity = 2;
+        conf.validate().unwrap();
+        conf.ring_capacity = 1;
+        assert!(error(&conf).contains("compio.ring_capacity must be at least 2"));
     }
 
     #[test]

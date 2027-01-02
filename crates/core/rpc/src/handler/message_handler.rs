@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 /// Message Processors.
 pub trait MessageHandler: Send + Sync + 'static {
-    type Error: ErrorExt + Send + Sync;
+    type Error: ErrorExt + From<curvine_io::IOError> + Send + Sync;
 
     /// What a Compio shard keeps for one connection between requests. `()` for
     /// a handler that leaves `compio_handle` at its default.
@@ -108,8 +108,9 @@ pub trait MessageHandler: Send + Sync + 'static {
     }
 
     /// Called instead of `compio_complete` when a request the shard took gets no
-    /// response of its own: `compio_handle` failed, or its response was over the
-    /// frame limit. The client gets an error response. An error from here closes
+    /// response of its own: `compio_handle` failed, its response was over the
+    /// frame limit, or the file of a linked response could not be read, which is
+    /// found out while the response is sent. The client gets an error response. An error from here closes
     /// the connection.
     #[cfg(all(feature = "compio-net", target_os = "linux"))]
     #[allow(unused)]

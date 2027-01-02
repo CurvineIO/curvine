@@ -44,7 +44,7 @@ mod compio_shard;
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
 mod compio_splice;
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
-pub use self::compio_splice::CompioSpliceResponse;
+pub use self::compio_splice::{CompioFileRead, CompioFileReport, CompioSpliceResponse};
 
 #[cfg(all(test, feature = "compio-net", target_os = "linux"))]
 mod compio_test_util;

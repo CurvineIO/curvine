@@ -101,16 +101,26 @@ impl CompioLocalFile {
         offset: u64,
         len: usize,
     ) -> io::Result<usize> {
+        let splice = self.splice_op(pipe, offset, len)?;
+        compio::runtime::submit(splice).await.0
+    }
+
+    /// The operation of [`Self::splice_to`], for a caller that submits it.
+    pub(super) fn splice_op(
+        &self,
+        pipe: SharedFd<File>,
+        offset: u64,
+        len: usize,
+    ) -> io::Result<Splice<SharedFd<File>, SharedFd<File>>> {
         let offset = i64::try_from(offset).map_err(|_| io::ErrorKind::InvalidInput)?;
-        let splice = Splice::new(
+        Ok(Splice::new(
             self.fd.clone(),
             offset,
             pipe,
             -1,
             len,
             SpliceFlags::NONBLOCK,
-        );
-        compio::runtime::submit(splice).await.0
+        ))
     }
 }
 

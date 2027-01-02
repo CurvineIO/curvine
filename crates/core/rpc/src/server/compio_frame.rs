@@ -130,17 +130,33 @@ impl CompioReadProgress {
 
 /// How far one response has been sent.
 pub(super) struct SendProgress {
-    started: Instant,
+    started: Cell<Instant>,
     last: Cell<Instant>,
+    /// The peer has nothing to take yet.
+    reading_file: Cell<bool>,
 }
 
 impl SendProgress {
     pub(super) fn new() -> Self {
         let started = Instant::now();
         Self {
-            started,
+            started: Cell::new(started),
             last: Cell::new(started),
+            reading_file: Cell::new(false),
         }
+    }
+
+    /// The send reads the file first. That is not the peer's time, so none
+    /// counts until [`Self::file_read`].
+    pub(super) fn reading_file(&self) {
+        self.reading_file.set(true);
+    }
+
+    /// The peer's time starts now.
+    pub(super) fn file_read(&self) {
+        self.reading_file.set(false);
+        self.started.set(Instant::now());
+        self.last.set(self.started.get());
     }
 
     /// The socket has taken some bytes.
@@ -150,11 +166,18 @@ impl SendProgress {
 
     /// Since the socket last took bytes, or since the start.
     pub(super) fn stalled_for(&self) -> Duration {
-        self.last.get().elapsed()
+        self.since(&self.last)
     }
 
     pub(super) fn sending_for(&self) -> Duration {
-        self.started.elapsed()
+        self.since(&self.started)
+    }
+
+    fn since(&self, start: &Cell<Instant>) -> Duration {
+        if self.reading_file.get() {
+            return Duration::ZERO;
+        }
+        start.get().elapsed()
     }
 }
 
@@ -934,5 +957,24 @@ mod tests {
             assert!(echoed.is_success());
             assert_eq!(echoed.data.as_slice(), payload);
         });
+    }
+
+    #[test]
+    fn reading_the_file_during_a_send_is_not_the_peers_time() {
+        const PAUSE: Duration = Duration::from_millis(30);
+        let progress = SendProgress::new();
+        std::thread::sleep(PAUSE);
+        assert!(progress.stalled_for() >= PAUSE && progress.sending_for() >= PAUSE);
+
+        progress.reading_file();
+        std::thread::sleep(PAUSE);
+        assert!(progress.stalled_for().is_zero() && progress.sending_for().is_zero());
+
+        // Both start again.
+        let read = std::time::Instant::now();
+        progress.file_read();
+        assert!(progress.sending_for() <= read.elapsed());
+        std::thread::sleep(PAUSE);
+        assert!(progress.stalled_for() >= PAUSE && progress.sending_for() >= PAUSE);
     }
 }

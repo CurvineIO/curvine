@@ -30,7 +30,7 @@ use super::compio_admission::ReadAdmission;
 use super::compio_dispatch::{CompioConnectionIo, CompioDispatch};
 use super::compio_frame::{CompioReadProgress, CompioRpcFrame, ReceiveTimeoutKind, SendProgress};
 use super::compio_shard::{shard_id, stopping, CompioShards, ShardsStopped};
-use super::compio_splice::{idle_bytes_per_shard, CompioSpliceResponse, SplicePool};
+use super::compio_splice::{idle_bytes_per_shard, CompioSpliceResponse, SplicePool, SpliceSent};
 use crate::handler::stream_handler::{dispatch, frame_size, limit_response};
 use crate::handler::MessageHandler;
 use crate::message::{Builder, Message};
@@ -214,7 +214,7 @@ async fn serve_requests<M: MessageHandler>(
 
         let protocol = request.protocol;
         let timer = StageTimer::start(metrics.map(|metrics| &metrics.handler));
-        let (reply, on_shard) = match handler.compio_handle(request, &io, &mut state).await {
+        let (reply, mut on_shard) = match handler.compio_handle(request, &io, &mut state).await {
             Ok(CompioDispatch::Forward(request)) => (
                 Reply::Message(forward(&rt, &handler, request).await?),
                 false,
@@ -239,25 +239,41 @@ async fn serve_requests<M: MessageHandler>(
 
         drop(timer);
 
-        let written = match reply {
-            Reply::Message(response) if response.not_empty() => {
-                let _timer = StageTimer::start(metrics.map(|metrics| &metrics.write));
-                let response = limit_response(response, settings.max_frame_size);
-                let progress = SendProgress::new();
-                let write = frame.write(&mut writer, response, &progress);
-                let write = async { write.await.0 };
-                let overdue = overdue_send(&progress, &io, settings);
-                write_unless(write, overdue, &socket).await
-            }
-            Reply::Message(_) => Ok(()),
+        let mut written = Ok(());
+        let message = match reply {
+            Reply::Message(response) => Some(response),
             Reply::Spliced(response) => {
                 let _timer = StageTimer::start(metrics.map(|metrics| &metrics.write));
                 let progress = SendProgress::new();
                 let send = response.send(socket.to_shared_fd(), &progress);
                 let overdue = overdue_send(&progress, &io, settings);
-                write_unless(send, overdue, &socket).await
+                match write_unless(send, overdue, &socket).await {
+                    Ok(SpliceSent::All) => None,
+                    // Found out only now, as a linked response reads its file
+                    // while it is sent. Answered as an error of the handler.
+                    Ok(SpliceSent::Nothing(error)) => {
+                        debug!("handler request {} error: {}", protocol.req_id, error);
+                        on_shard = false;
+                        handler.compio_abort_pending(&error, &mut state)?;
+                        let error = M::Error::from(error);
+                        Some(Builder::protocol(protocol).build().error_ext(&error))
+                    }
+                    Err(error) => {
+                        written = Err(error);
+                        None
+                    }
+                }
             }
         };
+        if let Some(response) = message.filter(Message::not_empty) {
+            let _timer = StageTimer::start(metrics.map(|metrics| &metrics.write));
+            let response = limit_response(response, settings.max_frame_size);
+            let progress = SendProgress::new();
+            let write = frame.write(&mut writer, response, &progress);
+            let write = async { write.await.0 };
+            let overdue = overdue_send(&progress, &io, settings);
+            written = write_unless(write, overdue, &socket).await;
+        }
         io.release_reads();
         if on_shard {
             handler.compio_complete(&written, &mut state)?;
@@ -286,11 +302,11 @@ async fn discard_input<R: AsyncRead>(reader: &mut R) {
 }
 
 /// Write a response, unless `overdue` resolves first.
-async fn write_unless(
-    write: impl Future<Output = IOResult<()>>,
+async fn write_unless<T>(
+    write: impl Future<Output = IOResult<T>>,
     overdue: impl Future<Output = IOError>,
     socket: &TcpStream,
-) -> IOResult<()> {
+) -> IOResult<T> {
     futures::pin_mut!(write, overdue);
     match select(write, overdue).await {
         Either::Left((written, _)) => written,
@@ -1226,6 +1242,8 @@ mod tests {
     /// Splices as many bytes of the attached file as the request's data says,
     /// from offset 1.
     const SPLICE: i8 = 21;
+    /// [`SPLICE`] with a linked pair.
+    const LINK: i8 = 22;
 
     struct ShardHandler(Arc<ShardProbe>);
 
@@ -1300,6 +1318,12 @@ mod tests {
                         let len = len.parse().unwrap();
                         let staged = io.splice_local_file(&msg.success(), 1, len).await?;
                         return Ok(CompioDispatch::Splice(staged.expect("spliced")));
+                    }
+                    LINK => {
+                        let len = String::from_utf8_lossy(msg.data.as_slice());
+                        let len = len.parse().unwrap();
+                        let staged = io.link_local_file(&msg.success(), 1, len).await?;
+                        return Ok(CompioDispatch::Splice(staged.expect("linked")));
                     }
                     _ => return Ok(CompioDispatch::Forward(msg)),
                 };
@@ -2048,7 +2072,11 @@ mod tests {
     }
 
     fn splice_request(req_id: i64) -> Message {
-        request(SPLICE, req_id, SPLICE_LEN.to_string().as_bytes())
+        splice_with(SPLICE, req_id)
+    }
+
+    fn splice_with(code: i8, req_id: i64) -> Message {
+        request(code, req_id, SPLICE_LEN.to_string().as_bytes())
     }
 
     #[test]
@@ -2128,11 +2156,54 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    #[test]
+    fn a_linked_response_whose_file_cannot_be_read_becomes_an_error_response() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let (path, content) = spliced_file();
+        let probe = Arc::new(ShardProbe::default());
+        let file = path.clone();
+
+        let served = serve_spliced(&runtime, &probe, WAIT, move |mut client| {
+            attach_file(&mut client, &file);
+            // The file ends before the range does: at once, or halfway.
+            for (req_id, len) in [(2, 0), (3, SPLICE_LEN as u64 / 2)] {
+                let file = std::fs::OpenOptions::new().write(true).open(&file);
+                file.unwrap().set_len(len).unwrap();
+                let response = call(&mut client, &splice_with(LINK, req_id));
+                assert_eq!(response.req_id(), req_id);
+                let error = response.check_error_ext::<CommonErrorExt>().unwrap_err();
+                assert!(error.to_string().contains("Compio file read"), "{error}");
+            }
+            // The connection goes on, and serves the file once it is whole.
+            std::fs::write(&file, &content).unwrap();
+            let response = call(&mut client, &splice_with(LINK, 4));
+            assert_eq!(response.req_id(), 4);
+            assert_eq!(response.data.as_slice(), &content[1..]);
+        });
+
+        served.unwrap();
+        // Only for the attach and the last read.
+        assert_eq!(*probe.completed.lock().unwrap(), [true, true]);
+        assert_eq!(probe.aborted.lock().unwrap().len(), 2);
+        std::fs::remove_file(path).unwrap();
+    }
+
     /// The bytes of a spliced response, which has no header.
     const SPLICE_FRAME: usize = PROTOCOL_USIZE + SPLICE_LEN;
 
     #[test]
     fn a_slow_peer_gets_a_spliced_response_that_takes_longer_than_the_timeout() {
+        a_slow_peer_gets_its_response(SPLICE);
+    }
+
+    #[test]
+    fn a_slow_peer_gets_a_linked_response_that_takes_longer_than_the_timeout() {
+        a_slow_peer_gets_its_response(LINK);
+    }
+
+    fn a_slow_peer_gets_its_response(code: i8) {
         if ring_runtime().is_none() {
             return;
         }
@@ -2141,7 +2212,7 @@ mod tests {
         let file = path.clone();
         let slow = Box::new(move |mut client: TcpStream| {
             attach_file(&mut client, &file);
-            send(&mut client, &splice_request(2));
+            send(&mut client, &splice_with(code, 2));
             let started = Instant::now();
             assert_eq!(take_slowly(&mut client, SPLICE_FRAME), SPLICE_FRAME);
             assert!(started.elapsed() > SHORT_TIMEOUT * 3, "it was not slow");
@@ -2155,6 +2226,15 @@ mod tests {
 
     #[test]
     fn a_stalled_spliced_response_is_given_up_early_if_reads_wait_for_its_budget() {
+        a_stalled_response_is_given_up_early(SPLICE);
+    }
+
+    #[test]
+    fn a_stalled_linked_response_is_given_up_early_if_reads_wait_for_its_budget() {
+        a_stalled_response_is_given_up_early(LINK);
+    }
+
+    fn a_stalled_response_is_given_up_early(code: i8) {
         if ring_runtime().is_none() {
             return;
         }
@@ -2163,7 +2243,7 @@ mod tests {
         let file = path.clone();
         let stalled = Box::new(move |mut client: TcpStream| {
             attach_file(&mut client, &file);
-            send(&mut client, &splice_request(2));
+            send(&mut client, &splice_with(code, 2));
             thread::sleep(WAIT / 4);
             assert!(take_slowly(&mut client, SPLICE_FRAME) < SPLICE_FRAME);
         });
@@ -2172,7 +2252,7 @@ mod tests {
             attach_file(&mut client, &file);
             thread::sleep(Duration::from_millis(150));
             let started = Instant::now();
-            let response = call(&mut client, &splice_request(2));
+            let response = call(&mut client, &splice_with(code, 2));
             assert_eq!(response.data_len(), SPLICE_LEN);
             let waited = started.elapsed();
             assert!(waited > Duration::from_millis(100), "did not wait");

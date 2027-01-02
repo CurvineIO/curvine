@@ -314,7 +314,7 @@ log = { level = "info", log_dir = "logs", file_name = "worker.log" }
 # cpus = []                        # one shard per listed CPU
 # shards = 1                       # used when cpus is empty
 # command_capacity = 1024          # accepted connections waiting for a shard, at most 65536
-# ring_capacity = 4096             # at most 32768
+# ring_capacity = 4096             # 2 to 32768
 # event_interval = 128
 # Connections that read blocks, per shard. Each open block reader holds one, also
 # a short-circuit reader, and so does each idle read connection a client keeps.
