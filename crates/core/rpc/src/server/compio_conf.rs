@@ -69,6 +69,9 @@ pub struct CompioConf {
     /// is sent, such as "256MB". Further reads wait. While they do, a client that
     /// takes nothing of its response for 30 seconds is disconnected, and so is
     /// one that needs longer than the server's timeout for a whole response.
+    ///
+    /// Not counted: with `block_checksum_verify`, each open read session can also
+    /// keep the rest of its last checksum chunk, under 64KB by default.
     pub max_read_bytes_per_shard: String,
 }
 
