@@ -45,7 +45,7 @@ use curvine_fault::{FaultController, FaultHttpController, FaultRuleBuilder};
 use curvine_fs_api::{Path as FsPath, RpcCode};
 use curvine_proto::GetFilesystemInfoRequest;
 use curvine_raft::conf::JournalConfExt;
-use curvine_raft::raft::storage::{PeerStorage, RocksLogStorage};
+use curvine_raft::raft::storage::{LogStore, PeerStorage};
 use curvine_raft::raft::{RaftClient, RaftNode};
 use curvine_rpc::client::RpcClient;
 use curvine_rpc::message::{MessageBuilder, INIT_SEQ_ID};
@@ -980,9 +980,10 @@ fn install_snapshot(conf: &ClusterConf, js: &JournalSystem) -> CommonResult<u64>
         client,
         &conf.journal,
     );
-    let applied = rt.block_on(
-        RaftNode::<RocksLogStorage, JournalLoader>::install_snapshot(&storage, vec![1]),
-    )?;
+    let applied = rt.block_on(RaftNode::<LogStore, JournalLoader>::install_snapshot(
+        &storage,
+        vec![1],
+    ))?;
     Ok(applied)
 }
 
