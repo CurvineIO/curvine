@@ -18,6 +18,8 @@
 //! replication factor, without one the write degrades as before.
 
 #![cfg(feature = "fault-injection")]
+// These tests instantiate the complete filesystem async call chain.
+#![recursion_limit = "256"]
 
 use bytes::BytesMut;
 use curvine_client::file::{CurvineFileSystem, FsContext};

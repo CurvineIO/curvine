@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// These tests instantiate the complete filesystem async call chain.
+#![recursion_limit = "256"]
+
 use curvine_core_error::CommonResult;
 use curvine_fs_api::{Path, Reader, Writer};
 use curvine_runtime::runtime::RpcRuntime;

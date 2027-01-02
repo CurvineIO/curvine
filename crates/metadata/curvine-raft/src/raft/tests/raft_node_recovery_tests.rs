@@ -17,6 +17,7 @@ use crate::proto::raft::{SnapshotFileInfo, SnapshotFileList};
 use crate::raft::storage::{
     ApplyMsg, HashAppStorage, MemLogStorage, RocksAppStorage, RocksLogStorage,
 };
+use crate::raft::wire::RuntimeRaftRequest as RaftRequest;
 use curvine_config::RaftPeer;
 use curvine_net::net::{InetAddr, NetUtils};
 use curvine_runtime::common::{FileUtils, Utils};
@@ -58,19 +59,17 @@ fn distinct_peer_addrs_with(
         .collect()
 }
 
-fn distinct_peer_addrs(
-    hostname: &str,
-    local_id: u64,
-    local_port: u16,
-    peer_ids: &[u64],
-) -> Vec<RaftPeer> {
-    distinct_peer_addrs_with(
-        hostname,
-        local_id,
-        local_port,
-        peer_ids,
-        NetUtils::get_available_port,
-    )
+// Peer addresses for a test group. Nothing reserves these ports, so a repeated
+// `get_available_port()` draw would let `RaftGroup::get_node_id` resolve the
+// local address to another peer; keep every peer distinct from the local
+// control and snapshot ports and from each other.
+fn test_peer_addrs(conf: &JournalConf, id: u64, peer_ids: Vec<u64>) -> Vec<RaftPeer> {
+    distinct_peer_addrs_with(&conf.hostname, id, conf.rpc_port, &peer_ids, || loop {
+        let candidate = NetUtils::get_available_port();
+        if candidate != conf.snapshot_rpc_port {
+            break candidate;
+        }
+    })
 }
 
 fn test_node(rt: Arc<Runtime>, id: u64) -> RaftNode<MemLogStorage, HashAppStorage<String, String>> {
@@ -99,7 +98,7 @@ fn test_node_with_app<B: AppStorage>(
         peer_ids.push(id);
     }
     peer_ids.sort_unstable();
-    conf.journal_addrs = distinct_peer_addrs(&conf.hostname, id, conf.rpc_port, &peer_ids);
+    conf.journal_addrs = test_peer_addrs(&conf, id, peer_ids);
     let group = RaftGroup::from_conf(&conf);
     let node_id = group.get_node_id(&conf.local_addr()).unwrap();
     assert_eq!(node_id, id);
@@ -252,7 +251,7 @@ fn send_readiness_heartbeat(
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
     let rpc = Builder::new_rpc(RaftCode::Raft)
-        .proto_header(request)
+        .proto_header(crate::proto::raft::RaftRequest::from(request))
         .build();
     node.handle_available(Envelope::new(rpc, tx), &mut HashMap::new())
         .unwrap();
@@ -414,7 +413,7 @@ fn test_rocks_node_with_app<B: AppStorage>(
         peer_ids.push(id);
     }
     peer_ids.sort_unstable();
-    conf.journal_addrs = distinct_peer_addrs(&conf.hostname, id, conf.rpc_port, &peer_ids);
+    conf.journal_addrs = test_peer_addrs(conf, id, peer_ids);
     let group = RaftGroup::from_conf(conf);
     let node_id = group.get_node_id(&conf.local_addr()).unwrap();
     assert_eq!(node_id, id);
@@ -513,7 +512,7 @@ fn freeze_applied_index<A: LogStorage, B: AppStorage>(node: &mut RaftNode<A, B>,
             bytes_data: Some(SerdeUtils::serialize(&HashMap::<String, String>::new()).unwrap()),
             files_data: None,
             fsm_state: FsmState {
-                applied: applied.clone(),
+                applied,
                 ufs_applied: applied,
             },
         }))
@@ -607,7 +606,7 @@ fn pending_ready_keeps_ping_available_and_rejects_raft_mutation() {
     };
     let (raft_tx, raft_rx) = tokio::sync::oneshot::channel();
     let raft_message = Builder::new_rpc(RaftCode::Raft)
-        .proto_header(request)
+        .proto_header(crate::proto::raft::RaftRequest::from(request))
         .build();
     node.handle_available(Envelope::new(raft_message, raft_tx), &mut promise)
         .unwrap();
@@ -710,7 +709,7 @@ fn reported_snapshot(node_id: u64, index: u64) -> SnapshotData {
         bytes_data: Some(SerdeUtils::serialize(&HashMap::<String, String>::new()).unwrap()),
         files_data: None,
         fsm_state: FsmState {
-            applied: applied.clone(),
+            applied,
             ufs_applied: applied,
         },
     }
@@ -844,7 +843,7 @@ fn a_restarting_candidate_without_a_snapshot_rebuilds_the_store_and_anchors_the_
         .to_str()
         .unwrap()
         .to_string();
-    conf.journal_addrs = distinct_peer_addrs(&conf.hostname, 1, conf.rpc_port, &[1, 2, 3]);
+    conf.journal_addrs = test_peer_addrs(&conf, 1, vec![1, 2, 3]);
     let group = RaftGroup::from_conf(&conf);
     let node_id = group.get_node_id(&conf.local_addr()).unwrap();
     assert_eq!(node_id, 1);
@@ -1407,7 +1406,7 @@ fn snapshot_payload_restores_the_ufs_backlog_on_the_receiver() {
             }],
         }),
         fsm_state: FsmState {
-            applied: applied.clone(),
+            applied,
             ufs_applied: AppliedIndex {
                 term: 1,
                 index: 4,
@@ -1534,7 +1533,7 @@ fn restart_on_registered_snapshot(
     conf.rpc_retry_max_duration_ms = 0;
     conf.conn_retry_max_duration_ms = 0;
     conf.journal_dir = Utils::test_sub_dir(format!("owed-restart-{}", Utils::rand_id()));
-    conf.journal_addrs = distinct_peer_addrs(&conf.hostname, 1, conf.rpc_port, &[1, 2, 3]);
+    conf.journal_addrs = test_peer_addrs(&conf, 1, vec![1, 2, 3]);
     let group = RaftGroup::from_conf(&conf);
 
     let log_store = RocksLogStorage::from_conf(&conf, true);
@@ -1793,7 +1792,7 @@ fn reported_peer_snapshot_is_registered_from_a_local_copy() {
         &source,
         2,
         FsmState {
-            applied: applied.clone(),
+            applied,
             ufs_applied: applied,
         },
     )
@@ -1864,7 +1863,7 @@ fn reported_peer_snapshot_is_registered_from_a_local_copy() {
         &source2,
         2,
         FsmState {
-            applied: applied20.clone(),
+            applied: applied20,
             ufs_applied: applied20,
         },
     )
@@ -2033,7 +2032,7 @@ fn wiped_follower_early_rejoin_handshake_clamps_obsolete_commit_without_panic() 
     let mut promise = HashMap::new();
     let (raft_tx, raft_rx) = tokio::sync::oneshot::channel();
     let raft_message = Builder::new_rpc(RaftCode::Raft)
-        .proto_header(request)
+        .proto_header(crate::proto::raft::RaftRequest::from(request))
         .build();
 
     node.handle_available(Envelope::new(raft_message, raft_tx), &mut promise)
@@ -2100,7 +2099,7 @@ fn wiped_follower_early_rejoin_handshake_clamps_obsolete_commit_without_panic() 
         leader_commit: Some(0),
     };
     let vote_rpc = Builder::new_rpc(RaftCode::Raft)
-        .proto_header(vote_request)
+        .proto_header(crate::proto::raft::RaftRequest::from(vote_request))
         .build();
     node.handle_available(Envelope::new(vote_rpc, vote_tx), &mut promise)
         .unwrap();
@@ -2125,7 +2124,7 @@ fn wiped_follower_early_rejoin_handshake_clamps_obsolete_commit_without_panic() 
         leader_commit: Some(0),
     };
     let camp_rpc = Builder::new_rpc(RaftCode::Raft)
-        .proto_header(camp_request)
+        .proto_header(crate::proto::raft::RaftRequest::from(camp_request))
         .build();
     node.handle_available(Envelope::new(camp_rpc, camp_tx), &mut promise)
         .unwrap();
@@ -2239,7 +2238,7 @@ fn wiped_follower_early_rejoin_with_zero_commit_heartbeat_activates_quarantine()
     let mut promise = HashMap::new();
     let (raft_tx, raft_rx) = tokio::sync::oneshot::channel();
     let raft_message = Builder::new_rpc(RaftCode::Raft)
-        .proto_header(request)
+        .proto_header(crate::proto::raft::RaftRequest::from(request))
         .build();
 
     node.handle_available(Envelope::new(raft_message, raft_tx), &mut promise)
@@ -2282,7 +2281,7 @@ fn wiped_follower_early_rejoin_with_zero_commit_heartbeat_activates_quarantine()
         leader_commit: Some(0),
     };
     let vote_rpc = Builder::new_rpc(RaftCode::Raft)
-        .proto_header(vote_request)
+        .proto_header(crate::proto::raft::RaftRequest::from(vote_request))
         .build();
     node.handle_available(Envelope::new(vote_rpc, vote_tx), &mut promise)
         .unwrap();
@@ -2307,7 +2306,7 @@ fn wiped_follower_early_rejoin_with_zero_commit_heartbeat_activates_quarantine()
         leader_commit: Some(0),
     };
     let camp_rpc = Builder::new_rpc(RaftCode::Raft)
-        .proto_header(camp_request)
+        .proto_header(crate::proto::raft::RaftRequest::from(camp_request))
         .build();
     node.handle_available(Envelope::new(camp_rpc, camp_tx), &mut promise)
         .unwrap();
@@ -2355,7 +2354,7 @@ fn wiped_follower_persists_self_vote_to_rocksdb_before_outbound_replication() {
     let mut promise = HashMap::new();
     let (raft_tx, raft_rx) = tokio::sync::oneshot::channel();
     let raft_message = Builder::new_rpc(RaftCode::Raft)
-        .proto_header(request)
+        .proto_header(crate::proto::raft::RaftRequest::from(request))
         .build();
 
     // Heartbeat handling triggers automatic recovery quarantine and records self-vote in-memory.
@@ -2555,7 +2554,7 @@ fn quarantined_node_with_missing_marker_stays_alive_in_quarantine_when_finish_fa
     let mut promise = HashMap::new();
     let (raft_tx, raft_rx) = tokio::sync::oneshot::channel();
     let raft_message = Builder::new_rpc(RaftCode::Raft)
-        .proto_header(request)
+        .proto_header(crate::proto::raft::RaftRequest::from(request))
         .build();
 
     // Trigger automatic quarantine
@@ -2589,7 +2588,7 @@ fn quarantined_node_with_missing_marker_stays_alive_in_quarantine_when_finish_fa
     };
     let (fenced_tx, fenced_rx) = tokio::sync::oneshot::channel();
     let fenced_rpc = Builder::new_rpc(RaftCode::Raft)
-        .proto_header(fenced_request)
+        .proto_header(crate::proto::raft::RaftRequest::from(fenced_request))
         .build();
     node.handle_available(Envelope::new(fenced_rpc, fenced_tx), &mut promise)
         .unwrap();
@@ -2667,7 +2666,7 @@ fn quarantined_node_with_missing_marker_stays_alive_in_quarantine_when_finish_fa
         leader_commit: Some(0),
     };
     let vote_rpc = Builder::new_rpc(RaftCode::Raft)
-        .proto_header(vote_request)
+        .proto_header(crate::proto::raft::RaftRequest::from(vote_request))
         .build();
     rt.block_on(sender.send(Envelope::new(vote_rpc, vote_tx)))
         .unwrap();
@@ -2722,7 +2721,7 @@ fn unfinished_recovery_with_deleted_marker_fails_closed_on_restart() {
     let mut promise = HashMap::new();
     let (raft_tx, raft_rx) = tokio::sync::oneshot::channel();
     let raft_message = Builder::new_rpc(RaftCode::Raft)
-        .proto_header(request)
+        .proto_header(crate::proto::raft::RaftRequest::from(request))
         .build();
 
     // Trigger automatic quarantine
@@ -3522,7 +3521,9 @@ fn applied_conf_change_marks_the_retry_cache_committed() {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let msg = Builder::new_rpc(RaftCode::ConfChange)
         .req_id(req_id)
-        .proto_header(ConfChangeRequest { change })
+        .proto_header(ConfChangeRequest {
+            change: change.into(),
+        })
         .build();
     node.handle_available(Envelope::new(msg, tx), &mut promise)
         .unwrap();
@@ -3726,7 +3727,9 @@ fn conf_change_while_another_is_pending_is_rejected() {
         };
         Builder::new_rpc(RaftCode::ConfChange)
             .req_id(req_id)
-            .proto_header(ConfChangeRequest { change })
+            .proto_header(ConfChangeRequest {
+                change: change.into(),
+            })
             .build()
     };
 

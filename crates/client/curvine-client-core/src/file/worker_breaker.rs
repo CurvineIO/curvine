@@ -336,6 +336,7 @@ mod tests {
             hostname: format!("worker-{id}"),
             ip_addr: "127.0.0.1".into(),
             rpc_port: 1,
+            control_rpc_port: None,
             web_port: 1,
         }
     }
@@ -414,6 +415,37 @@ mod tests {
         let decoded = FsError::decode(elapsed.encode());
         assert!(matches!(decoded, FsError::IO(_)));
         assert_eq!(classify(&decoded), FailureClass::Transient);
+    }
+
+    #[test]
+    fn classify_sees_through_grpc_status_round_trip() {
+        // A worker error returned as a gRPC Status classifies exactly as the
+        // same error decoded from the ORPC wire, including the Hard kinds.
+        for err in [
+            FsError::disk_out_of_space("full"),
+            FsError::read_only_msg("ro"),
+            io(io::ErrorKind::ConnectionRefused),
+            FsError::block_not_found(1),
+            FsError::BlockIsWriting(ErrorImpl::with_source("w".into())),
+            FsError::no_local_path("x"),
+            FsError::Timeout(ErrorImpl::with_source(tokio_elapsed())),
+        ] {
+            let orpc = classify(&FsError::decode(err.encode()));
+            let grpc = classify(&curvine_error::grpc::from_status(
+                curvine_error::grpc::to_status(&err),
+            ));
+            assert_eq!(grpc, orpc, "{err:?}");
+        }
+        for err in [
+            FsError::disk_out_of_space("full"),
+            FsError::read_only_msg("ro"),
+        ] {
+            let decoded = curvine_error::grpc::from_status(curvine_error::grpc::to_status(&err));
+            assert_eq!(classify(&decoded), FailureClass::Hard, "{decoded:?}");
+        }
+        // An untyped deadline from the transport is a timeout: Transient.
+        let deadline = curvine_error::grpc::from_status(tonic::Status::deadline_exceeded("slow"));
+        assert_eq!(classify(&deadline), FailureClass::Transient);
     }
 
     fn tokio_elapsed() -> tokio::time::error::Elapsed {

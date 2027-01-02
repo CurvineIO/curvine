@@ -17,7 +17,7 @@ fault-injection = [
 
 [dependencies]
 curvine-core-error = { workspace = true }
-curvine-rpc = { workspace = true }
+curvine-rpc = { workspace = true, features = ["transport"] }
 curvine-net = { workspace = true }
 curvine-raft = { workspace = true }
 curvine-openraft = { workspace = true }
@@ -40,6 +40,7 @@ curvine-client-core = { workspace = true }
 curvine-web = { workspace = true }
 curvine-fault = { workspace = true }
 prost = { workspace = true }
+tonic = "0.14.9"
 serde = { workspace = true }
 log = { workspace = true }
 raft = { workspace = true }

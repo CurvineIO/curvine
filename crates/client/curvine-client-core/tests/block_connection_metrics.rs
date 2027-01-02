@@ -30,6 +30,7 @@ fn count_each_connection_event_once() {
         ip_addr: "127.0.0.1".into(),
         rpc_port: listener.local_addr().unwrap().port().into(),
         web_port: 0,
+        control_rpc_port: None,
     };
     let ctx = FsContext::new(ClusterConf::default()).unwrap();
     ctx.clone_runtime().block_on(async {

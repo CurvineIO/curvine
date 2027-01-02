@@ -118,7 +118,7 @@ impl SmCore {
                     log_id,
                     responder.is_some(),
                     command.as_bytes(),
-                    watermark.clone(),
+                    watermark,
                 ) {
                     Ok((next, dir)) => {
                         watermark = next;
@@ -141,7 +141,7 @@ impl SmCore {
                     "term" => log_id.leader_id.term as i64,
                 },
             }
-            if let Err(e) = self.applier.set_applied(watermark.clone()) {
+            if let Err(e) = self.applier.set_applied(watermark) {
                 error = Some(e.into());
                 break;
             }

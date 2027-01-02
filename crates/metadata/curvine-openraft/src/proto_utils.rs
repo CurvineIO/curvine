@@ -106,7 +106,7 @@ impl ProtoUtils {
             .ok_or_else(|| LabError::invalid("entry has no log id"))?;
         let log_id = Self::log_id_from_proto(log_id)?;
 
-        let payload_kind = EntryPayloadProto::from_i32(proto.payload_kind).ok_or_else(|| {
+        let payload_kind = EntryPayloadProto::try_from(proto.payload_kind).map_err(|_| {
             LabError::invalid(format!(
                 "unknown entry payload kind: {}",
                 proto.payload_kind
@@ -504,7 +504,7 @@ impl ProtoUtils {
         let error = proto
             .error
             .ok_or_else(|| LabError::invalid("transfer leader rejection has no error"))?;
-        let kind = transfer_leader_error_proto::Kind::from_i32(error.kind).ok_or_else(|| {
+        let kind = transfer_leader_error_proto::Kind::try_from(error.kind).map_err(|_| {
             LabError::invalid(format!("unknown transfer leader error: {}", error.kind))
         })?;
         match kind {

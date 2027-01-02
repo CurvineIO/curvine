@@ -75,11 +75,11 @@ impl JournalApplier {
     }
 
     pub fn fsm_state_snapshot(&self) -> CommonResult<FsmState> {
-        Ok(self.fsm_state()?.clone())
+        Ok(*self.fsm_state()?)
     }
 
     pub fn get_applied(&self) -> CommonResult<AppliedIndex> {
-        Ok(self.fsm_state()?.applied.clone())
+        Ok(self.fsm_state()?.applied)
     }
 
     /// Publish the metadata watermark one committed entry advanced to.

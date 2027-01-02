@@ -417,6 +417,7 @@ mod tests {
             ip_addr: "127.0.0.1".into(),
             rpc_port: 9001,
             web_port: 9002,
+            control_rpc_port: None,
         };
         let w2 = WorkerAddress {
             worker_id: 2,
@@ -424,6 +425,7 @@ mod tests {
             ip_addr: "127.0.0.1".into(),
             rpc_port: 9003,
             web_port: 9004,
+            control_rpc_port: None,
         };
         let mut lb = LocatedBlock::new(
             ExtendedBlock::new(100, 0, StorageType::Disk, FileType::File),

@@ -23,17 +23,19 @@ use curvine_fault::FaultHttpControl;
 use curvine_net::net::ConnState;
 use curvine_raft::raft::storage::RocksLogStorage;
 use curvine_rpc::handler::{HandlerService, LimitConf};
-use curvine_rpc::server::{RpcServer, ServerStateListener};
+use curvine_rpc::server::{RpcServer, ServerMonitor, ServerStateListener};
 use curvine_runtime::common::{LocalTime, Logger};
 use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime, Runtime};
 use curvine_web::server::{WebHandlerService, WebServer};
 use log::{error, info, warn};
 
 use crate::master::fs::{FsRetryCache, MasterActor, MasterFilesystem};
+use crate::master::grpc_handler::{RequestTracker, TrackedStream};
 use crate::master::journal::JournalSystem;
+use crate::master::master_handler::MasterCompatibility;
 use crate::master::replication::master_replication_manager::MasterReplicationManager;
 use crate::master::router_handler::MasterRouterHandler;
-use crate::master::{MasterHandler, MountManager};
+use crate::master::{MasterGrpcHandler, MasterHandler, MountManager};
 use crate::master::{MasterMetrics, MasterMonitor, SyncWorkerManager};
 
 pub static MASTER_METRICS: OnceCell<MasterMetrics> = OnceCell::new();
@@ -50,6 +52,7 @@ pub struct MasterService {
     limit: LimitConf,
     metrics: &'static MasterMetrics,
     fault_http: FaultHttpControl,
+    compatibility: Arc<MasterCompatibility>,
     journal_store: RocksLogStorage,
     embedded_transfer: Option<Arc<EmbeddedTransfer>>,
 }
@@ -74,6 +77,7 @@ impl MasterService {
             conf.master.actor_threads,
         ));
         let limit = LimitConf::new(conf.master.conn_limit, conf.master.global_limit);
+        let compatibility = Arc::new(MasterCompatibility::new(&conf));
         Self {
             conf,
             fs,
@@ -85,6 +89,7 @@ impl MasterService {
             limit,
             metrics,
             fault_http,
+            compatibility,
             journal_store,
             embedded_transfer,
         }
@@ -109,6 +114,22 @@ impl MasterService {
     pub fn embedded_transfer(&self) -> Option<Arc<EmbeddedTransfer>> {
         self.embedded_transfer.clone()
     }
+
+    pub(crate) fn grpc_message_handler(&self, client_state: Option<ConnState>) -> MasterHandler {
+        MasterHandler::new_with_shared(
+            &self.conf,
+            self.fs.clone(),
+            self.retry_cache.clone(),
+            client_state,
+            self.mount_manager.clone(),
+            self.replication_manager.clone(),
+            self.actor_rt.clone(),
+            self.metrics,
+            Some(self.rt.clone()),
+            self.compatibility.clone(),
+        )
+        .with_embedded_transfer(self.embedded_transfer.clone())
+    }
 }
 
 impl HandlerService for MasterService {
@@ -119,7 +140,7 @@ impl HandlerService for MasterService {
     }
 
     fn get_message_handler(&self, client_state: Option<ConnState>) -> Self::Item {
-        MasterHandler::new(
+        MasterHandler::new_with_shared(
             &self.conf,
             self.fs.clone(),
             self.retry_cache.clone(),
@@ -128,6 +149,8 @@ impl HandlerService for MasterService {
             self.replication_manager.clone(),
             self.actor_rt.clone(),
             self.metrics,
+            None,
+            self.compatibility.clone(),
         )
         .with_embedded_transfer(self.embedded_transfer.clone())
     }
@@ -159,7 +182,7 @@ impl WebHandlerService for MasterService {
 
 pub struct Master {
     pub start_time: u64,
-    rpc_server: Option<RpcServer<MasterService>>,
+    rpc_service: Option<MasterService>,
     web_server: Option<WebServer<MasterService>>,
     journal_system: Option<JournalSystem>,
     actor: MasterActor,
@@ -227,16 +250,13 @@ impl Master {
             embedded_transfer.clone(),
         );
 
-        let rpc_conf = conf.master_server_conf();
-        let rpc_server = RpcServer::with_rt(rt.clone(), rpc_conf, service.clone());
-
         // step4: Create a web server
         let web_conf = conf.master_web_conf();
-        let web_server = WebServer::new(web_conf, service);
+        let web_server = WebServer::new(web_conf, service.clone());
 
         Ok(Self {
             start_time: LocalTime::mills(),
-            rpc_server: Some(rpc_server),
+            rpc_service: Some(service),
             web_server: Some(web_server),
             journal_system: Some(journal_system),
             actor,
@@ -276,18 +296,26 @@ impl Master {
         listener.wait_role().await?;
 
         // step 2: Start rpc server
-        let rpc_server = match self.rpc_server.take() {
-            Some(rpc_server) => rpc_server,
+        let service = match self.rpc_service.take() {
+            Some(service) => service,
             None => return err_box!("master rpc server is not initialized"),
         };
-        // The embedded transfer service owns background loops (leadership
-        // supervisor, snapshot refresh). Tie their lifetime to the RPC server so
-        // a stopped server does not leak them in a host that stays alive.
-        if let Some(transfer) = self.embedded_transfer.clone() {
-            rpc_server.add_shutdown_hook(move || transfer.shutdown());
-        }
-        let mut rpc_status = rpc_server.start();
-        rpc_status.wait_running().await?;
+        let port = service
+            .conf
+            .master
+            .grpc
+            .control_port(service.conf.master.rpc_port)?;
+        let hostname = std::env::var("ORPC_BIND_HOSTNAME")
+            .unwrap_or_else(|_| service.conf.master.hostname.clone());
+        let listener = match curvine_net::net::NetUtils::take_held_listener(port) {
+            Some(listener) => {
+                listener.set_nonblocking(true)?;
+                tokio::net::TcpListener::from_std(listener)?
+            }
+            None => tokio::net::TcpListener::bind((hostname.as_str(), port)).await?,
+        };
+        let monitor = Arc::new(ServerMonitor::new());
+        let rpc_status = monitor.new_listener();
 
         // step3: Start the web server
         let web_server = match self.web_server.take() {
@@ -305,24 +333,184 @@ impl Master {
         // reload mount info
         self.mount_manager.restore_best_effort();
 
-        // step5: Start the embedded transfer service. The metadata refresh loop
-        // runs immediately; the scheduler is started by the supervisor only
-        // while this master serves writes (leader with its term applied).
-        if let Some(transfer) = self.embedded_transfer.as_ref() {
-            transfer.start();
-        }
-
-        // step6: Start TTL scheduler (requires mount_manager)
+        // Start the TTL scheduler after restoring mounts.
         if let Err(e) = self.actor.start_ttl_scheduler() {
             error!("Failed to start inode ttl scheduler: {}", e);
+        }
+
+        {
+            use curvine_proto::master_service_server::MasterServiceServer;
+            use curvine_proto::transfer_service_server::TransferServiceServer;
+            let address = listener.local_addr()?;
+            let rt = service.clone_rt();
+            let metrics = service.metrics;
+            let tracker = RequestTracker::default();
+            let task_monitor = monitor.clone();
+            let conn_limit = if service.conf.master.meta_request_concurrent {
+                service.conf.master.conn_limit
+            } else {
+                1
+            };
+            // Each shard has its own I/O driver. Do not start more than
+            // the configured I/O threads or the available CPU parallelism.
+            let shards = service
+                .conf
+                .master
+                .io_threads
+                .min(std::thread::available_parallelism().map_or(1, usize::from));
+            let tls = service.conf.master.grpc.server_tls()?;
+            let transport = curvine_rpc::grpc::TransportConfig::default();
+            let grpc_server = transport
+                .server(tls.as_ref())?
+                .concurrency_limit_per_connection(conn_limit);
+            let embedded = self.embedded_transfer.clone();
+            let reflection = if service.conf.master.grpc.enable_reflection {
+                let mut builder = curvine_rpc::grpc::reflection::server::Builder::configure()
+                    .register_encoded_file_descriptor_set(curvine_proto::FILE_DESCRIPTOR_SET)
+                    .with_service_name("proto.MasterService");
+                if embedded.is_some() {
+                    builder = builder.with_service_name("proto.TransferService");
+                }
+                Some(builder.build_v1alpha()?)
+            } else {
+                None
+            };
+            let reactor =
+                curvine_rpc::grpc_reactor::ReactorPool::new("master-grpc", shards).await?;
+            let legacy = if service.conf.master.grpc.dual_port_offset.is_some() {
+                Some(
+                    RpcServer::with_rt(
+                        rt.clone(),
+                        service.conf.master_server_conf(),
+                        service.clone(),
+                    )
+                    .start_companion(service.conf.master.grpc.legacy_tunnel_port)
+                    .await?,
+                )
+            } else {
+                None
+            };
+            let service = Arc::new(service);
+            let handler = Arc::new(MasterGrpcHandler::new(service.clone(), tracker.clone()));
+            let transfer_service = embedded.as_ref().map(|_| {
+                TransferServiceServer::from_arc(handler.clone())
+                    .max_decoding_message_size(curvine_rpc::grpc::MAX_MESSAGE_BYTES)
+                    .max_encoding_message_size(curvine_rpc::grpc::MAX_MESSAGE_BYTES)
+            });
+            let (mut health, health_service) = curvine_rpc::grpc::health_reporter();
+            health
+                .set_serving::<MasterServiceServer<MasterGrpcHandler>>()
+                .await;
+            if let Some(transfer) = &embedded {
+                transfer.start();
+                health
+                    .set_serving::<TransferServiceServer<MasterGrpcHandler>>()
+                    .await;
+            }
+            let master_service = MasterServiceServer::from_arc(handler)
+                .max_decoding_message_size(curvine_rpc::grpc::MAX_MASTER_MESSAGE_BYTES)
+                .max_encoding_message_size(curvine_rpc::grpc::MAX_MASTER_MESSAGE_BYTES);
+            // Each router runs on its own shard. Hand over sockets, never
+            // the blocking metadata handlers or their dedicated executors.
+            let mut feeds = Vec::new();
+            let mut served = tokio::task::JoinSet::new();
+            for handle in reactor.handles() {
+                let (feed, mut accepted) = tokio::sync::mpsc::channel::<std::net::TcpStream>(64);
+                feeds.push(feed);
+                let router = grpc_server
+                    .clone()
+                    .add_service(health_service.clone())
+                    .add_optional_service(reflection.clone())
+                    .add_optional_service(transfer_service.clone())
+                    .add_service(master_service.clone());
+                let service = service.clone();
+                served.spawn_on(
+                    async move {
+                        let incoming = async_stream_incoming(&mut accepted, &service, metrics);
+                        // Closing the feed ends `incoming`, which makes tonic stop
+                        // accepting and drain this shard's connections gracefully.
+                        router
+                            .serve_with_incoming_shutdown(
+                                incoming,
+                                futures::future::pending::<()>(),
+                            )
+                            .await
+                    },
+                    handle,
+                );
+            }
+            monitor.advance_running();
+            tokio::spawn(async move {
+                let accept = async {
+                    let mut next = 0;
+                    loop {
+                        let stream = listener.accept().await.and_then(|(stream, _)| {
+                            transport.configure_socket(&stream)?;
+                            stream.into_std()
+                        });
+                        match stream {
+                            Ok(stream) => {
+                                if !hand_off(&feeds, &mut next, stream).await {
+                                    error!("master gRPC reactor stopped accepting connections");
+                                    break;
+                                }
+                            }
+                            Err(error) => log::debug!("master gRPC accept failed: {}", error),
+                        }
+                    }
+                };
+                tokio::select! {
+                    _ = accept => {}
+                    _ = master_shutdown_signal() => {}
+                    result = served.join_next() => {
+                        error!("master gRPC reactor exited unexpectedly: {result:?}");
+                    }
+                }
+                tracker.shutdown();
+                task_monitor.advance_shutdown();
+                drop(listener);
+                drop(feeds);
+                if let Some(transfer) = embedded {
+                    transfer.shutdown();
+                    health
+                        .set_not_serving::<TransferServiceServer<MasterGrpcHandler>>()
+                        .await;
+                }
+                health
+                    .set_not_serving::<MasterServiceServer<MasterGrpcHandler>>()
+                    .await;
+                // End active Health/Watch streams so they do not hold a
+                // connection open indefinitely during graceful shutdown.
+                health.clear_service_status("proto.TransferService").await;
+                health.clear_service_status("proto.MasterService").await;
+                health.clear_service_status("").await;
+                while let Some(finished) = served.join_next().await {
+                    match finished {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => error!("master gRPC server failed: {}", error),
+                        Err(error) => {
+                            error!("master gRPC reactor stopped before draining: {error}")
+                        }
+                    }
+                }
+                drop(reactor);
+                if let Some(legacy) = legacy {
+                    if let Err(error) = legacy.stop().await {
+                        error!("master ORPC shutdown: {error}");
+                    }
+                }
+                tracker.wait_drained().await;
+                task_monitor.advance_stop();
+            });
+            info!("master gRPC listener started on {}", address);
         }
 
         Ok(rpc_status)
     }
 
     pub fn block_on_start(mut self) -> CommonResult<()> {
-        let rt = match self.rpc_server.as_ref() {
-            Some(rpc_server) => rpc_server.clone_rt(),
+        let rt = match self.rpc_service.as_ref() {
+            Some(service) => service.clone_rt(),
             None => return err_box!("master rpc server is not initialized"),
         };
         let mut status = rt.block_on(async { self.start().await })?;
@@ -358,10 +546,9 @@ impl Master {
 
     // for test
     pub fn get_fs(&self) -> MasterFilesystem {
-        self.rpc_server
+        self.rpc_service
             .as_ref()
             .expect("master rpc server must be initialized")
-            .service()
             .fs
             .clone()
     }
@@ -372,16 +559,71 @@ impl Master {
     }
 
     pub fn service(&self) -> &MasterService {
-        self.rpc_server
+        self.rpc_service
             .as_ref()
             .expect("master rpc server must be initialized")
-            .service()
     }
 
     /// Embedded transfer service, when this master is configured for it.
     pub fn embedded_transfer(&self) -> Option<Arc<EmbeddedTransfer>> {
         self.embedded_transfer.clone()
     }
+}
+
+/// Prefer round-robin placement. Only backpressure the accept loop when
+/// every shard is full. A closed receiver indicates a failed router.
+async fn hand_off<T>(
+    feeds: &[tokio::sync::mpsc::Sender<T>],
+    next: &mut usize,
+    mut item: T,
+) -> bool {
+    use tokio::sync::mpsc::error::TrySendError;
+    for _ in 0..feeds.len() {
+        let feed = &feeds[*next];
+        *next = (*next + 1) % feeds.len();
+        match feed.try_send(item) {
+            Ok(()) => return true,
+            Err(TrySendError::Full(value)) => item = value,
+            Err(TrySendError::Closed(_)) => return false,
+        }
+    }
+    feeds[*next].send(item).await.is_ok()
+}
+
+/// Sockets handed to one reactor shard, registered with that shard's driver.
+fn async_stream_incoming<'a>(
+    accepted: &'a mut tokio::sync::mpsc::Receiver<std::net::TcpStream>,
+    service: &'a MasterService,
+    metrics: &'static MasterMetrics,
+) -> impl futures::Stream<Item = std::io::Result<TrackedStream>> + 'a {
+    futures::stream::poll_fn(move |cx| {
+        accepted.poll_recv(cx).map(|stream| {
+            stream.map(|stream| {
+                tokio::net::TcpStream::from_std(stream)
+                    .map(|stream| TrackedStream::new(stream, service, metrics))
+            })
+        })
+    })
+}
+
+async fn master_shutdown_signal() {
+    #[cfg(target_os = "linux")]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {},
+                    _ = terminate.recv() => {},
+                }
+            }
+            Err(error) => {
+                error!("failed to register SIGTERM handler: {}", error);
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 #[cfg(test)]
@@ -407,6 +649,27 @@ mod tests {
             Utils::rand_str(6)
         ));
         conf
+    }
+
+    #[tokio::test]
+    async fn grpc_handoff_skips_a_full_reactor() {
+        let (first, mut a) = tokio::sync::mpsc::channel(1);
+        let (second, mut b) = tokio::sync::mpsc::channel(1);
+        let feeds = [first, second];
+        let mut next = 0;
+        feeds[0].try_send(1).unwrap();
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            super::hand_off(&feeds, &mut next, 2)
+        )
+        .await
+        .unwrap());
+        assert_eq!(a.try_recv(), Ok(1));
+        assert_eq!(b.try_recv(), Ok(2));
+        assert!(super::hand_off(&feeds, &mut next, 3).await);
+        assert_eq!(a.try_recv(), Ok(3));
+        drop(b);
+        assert!(!super::hand_off(&feeds, &mut next, 4).await);
     }
 
     #[test]

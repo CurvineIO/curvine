@@ -54,8 +54,8 @@ impl KvCommand {
 
     pub fn decode(command: &LabCommand) -> LabResult<Self> {
         let proto = KvCommandProto::decode(command.as_bytes())?;
-        let kind = KvCommandKind::from_i32(proto.kind)
-            .ok_or_else(|| LabError::invalid(format!("unknown kv command kind: {}", proto.kind)))?;
+        let kind = KvCommandKind::try_from(proto.kind)
+            .map_err(|_| LabError::invalid(format!("unknown kv command kind: {}", proto.kind)))?;
 
         match kind {
             KvCommandKind::KvSet => Ok(Self::Set {

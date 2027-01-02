@@ -14,6 +14,35 @@
 
 use crate::CommonResult;
 
+/// Endpoint hints travel in protobuf and human-readable configuration. Legacy
+/// bincode structs have positional fields and no lengths, so even an Option
+/// discriminator would shift every field following a nested address.
+pub mod text_only_option {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<T: Serialize, S: Serializer>(
+        value: &Option<T>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            value.serialize(serializer)
+        } else {
+            serializer.serialize_unit()
+        }
+    }
+
+    pub fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<T>, D::Error> {
+        if deserializer.is_human_readable() {
+            Option::deserialize(deserializer)
+        } else {
+            <()>::deserialize(deserializer)?;
+            Ok(None)
+        }
+    }
+}
+
 pub struct SerdeUtils;
 
 impl SerdeUtils {

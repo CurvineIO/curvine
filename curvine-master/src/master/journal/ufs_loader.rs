@@ -145,7 +145,7 @@ fn drain_prefix(
     while let Some((applied, owed)) = completed.remove(&(cursor + 1)) {
         cursor += 1;
         if owed {
-            marker = Some(applied.clone());
+            marker = Some(applied);
         }
         reached = Some(applied);
     }
@@ -576,7 +576,7 @@ impl UfsLoader {
             drain_prefix(&mut completed, from)
         };
         let reached = reached?;
-        if let Err(e) = self.advance(reached.clone()) {
+        if let Err(e) = self.advance(reached) {
             warn!("ufs replay: advancing the watermark failed: {}", e);
             return None;
         }
@@ -868,7 +868,7 @@ impl UfsLoader {
         for op in &ops {
             self.apply_entry(op).await?;
         }
-        self.advance(applied.clone())?;
+        self.advance(applied)?;
         Ok((!ops.is_empty()).then_some(applied))
     }
 
