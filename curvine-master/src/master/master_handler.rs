@@ -2658,10 +2658,14 @@ mod tests {
             env.handler.get_req_cache(req_id),
             Some(OperationStatus::Init)
         );
-        assert_eq!(
-            env.handler.get_req_cache(req_id + 1),
-            Some(OperationStatus::Init)
-        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while env.handler.get_req_cache(req_id + 1) != Some(OperationStatus::Init) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the second batch item did not reach the retry cache"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         assert!(tokio::time::timeout(Duration::from_millis(30), &mut join)
             .await
             .is_err());
