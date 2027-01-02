@@ -2036,8 +2036,8 @@ mod tests {
         result.expect("serving did not end")
     }
 
-    /// As much as one pipe takes.
-    const SPLICE_LEN: usize = 1000 * 1024;
+    /// Fits the largest pipe, also with pages of 64KB.
+    const SPLICE_LEN: usize = 900 * 1024;
 
     fn spliced_file() -> (std::path::PathBuf, Vec<u8>) {
         let content: Vec<u8> = (0..SPLICE_LEN + 1).map(|i| (i % 251) as u8).collect();
