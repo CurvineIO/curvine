@@ -44,6 +44,8 @@ mod compio_shard;
 #[cfg(all(test, feature = "compio-net", target_os = "linux"))]
 mod compio_test_util;
 
+pub(crate) mod io_metrics;
+
 mod server_conf;
 pub use self::server_conf::ServerConf;
 

@@ -14,7 +14,8 @@
 
 use crate::handler::{Frame, MessageHandler};
 use crate::message::{Builder, Message, HEAD_SIZE, MAX_FRAME_SIZE};
-use crate::ServerConf;
+use crate::server::io_metrics::{RequestMetrics, StageTimer};
+use crate::{NetworkBackend, ServerConf};
 use curvine_core_error::CommonErrorExt;
 use curvine_io::IOResult;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
@@ -31,6 +32,7 @@ pub struct StreamHandler<F, M> {
     handler: Arc<M>,
     close_idle: bool,
     timeout: Duration,
+    metrics: Option<RequestMetrics>,
 }
 
 impl<F: Frame, M: MessageHandler> StreamHandler<F, M> {
@@ -41,6 +43,7 @@ impl<F: Frame, M: MessageHandler> StreamHandler<F, M> {
             handler: Arc::new(handler),
             close_idle: conf.close_idle,
             timeout: Duration::from_millis(conf.timeout_ms),
+            metrics: RequestMetrics::new(conf.io_stage_metrics_enabled, NetworkBackend::Tokio),
         }
     }
 
@@ -84,9 +87,13 @@ impl<F: Frame, M: MessageHandler> StreamHandler<F, M> {
     }
 
     pub async fn call(&mut self, request: Message) -> IOResult<()> {
+        let metrics = self.metrics.as_ref();
+        let timer = StageTimer::start(metrics.map(|metrics| &metrics.handler));
         let response = dispatch(&self.rt, &self.handler, request).await?;
+        drop(timer);
 
         if response.not_empty() {
+            let _timer = StageTimer::start(metrics.map(|metrics| &metrics.write));
             self.frame.send(response).await
         } else {
             Ok(())

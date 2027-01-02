@@ -51,6 +51,10 @@ pub struct ServerConf {
 
     pub enable_send_file: bool,
 
+    /// Record how long requests spend in each stage, for connections served one
+    /// request at a time.
+    pub io_stage_metrics_enabled: bool,
+
     /// Network transport that serves this server's connections.
     pub network_backend: NetworkBackend,
     /// Settings of the Compio transport.
@@ -81,6 +85,8 @@ impl ServerConf {
             pipe_pool_idle_time: 0,
 
             enable_send_file: true,
+
+            io_stage_metrics_enabled: false,
 
             network_backend: NetworkBackend::Tokio,
             compio: CompioConf::default(),
