@@ -451,6 +451,16 @@ impl UnifiedFileSystem {
         self.track("GetMountTable", "", "", fut).await
     }
 
+    /// Return the cached mount id matching `path` without issuing an RPC.
+    pub fn cached_mount_id(&self, path: &Path) -> Option<u32> {
+        self.mount_cache.cached_mount_id(path)
+    }
+
+    /// Batch version of [`Self::cached_mount_id`] taking the mount table read lock once.
+    pub fn cached_mount_ids(&self, paths: &[Path]) -> Vec<Option<u32>> {
+        self.mount_cache.cached_mount_ids(paths)
+    }
+
     pub fn clone_runtime(&self) -> Arc<Runtime> {
         self.cv.clone_runtime()
     }
