@@ -119,6 +119,69 @@ fn failed_resize_does_not_flush_or_discard_write_cache() {
 }
 
 #[test]
+fn cache_mode_rename_invalidates_overwritten_dst_cache() {
+    let testing = Testing::builder().workers(1).build().unwrap();
+    let ufs_base = testing.ufs_path.clone();
+    testing.start_cluster().unwrap();
+    let rt = Arc::new(AsyncRuntime::single());
+    let fs = testing.get_unified_fs_with_rt(rt.clone()).unwrap();
+    rt.block_on(async move {
+        let ufs_dir = Path::from_str(format!("{ufs_base}/rename-cache-invalidation")).unwrap();
+        let mount_path = Path::from_str("/rename-cache-invalidation").unwrap();
+        let src = Path::from_str("/rename-cache-invalidation/src.txt").unwrap();
+        let dst = Path::from_str("/rename-cache-invalidation/dst.txt").unwrap();
+
+        let opts = MountOptionsBuilder::new()
+            .write_type(WriteType::CacheMode)
+            .access_mode(AccessMode::ReadWrite)
+            .auto_cache(false)
+            .write_cache(true)
+            .build();
+        let ufs = UfsFileSystem::new(&ufs_dir, opts.add_properties.clone(), None).unwrap();
+        ufs.mkdir(&ufs_dir, true).await.unwrap();
+        fs.mount(&ufs_dir, &mount_path, opts).await.unwrap();
+
+        // Populate both src and dst through write_cache so both exist in UFS and
+        // have warm Curvine cache mirrors under default CacheMode (read_verify_ufs=false).
+        let old_dst = b"old-cached-dst-bytes-that-must-be-invalidated";
+        let new_src = b"new-src-payload";
+
+        let mut w_dst = fs.create(&dst, true).await.unwrap();
+        w_dst.write(old_dst).await.unwrap();
+        w_dst.complete().await.unwrap();
+
+        let mut w_src = fs.create(&src, true).await.unwrap();
+        w_src.write(new_src).await.unwrap();
+        w_src.complete().await.unwrap();
+
+        verify_read_data(&fs, &dst, old_dst).await;
+        verify_read_data(&fs, &src, new_src).await;
+
+        assert!(fs.rename(&src, &dst).await.unwrap());
+
+        // Reading and statting dst after rename must return the renamed src data,
+        // never the stale pre-rename Curvine cache entry for dst.
+        let status = fs.get_status(&dst).await.unwrap();
+        assert_eq!(status.len, new_src.len() as i64);
+        verify_read_data(&fs, &dst, new_src).await;
+        assert!(
+            matches!(
+                fs.cv().get_status(&src).await,
+                Err(FsError::FileNotFound(_))
+            ),
+            "src cache entry must be purged after rename"
+        );
+        assert!(
+            matches!(
+                fs.cv().get_status(&dst).await,
+                Err(FsError::FileNotFound(_))
+            ),
+            "overwritten dst cache entry must be purged after rename"
+        );
+    });
+}
+
+#[test]
 fn failed_ufs_open_preserves_existing_cv_cache() {
     let testing = Testing::builder().workers(1).build().unwrap();
     let ufs_base = testing.ufs_path.clone();
