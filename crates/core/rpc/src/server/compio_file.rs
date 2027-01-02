@@ -100,9 +100,13 @@ impl AsyncReadAt for CompioLocalFile {
 
 #[cfg(test)]
 mod tests {
-    use super::CompioLocalFile;
+    use super::{reads_in_flight, CompioLocalFile};
     use crate::server::compio_test_util::{ring_runtime, temp_file};
+    use std::fs::File;
     use std::io::{Read, Seek, SeekFrom};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn positional_reads_do_not_move_the_source_cursor() {
@@ -147,6 +151,34 @@ mod tests {
 
         assert_eq!(source.stream_position().unwrap(), 4);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_dropped_read_is_counted_until_the_driver_is_done_with_it() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        // A read of an empty socket stays in flight.
+        let (_source, empty) = UnixStream::pair().unwrap();
+        let file = CompioLocalFile::new(File::from(OwnedFd::from(empty)));
+
+        runtime.block_on(async {
+            let mut read = Box::pin(file.read_exact(0, 4));
+            assert!(futures::poll!(read.as_mut()).is_pending());
+            // Lets the driver hand the read to the kernel.
+            compio::time::sleep(Duration::from_millis(1)).await;
+            assert_eq!(reads_in_flight(), 1);
+
+            // This only asks for a cancel: the kernel still has the buffer.
+            drop(read);
+            assert_eq!(reads_in_flight(), 1);
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while reads_in_flight() > 0 {
+                assert!(Instant::now() < deadline, "the read was never released");
+                compio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
     }
 
     #[test]
