@@ -398,6 +398,107 @@ async fn follower_rejects_snapshot_report() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leader_fetches_follower_snapshot_report_and_cleans_rejected_staging() {
+    let peers = test_peers();
+    let rt = Arc::new(Runtime::new("openraft-three-node", 2, 2));
+
+    let mut nodes = Vec::new();
+    for peer in &peers {
+        nodes.push(start_node(peer, &peers, rt.clone()).await);
+    }
+    for node in nodes.iter().skip(1) {
+        node.run();
+    }
+    let leader_id = nodes[0].start(TIMEOUT).await.unwrap();
+    wait_all_see_leader(&nodes, leader_id, TIMEOUT).await;
+    let leader = nodes.iter().find(|node| node.id() == leader_id).unwrap();
+    leader.wait_leader_ready(TIMEOUT).await.unwrap();
+
+    let mut followers = nodes.iter().filter(|node| node.id() != leader_id);
+    let stale_follower = followers.next().expect("three nodes leave two followers");
+    let fresh_follower = followers.next().expect("three nodes leave two followers");
+
+    write(leader, KvCommand::set("k1", "v1")).await;
+    assert_eq!(
+        follower_read(leader, stale_follower, "k1").await,
+        Some(b"v1".to_vec())
+    );
+    stale_follower.trigger_snapshot().await.unwrap();
+    let stale_snapshot = wait_for_snapshot(stale_follower, 1, TIMEOUT).await;
+
+    write(leader, KvCommand::set("k2", "v2")).await;
+    assert_eq!(
+        follower_read(leader, fresh_follower, "k2").await,
+        Some(b"v2".to_vec())
+    );
+    fresh_follower.trigger_snapshot().await.unwrap();
+    let newer_snapshot =
+        wait_for_snapshot(fresh_follower, stale_snapshot.index() + 1, TIMEOUT).await;
+    assert_eq!(newer_snapshot.index(), stale_snapshot.index() + 1);
+
+    let reporter_conf = test_conf(&peers, fresh_follower.id());
+    let factory = test_factory(&reporter_conf, &peers, fresh_follower.id(), rt.clone());
+    assert!(
+        factory
+            .client(leader_id)
+            .report_snapshot(&newer_snapshot)
+            .await
+            .unwrap(),
+        "the leader must accept a newer snapshot report from a follower"
+    );
+
+    let persisted = leader
+        .log_storage()
+        .read_snapshot()
+        .await
+        .unwrap()
+        .expect("the accepted report must be persisted on the leader");
+    assert_eq!(persisted.data.node_id, leader_id);
+    assert_ne!(
+        persisted.data.files_data.dir, newer_snapshot.data.files_data.dir,
+        "the leader must fetch its own copy instead of reusing the follower path"
+    );
+    assert!(
+        FileUtils::exists(&persisted.data.files_data.dir),
+        "the leader snapshot directory {} must exist",
+        persisted.data.files_data.dir
+    );
+
+    let root = std::path::Path::new(&persisted.data.files_data.dir)
+        .parent()
+        .expect("checkpoint directory has a root");
+    let entries = || -> std::collections::BTreeSet<std::ffi::OsString> {
+        std::fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect()
+    };
+    let before = entries();
+
+    assert!(
+        !factory
+            .client(leader_id)
+            .report_snapshot(&stale_snapshot)
+            .await
+            .unwrap(),
+        "a stale snapshot report must be rejected"
+    );
+    assert_eq!(
+        before,
+        entries(),
+        "a rejected snapshot report must not leave its staging directory behind"
+    );
+    assert!(
+        FileUtils::exists(&persisted.data.files_data.dir),
+        "the accepted snapshot directory must survive a rejected report"
+    );
+
+    for node in nodes {
+        node.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn leader_transfer_moves_leadership_and_keeps_data() {
     let peers = test_peers();
     let rt = Arc::new(Runtime::new("openraft-three-node", 2, 2));
