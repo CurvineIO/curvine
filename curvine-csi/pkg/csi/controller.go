@@ -263,15 +263,25 @@ func (d *controllerService) DeleteVolume(ctx context.Context, request *csi.Delet
 			"cannot determine master-addrs for volumeId %s, cannot verify deletion", request.VolumeId)
 	}
 
-	// Delete the path (but not root path)
-	if curvinePath == "/" {
+	// Normalize and validate path before checking for root so non-canonical
+	// root paths such as "//" or "///" cannot bypass the guard.
+	normalizedPath, normErr := NormalizeCurvinePath(curvinePath)
+	if normErr != nil {
+		klog.Errorf("RequestID: %s, Invalid curvine-path %q for volume %s: %v",
+			requestID, curvinePath, request.VolumeId, normErr)
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"invalid curvine-path %q for volume %s: %v", curvinePath, request.VolumeId, normErr)
+	}
+	if normalizedPath == "/" {
 		// A root path means the volume attributes are wrong (or the handle is
 		// corrupt). Reporting success here would drop the PV without deleting
 		// anything and hide the misconfiguration.
-		klog.Errorf("RequestID: %s, Refusing to delete root path for volume %s", requestID, request.VolumeId)
+		klog.Errorf("RequestID: %s, Refusing to delete root path %q for volume %s",
+			requestID, curvinePath, request.VolumeId)
 		return nil, status.Errorf(codes.FailedPrecondition,
 			"refusing to delete root path for volume %s: invalid curvine-path", request.VolumeId)
 	}
+	curvinePath = normalizedPath
 
 	// Try to delete the path directly
 	// If path doesn't exist, deletion is considered successful (idempotent)
@@ -495,11 +505,18 @@ func (d *controllerService) isCurvinePathExists(ctx context.Context, requestID s
 func (d *controllerService) DeleteCurvineDir(ctx context.Context, requestID string, curvinePath string, masterAddrs string) error {
 	klog.Infof("RequestID: %s, Deleting curvine directory: %s", requestID, curvinePath)
 
-	// Validate path security
-	if err := ValidatePath(curvinePath); err != nil {
+	// Validate and normalize path security (defense-in-depth against root deletion).
+	normalizedPath, err := NormalizeCurvinePath(curvinePath)
+	if err != nil {
 		klog.Errorf("RequestID: %s, Invalid curvine path %s: %v", requestID, curvinePath, err)
 		return status.Errorf(codes.InvalidArgument, "Invalid curvine path: %v", err)
 	}
+	if normalizedPath == "/" {
+		klog.Errorf("RequestID: %s, Refusing to delete root path %q", requestID, curvinePath)
+		return status.Errorf(codes.FailedPrecondition,
+			"refusing to delete root path: invalid curvine-path")
+	}
+	curvinePath = normalizedPath
 
 	curvineCliPath := "/opt/curvine/curvine-cli"
 	args := []string{"fs", "rm", "-r", curvinePath}

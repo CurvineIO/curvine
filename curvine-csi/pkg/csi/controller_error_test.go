@@ -22,8 +22,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
 )
 
 // exitError returns a real *exec.ExitError, the only error shape that proves
@@ -197,5 +201,69 @@ func TestBackendStatusError(t *testing.T) {
 				t.Fatalf("got %v, want %v", st.Code(), tc.want)
 			}
 		})
+	}
+}
+
+func TestDeleteVolumeRejectsNonCanonicalRootAndInvalidPaths(t *testing.T) {
+	cases := []struct {
+		name        string
+		curvinePath string
+	}{
+		{name: "root slash", curvinePath: "/"},
+		{name: "double slash root", curvinePath: "//"},
+		{name: "triple slash root", curvinePath: "///"},
+		{name: "dotdot traversal", curvinePath: "/data/../.."},
+		{name: "relative path", curvinePath: "data/pvc-1"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pv := &corev1.PersistentVolume{
+				ObjectMeta: metav1.ObjectMeta{Name: "pv-test"},
+				Spec: corev1.PersistentVolumeSpec{
+					PersistentVolumeSource: corev1.PersistentVolumeSource{
+						CSI: &corev1.CSIPersistentVolumeSource{
+							Driver:       DriverName,
+							VolumeHandle: "vol-root-guard",
+							VolumeAttributes: map[string]string{
+								"master-addrs": "127.0.0.1:8995",
+								"curvine-path": tc.curvinePath,
+							},
+						},
+					},
+				},
+			}
+			svc := &controllerService{
+				pvClient: &PVClient{clientset: fake.NewSimpleClientset(pv)},
+			}
+			_, err := svc.DeleteVolume(context.Background(), &csi.DeleteVolumeRequest{
+				VolumeId: "vol-root-guard",
+			})
+			if err == nil {
+				t.Fatalf("DeleteVolume(%q) unexpectedly succeeded", tc.curvinePath)
+			}
+			st, ok := status.FromError(err)
+			if !ok {
+				t.Fatalf("expected gRPC status error, got %v", err)
+			}
+			if st.Code() != codes.FailedPrecondition {
+				t.Fatalf("DeleteVolume(%q) code = %v, want FailedPrecondition (err=%v)",
+					tc.curvinePath, st.Code(), err)
+			}
+		})
+	}
+}
+
+func TestDeleteCurvineDirRejectsNormalizedRoot(t *testing.T) {
+	svc := &controllerService{}
+	for _, raw := range []string{"/", "//", "///"} {
+		err := svc.DeleteCurvineDir(context.Background(), "req-root", raw, "127.0.0.1:8995")
+		if err == nil {
+			t.Fatalf("DeleteCurvineDir(%q) unexpectedly succeeded", raw)
+		}
+		st, ok := status.FromError(err)
+		if !ok || st.Code() != codes.FailedPrecondition {
+			t.Fatalf("DeleteCurvineDir(%q) = %v, want FailedPrecondition", raw, err)
+		}
 	}
 }
