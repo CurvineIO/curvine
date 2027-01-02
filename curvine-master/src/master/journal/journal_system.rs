@@ -106,8 +106,13 @@ impl JournalSystem {
             .take_receiver()
             .expect("a non-testing journal writer yields a receiver");
 
+        // The sender publishes the commit watermark for every journal record
+        // this writer enqueues (#1814).
+        writer.enable_commit_tracking();
+        let commit_tracker = writer.commit_tracker();
+
         let client = RaftClient::from_conf(rt, &conf.journal);
-        let task = SenderTask::new(client, &conf.journal, 0, node_id)?;
+        let task = SenderTask::new(client, &conf.journal, 0, node_id, commit_tracker)?;
         task.spawn(receiver)?;
         Ok(writer)
     }

@@ -112,6 +112,11 @@ fn write_with_refused_opens_at(
             // The master's upper bound is exclusive.
             conf.master.max_replication = 4;
             conf.client.write_replace_worker_attempts = attempts;
+            // The assertions are about the replica set the write itself
+            // commits. With repair on, CompleteFile reports a degraded block
+            // as under-replicated and the master copies it back to three
+            // replicas in the background, racing get_block_locations.
+            conf.master.block_replication_enabled = false;
             if let Some(threshold) = transient_threshold {
                 conf.client.failed_worker_transient_threshold = threshold;
             }

@@ -2694,6 +2694,12 @@ impl MasterFilesystem {
         self.fs_dir.clone()
     }
 
+    /// The journal writer, shared with the fs dir. Mutating RPC handlers use
+    /// it to wait for a quorum commit before they answer (#1814).
+    pub fn journal_writer(&self) -> Arc<JournalWriter> {
+        self.fs_dir.read().journal_writer.clone()
+    }
+
     pub fn create_leader_snapshot(&self, force: bool) -> FsResult<LeaderSnapshotInfo> {
         let fs_dir = self.fs_dir.read();
         fs_dir.create_snapshot(force)

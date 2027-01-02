@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod commit_tracker;
+pub(crate) use self::commit_tracker::CommitTracker;
+
 mod journal_writer;
 pub use self::journal_writer::{JournalRecord, JournalWriter};
 
