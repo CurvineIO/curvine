@@ -333,8 +333,13 @@ impl CompioSpliceResponse {
         } = linked;
         let frame = self.remaining + range.len;
         let pipe = self.lease.writer();
-        let read = range.file.splice_op(pipe, range.offset, range.len);
-        let read = read.map_err(|error| IOError::with_msg(error, "Compio linked file splice"))?;
+        let read = match range.file.splice_op(pipe, range.offset, range.len) {
+            Ok(read) => read,
+            Err(error) => {
+                let error = IOError::with_msg(error, "Compio linked file splice");
+                return Ok(SpliceSent::Nothing(error));
+            }
+        };
         let send = Splice::new(
             self.lease.reader(),
             -1,
@@ -1169,6 +1174,32 @@ mod tests {
                 assert!(report.get().is_none(), "the file was not read");
             }
             // The slot, the read in flight and the budget are free again.
+            let (socket, peer) = socket_pair(ROOMY);
+            send_linked(&io, socket, 0, 10).await.unwrap();
+            assert_eq!(received(peer), frame(&content, 0, 10));
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn linked_splice_at_an_offset_above_the_signed_range_sends_nothing() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let (path, content) = pattern_file(10);
+        let (pool, reads) = (pool(1), reads(1024));
+        let io = connection(&reads, &pool, &path);
+
+        runtime.block_on(async {
+            let (socket, peer) = socket_pair(ROOMY);
+            let (sent, report) = send_reporting(&io, socket, i64::MAX as u64 + 1, 10).await;
+            let error = unsent(sent);
+            assert!(error.contains("Compio linked file splice"), "{error}");
+            assert!(received(peer).is_empty(), "frame bytes reached the socket");
+            assert_eq!(pool.idle_pipes(), 0, "the prefix stayed in the pipe");
+            assert!(report.get().is_none(), "the file was not read");
+
+            // The connection serves the next read.
             let (socket, peer) = socket_pair(ROOMY);
             send_linked(&io, socket, 0, 10).await.unwrap();
             assert_eq!(received(peer), frame(&content, 0, 10));
