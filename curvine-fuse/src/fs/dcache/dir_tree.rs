@@ -40,6 +40,14 @@ pub struct UnlinkRollback {
     pub repointed: bool,
 }
 
+/// One below the first FUSE ino allocated by `DirTree::id_creator`
+/// (`AtomicCounter::next()` returns `fetch_add(1) + 1`) for entries that cannot
+/// reuse their backend id (id-less UFS entries or hardlink/create collisions).
+///
+/// Well above the 40-bit master `InodeId` space (`(1 << 40) - 1`), so any id
+/// at or above this boundary is a local FUSE ino and never a master file id.
+pub(crate) const SYNTHETIC_INO_START: u64 = (i64::MAX / 2) as u64;
+
 pub struct DirTree {
     inodes: FastHashMap<u64, Inode>,
     id_creator: AtomicCounter,
@@ -52,7 +60,7 @@ impl DirTree {
         let cache_ttl = conf.node_cache_ttl.as_millis() as u64;
         let mut tree = Self {
             inodes: FastHashMap::default(),
-            id_creator: AtomicCounter::new((i64::MAX / 2) as u64),
+            id_creator: AtomicCounter::new(SYNTHETIC_INO_START),
             conf,
             cache_ttl,
         };
@@ -208,6 +216,21 @@ impl DirTree {
         status: FileStatus,
         bump_kref: bool,
     ) -> FuseResult<&mut Inode> {
+        self.lookup_with_master_id(parent, name, status, bump_kref, None)
+    }
+
+    /// Like [`lookup`], but also records an explicit authoritative `master_id`
+    /// under the same dcache mutation when the caller's `status.id` has already
+    /// been re-stamped with a local FUSE ino (e.g. `NodeState::fs_create`,
+    /// #2737).
+    pub fn lookup_with_master_id(
+        &mut self,
+        parent: u64,
+        name: &str,
+        status: FileStatus,
+        bump_kref: bool,
+        master_id: Option<i64>,
+    ) -> FuseResult<&mut Inode> {
         Self::validate_backend_id(status.id)?;
         // Resolve the parent directory before any mutation. `lookup` bumps `n_lookup` for the
         // child, and callers that batch lookups (READDIRPLUS) bail out on the first error: a
@@ -281,7 +304,11 @@ impl DirTree {
         let dir = self.get_dir_mut_check(parent)?;
         dir.add_child(name.to_owned(), ino);
 
-        self.get_inode_mut_check(ino, None)
+        let inode = self.get_inode_mut_check(ino, None)?;
+        if let Some(id) = master_id.and_then(Inode::valid_master_id) {
+            inode.master_id = Some(id);
+        }
+        Ok(inode)
     }
 
     /// Point `ino`'s canonical `(parent, name)` at another surviving dentry.
@@ -759,22 +786,6 @@ impl DirTree {
         self.get_inode(ino, None).and_then(|inode| inode.master_id)
     }
 
-    /// Overwrite the master file id recorded for `ino` (#2692).
-    ///
-    /// `fs_create` feeds `lookup` a handle snapshot already re-stamped with
-    /// the FUSE ino, so an inode first materialized by that lookup records the
-    /// ino instead of the backend file id. The create caller passes the id from
-    /// the backend status it just opened, which is authoritative for that
-    /// path.
-    pub fn set_master_id(&mut self, ino: u64, master_id: i64) {
-        if master_id <= 0 {
-            return;
-        }
-        if let Some(inode) = self.inodes.get_mut(&ino) {
-            inode.master_id = Some(master_id);
-        }
-    }
-
     pub fn persist(&self, writer: &mut StateWriter) -> FuseResult<()> {
         writer.write_len(self.id_creator.get())?;
         writer.write_len(self.inodes.len() as u64)?;
@@ -792,7 +803,10 @@ impl DirTree {
         let inodes_count = reader.read_len()?;
         self.inodes.reserve(inodes_count as usize);
         for _ in 0..inodes_count {
-            let inode: Inode = reader.read_struct()?;
+            let mut inode: Inode = reader.read_struct()?;
+            // Drop any pre-fix synthetic FUSE inos that were persisted as
+            // `master_id` so hot restart does not carry poisoned ids forward.
+            inode.master_id = inode.master_id.and_then(Inode::valid_master_id);
             self.inodes.insert(inode.ino, inode);
         }
 
@@ -1946,5 +1960,50 @@ mod preview_tests {
 
         assert!(tree.get_inode(FUSE_ROOT_ID, Some("entry")).is_none());
         assert!(tree.get_inode(300, None).is_none());
+    }
+
+    #[test]
+    fn restore_clears_poisoned_synthetic_master_id() {
+        use curvine_fs_api::{StateReader, StateWriter};
+
+        let mut tree = DirTree::new(FuseConf::default());
+        let valid_ino = tree
+            .lookup(
+                FUSE_ROOT_ID,
+                "valid",
+                FileStatus::with_name(42, "valid".to_string(), false),
+                true,
+            )
+            .unwrap()
+            .ino;
+        let synth_ino = tree
+            .lookup(
+                FUSE_ROOT_ID,
+                "poisoned",
+                FileStatus::with_name(0, "poisoned".to_string(), false),
+                true,
+            )
+            .unwrap()
+            .ino;
+        // Simulate a state file written before the synthetic-ino guard existed.
+        tree.get_inode_mut(synth_ino, None).unwrap().master_id =
+            Some((super::SYNTHETIC_INO_START + 1) as i64);
+
+        let path = std::env::temp_dir().join(format!(
+            "dir_tree_restore_master_id_{}_{:?}.state",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let path_str = path.to_str().unwrap();
+        let mut writer = StateWriter::new(path_str).unwrap();
+        tree.persist(&mut writer).unwrap();
+
+        let mut restored = DirTree::new(FuseConf::default());
+        let mut reader = StateReader::new(path_str).unwrap();
+        restored.restore(&mut reader).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(restored.master_id(valid_ino), Some(42));
+        assert_eq!(restored.master_id(synth_ino), None);
     }
 }
