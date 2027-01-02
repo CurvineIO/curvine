@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::message::{MAX_FRAME_SIZE, PROTOCOL_USIZE};
+use crate::message::MAX_FRAME_SIZE;
 use curvine_io::IOResult;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -25,6 +25,8 @@ const MAX_COMMAND_CAPACITY: usize = 1 << 16;
 /// A shard's queue of wakes from other threads is preallocated with a slot for
 /// every connection and a spare one, 65536 in all.
 const MAX_CONNECTIONS: usize = (1 << 16) - 1;
+/// Room for the error response that replaces a response over the frame limit.
+const MIN_FRAME_SIZE: usize = 1024;
 
 /// Settings of the Compio (io_uring) transport.
 ///
@@ -46,9 +48,12 @@ pub struct CompioConf {
     pub ring_capacity: u32,
     /// Tasks a shard runs between two ring polls, at most `u32::MAX`.
     pub event_interval: usize,
-    /// Connections a shard serves at a time, at most 65535.
+    /// Open connections one shard accepts, at most 65535. The server closes a
+    /// connection when every shard is full, so `shards` times this is a limit on
+    /// the whole server, 1024 with the defaults. The Tokio backend has no such
+    /// limit.
     pub max_connections_per_shard: usize,
-    /// Largest RPC frame a shard accepts, in bytes.
+    /// Largest RPC frame a shard accepts or sends, in bytes, at least 1024.
     pub max_frame_size: usize,
 }
 
@@ -118,10 +123,10 @@ impl CompioConf {
         if self.ring_capacity > MAX_RING_CAPACITY {
             return err_box!("compio.ring_capacity must be at most {}", MAX_RING_CAPACITY);
         }
-        if !(PROTOCOL_USIZE..=MAX_FRAME_SIZE as usize).contains(&self.max_frame_size) {
+        if !(MIN_FRAME_SIZE..=MAX_FRAME_SIZE as usize).contains(&self.max_frame_size) {
             return err_box!(
                 "compio.max_frame_size must be between {} and {}",
-                PROTOCOL_USIZE,
+                MIN_FRAME_SIZE,
                 MAX_FRAME_SIZE
             );
         }
@@ -131,8 +136,10 @@ impl CompioConf {
 
 #[cfg(test)]
 mod tests {
-    use super::{CompioConf, MAX_COMMAND_CAPACITY, MAX_CONNECTIONS, MAX_RING_CAPACITY};
-    use crate::message::{MAX_FRAME_SIZE, PROTOCOL_USIZE};
+    use super::{
+        CompioConf, MAX_COMMAND_CAPACITY, MAX_CONNECTIONS, MAX_RING_CAPACITY, MIN_FRAME_SIZE,
+    };
+    use crate::message::MAX_FRAME_SIZE;
 
     fn error(conf: &CompioConf) -> String {
         conf.validate().unwrap_err().to_string()
@@ -234,13 +241,13 @@ mod tests {
     }
 
     #[test]
-    fn frame_size_stays_within_protocol_bounds() {
+    fn frame_size_is_bounded() {
         let mut conf = CompioConf::default();
-        for valid in [PROTOCOL_USIZE, MAX_FRAME_SIZE as usize] {
+        for valid in [MIN_FRAME_SIZE, MAX_FRAME_SIZE as usize] {
             conf.max_frame_size = valid;
             conf.validate().unwrap();
         }
-        for invalid in [PROTOCOL_USIZE - 1, MAX_FRAME_SIZE as usize + 1] {
+        for invalid in [MIN_FRAME_SIZE - 1, MAX_FRAME_SIZE as usize + 1] {
             conf.max_frame_size = invalid;
             assert!(error(&conf).contains("compio.max_frame_size"));
         }

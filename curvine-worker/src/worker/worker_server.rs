@@ -324,7 +324,7 @@ impl Worker {
             .expect("worker rpc server must be initialized before startup");
         // step 3: Start rpc server
         let mut rpc_status = rpc_server.start();
-        rpc_status.wait_running().await?;
+        rpc_status.wait_startup().await?;
 
         // step 4: Start the web server
         let web_server = self
@@ -475,7 +475,6 @@ mod network_backend_tests {
 
     #[test]
     fn worker_rejects_an_unavailable_backend_before_startup() {
-        assert!(!NetworkBackend::Compio.compiled());
         let mut conf = ClusterConf::default();
         conf.worker.network_backend = NetworkBackend::Compio;
 

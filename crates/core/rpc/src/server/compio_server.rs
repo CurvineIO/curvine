@@ -1,0 +1,974 @@
+// Copyright 2025 OPPO.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! RPC connections served on Compio shards.
+//!
+//! A connection behaves as it does under `StreamHandler`: one request at a
+//! time, and the same idle rule. A partial request differs: it gets a full
+//! timeout from its first byte, where `StreamHandler` counts from when it
+//! started waiting.
+//!
+//! The shard only moves bytes. Handlers run on the Tokio runtime, where they
+//! are free to block or to use Tokio timers and I/O.
+//!
+//! When the server stops, the request in hand is still answered and no new one
+//! is taken.
+
+use super::compio_frame::{CompioReadProgress, CompioRpcFrame, ReceiveTimeoutKind};
+use super::compio_shard::{stopping, CompioShards, ShardsStopped};
+use crate::handler::stream_handler::{dispatch, limit_response};
+use crate::handler::MessageHandler;
+use crate::message::Message;
+use crate::server::ServerConf;
+use compio::buf::BufResult;
+use compio::io::AsyncRead;
+use compio::net::TcpStream;
+use curvine_io::{IOError, IOResult};
+use curvine_runtime::runtime::{RpcRuntime, Runtime};
+use futures::future::{select, Either};
+use log::error;
+use socket2::SockRef;
+use std::net::{Shutdown, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+/// Longest single pause of the watchdog, which keeps its timer arithmetic in range.
+const MAX_WATCHDOG_PAUSE: Duration = Duration::from_secs(3600);
+
+/// What a shard needs to serve one accepted connection.
+pub(super) struct Connection<M> {
+    pub(super) handler: M,
+    pub(super) client: SocketAddr,
+}
+
+#[derive(Clone, Copy)]
+struct ConnectionSettings {
+    max_frame_size: usize,
+    timeout: Duration,
+    close_idle: bool,
+}
+
+/// Start the shards that serve connections for a server configured by `conf`.
+pub(super) fn start<M: MessageHandler>(
+    conf: &ServerConf,
+    rt: Arc<Runtime>,
+) -> IOResult<(CompioShards<Connection<M>>, ShardsStopped)> {
+    let name = conf.name.clone();
+    let settings = ConnectionSettings {
+        max_frame_size: conf.compio.max_frame_size,
+        timeout: Duration::from_millis(conf.timeout_ms),
+        close_idle: conf.close_idle,
+    };
+    CompioShards::start(&conf.compio, move |stream, connection: Connection<M>| {
+        let (rt, name) = (rt.clone(), name.clone());
+        async move {
+            let Connection { handler, client } = connection;
+            if let Err(e) = serve_connection(stream, handler, rt, settings).await {
+                error!("Connection[{name} -> {client}]: {e}");
+            }
+        }
+    })
+}
+
+async fn serve_connection<M: MessageHandler>(
+    stream: TcpStream,
+    handler: M,
+    rt: Arc<Runtime>,
+    settings: ConnectionSettings,
+) -> IOResult<()> {
+    let progress = CompioReadProgress::new();
+    let socket = stream.clone();
+    let stop = stopping();
+    let requests = serve_requests(
+        stream,
+        Arc::new(handler),
+        rt,
+        settings,
+        &progress,
+        stop.clone(),
+    );
+    let watchdog = expired_receive(&progress, settings);
+    let stopped = stop.cancelled();
+    futures::pin_mut!(requests, watchdog, stopped);
+
+    match select(requests, select(watchdog, stopped)).await {
+        Either::Left((result, _)) => result,
+        Either::Right((Either::Right(_), requests)) => {
+            // Ends the wait for a request. A request in hand needs nothing: the
+            // loop stops after its response. Shutting the read side down under
+            // it would only move a large response onto plain sends.
+            if !progress.is_receiving() {
+                return requests.await;
+            }
+            let _ = SockRef::from(&socket).shutdown(Shutdown::Read);
+            // A request cut off by the stop is not an error of the connection.
+            let _ = requests.await;
+            Ok(())
+        }
+        Either::Right((Either::Left((kind, _)), requests)) => {
+            // Ends the pending read. It is awaited, not cancelled, so the kernel
+            // is done with its buffer before the connection is released.
+            let _ = SockRef::from(&socket).shutdown(Shutdown::Read);
+            let _ = requests.await;
+            match kind {
+                ReceiveTimeoutKind::Idle => Ok(()),
+                ReceiveTimeoutKind::PartialFrame => Err(IOError::create(format!(
+                    "frame receive timed out after {:?} in the middle of a frame",
+                    settings.timeout
+                ))),
+            }
+        }
+    }
+}
+
+async fn serve_requests<M: MessageHandler>(
+    stream: TcpStream,
+    handler: Arc<M>,
+    rt: Arc<Runtime>,
+    settings: ConnectionSettings,
+    progress: &CompioReadProgress,
+    stop: CancellationToken,
+) -> IOResult<()> {
+    let frame = CompioRpcFrame::new(settings.max_frame_size)?;
+    let socket = stream.clone();
+    let (mut reader, mut writer) = stream.into_split();
+    while !stop.is_cancelled() {
+        let Some(request) = frame
+            .read(&mut reader, progress, settings.timeout, settings.close_idle)
+            .await?
+        else {
+            return Ok(());
+        };
+        if progress.is_expired() {
+            return Err(IOError::create("request arrived after its deadline"));
+        }
+        if request.is_empty() {
+            return Ok(());
+        }
+        if stop.is_cancelled() {
+            break;
+        }
+
+        let response = handle(&rt, &handler, request).await?;
+        if response.not_empty() {
+            let response = limit_response(response, settings.max_frame_size);
+            frame.write(&mut writer, response).await.0?;
+        }
+    }
+    // The server is stopping and nothing is being written.
+    let _ = SockRef::from(&socket).shutdown(Shutdown::Read);
+    discard_input(&mut reader).await;
+    Ok(())
+}
+
+/// Read what the peer has already sent, until the end of a stream whose read
+/// side is shut down. Closing with unread input resets the connection, which can
+/// discard a response that is still on its way.
+async fn discard_input<R: AsyncRead>(reader: &mut R) {
+    let mut buffer = Vec::with_capacity(64 * 1024);
+    loop {
+        let BufResult(result, returned) = reader.read(buffer).await;
+        if !matches!(result, Ok(read) if read > 0) {
+            return;
+        }
+        buffer = returned;
+        buffer.clear();
+    }
+}
+
+/// Run the handler on Tokio and wait for its response.
+async fn handle<M: MessageHandler>(
+    rt: &Arc<Runtime>,
+    handler: &Arc<M>,
+    request: Message,
+) -> IOResult<Message> {
+    // Not on the shard: async handlers are polled by `dispatch` itself, and a
+    // blocking thread created here would inherit the shard's CPU pin.
+    let (task_rt, handler) = (rt.clone(), handler.clone());
+    rt.spawn(async move { dispatch(&task_rt, &handler, request).await })
+        .await?
+}
+
+/// Resolves when the current idle wait or partial frame has run out of time.
+async fn expired_receive(
+    progress: &CompioReadProgress,
+    settings: ConnectionSettings,
+) -> ReceiveTimeoutKind {
+    loop {
+        // Sleeping to the current deadline is exact: only a heartbeat moves one
+        // back, and the codec checks that one itself.
+        match progress.deadline(settings.timeout, settings.close_idle) {
+            Some(deadline) => compio::time::sleep_until(deadline).await,
+            None => compio::time::sleep(settings.timeout.min(MAX_WATCHDOG_PAUSE)).await,
+        }
+        if let Some(kind) = progress.timeout_kind(settings.timeout, settings.close_idle) {
+            progress.expire();
+            return kind;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{serve_requests, CompioReadProgress, ConnectionSettings};
+    use crate::handler::{HandlerService, LimitConf, MessageHandler};
+    use crate::message::{Builder, Message, ResponseStatus, HEAD_SIZE, PROTOCOL_USIZE};
+    use crate::server::compio_shard::allowed_cpus;
+    use crate::server::compio_test_util::ring_runtime;
+    use crate::server::{NetworkBackend, RpcServer, ServerConf};
+    use bytes::BytesMut;
+    use curvine_core_error::CommonErrorExt;
+    use curvine_io::DataSlice;
+    use curvine_net::net::{ConnState, NetUtils};
+    use curvine_runtime::runtime::RpcRuntime;
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use tokio_util::sync::CancellationToken;
+
+    const ECHO: i8 = 1;
+    const ASYNC: i8 = 2;
+    const FAIL: i8 = 3;
+    const BIG: i8 = 4;
+    const SLOW: i8 = 5;
+    const CPUS: i8 = 6;
+
+    const WAIT: Duration = Duration::from_secs(10);
+    const SLOW_FOR: Duration = Duration::from_millis(700);
+    const SHORT_TIMEOUT: Duration = Duration::from_millis(300);
+
+    /// What the handlers saw.
+    #[derive(Default)]
+    struct Probe {
+        requests: AtomicUsize,
+        slow_started: AtomicBool,
+        slow_finished: AtomicBool,
+        threads: Mutex<Vec<String>>,
+        peers: Mutex<Vec<String>>,
+    }
+
+    struct Handler(Arc<Probe>);
+
+    impl Handler {
+        fn record(&self) {
+            self.0.requests.fetch_add(1, Ordering::SeqCst);
+            let name = thread::current().name().unwrap_or_default().to_string();
+            self.0.threads.lock().unwrap().push(name);
+        }
+    }
+
+    impl MessageHandler for Handler {
+        type Error = CommonErrorExt;
+
+        fn is_sync(&self, msg: &Message) -> bool {
+            msg.code() != ASYNC
+        }
+
+        fn handle(&self, msg: &Message) -> Result<Message, Self::Error> {
+            self.record();
+            match msg.code() {
+                FAIL => {
+                    return Err(CommonErrorExt::from(
+                        "handler failure under test".to_string(),
+                    ))
+                }
+                BIG => {
+                    let data = DataSlice::Buffer(BytesMut::zeroed(8 * 1024));
+                    return Ok(msg.success_with_data(None, data));
+                }
+                CPUS => {
+                    let cpus = format!("{:?}", allowed_cpus().unwrap());
+                    let data = DataSlice::Buffer(BytesMut::from(cpus.as_bytes()));
+                    return Ok(msg.success_with_data(None, data));
+                }
+                SLOW => {
+                    self.0.slow_started.store(true, Ordering::SeqCst);
+                    thread::sleep(SLOW_FOR);
+                    self.0.slow_finished.store(true, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+            let data = DataSlice::Buffer(BytesMut::from(msg.data.as_slice()));
+            Ok(msg.success_with_data(msg.header.clone(), data))
+        }
+
+        async fn async_handle(&self, msg: Message) -> Result<Message, Self::Error> {
+            self.record();
+            // Panics without a Tokio runtime.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            Ok(msg.success())
+        }
+    }
+
+    #[derive(Default)]
+    struct Service {
+        probe: Arc<Probe>,
+        concurrent: bool,
+    }
+
+    impl HandlerService for Service {
+        type Item = Handler;
+
+        fn has_conn_state(&self) -> bool {
+            true
+        }
+
+        fn get_message_handler(&self, state: Option<ConnState>) -> Self::Item {
+            let peer = state.map(|state| state.remote_addr.to_string());
+            self.probe.peers.lock().unwrap().extend(peer);
+            Handler(self.probe.clone())
+        }
+
+        fn is_stream(&self) -> bool {
+            !self.concurrent
+        }
+
+        fn get_limit(&self) -> LimitConf {
+            LimitConf::new(4, 16)
+        }
+    }
+
+    fn compio_conf() -> ServerConf {
+        let mut conf = ServerConf::with_hostname("127.0.0.1", NetUtils::hold_available_port());
+        conf.io_threads = 2;
+        conf.worker_threads = 4;
+        conf.network_backend = NetworkBackend::Compio;
+        conf.compio.ring_capacity = 256;
+        conf
+    }
+
+    /// A running server. Dropping it stops the server and waits for the end.
+    struct TestServer {
+        addr: SocketAddr,
+        probe: Arc<Probe>,
+        server: Arc<RpcServer<Service>>,
+        running: Option<thread::JoinHandle<()>>,
+    }
+
+    impl TestServer {
+        fn start(conf: ServerConf) -> Self {
+            let probe = Arc::new(Probe::default());
+            let service = Service {
+                probe: probe.clone(),
+                concurrent: false,
+            };
+            let addr = format!("127.0.0.1:{}", conf.port).parse().unwrap();
+            let server = Arc::new(RpcServer::new(conf, service));
+            let mut listener = server.new_state_listener();
+            let started = server.clone();
+            // Not a task of the server's runtime, which must not be dropped there.
+            let running = thread::spawn(move || started.block_on_start());
+            server.clone_rt().block_on(listener.wait_startup()).unwrap();
+            Self {
+                addr,
+                probe,
+                server,
+                running: Some(running),
+            }
+        }
+
+        fn connect(&self) -> TcpStream {
+            let stream = TcpStream::connect(self.addr).unwrap();
+            stream.set_read_timeout(Some(WAIT)).unwrap();
+            stream
+        }
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            self.server.stop_handle().notify_one();
+            let stopped = self.running.take().unwrap().join();
+            if !thread::panicking() {
+                stopped.unwrap();
+            }
+        }
+    }
+
+    fn request(code: i8, req_id: i64, data: &[u8]) -> Message {
+        let data = DataSlice::Buffer(BytesMut::from(data));
+        Builder::new_rpc(code)
+            .req_id(req_id)
+            .header(BytesMut::from(&b"header"[..]))
+            .data(data)
+            .build()
+    }
+
+    fn send(stream: &mut TcpStream, message: &Message) {
+        let mut encoded = BytesMut::new();
+        message.encode(&mut encoded).unwrap();
+        stream.write_all(&encoded).unwrap();
+    }
+
+    fn receive(stream: &mut TcpStream) -> Message {
+        let mut prefix = [0; PROTOCOL_USIZE];
+        stream.read_exact(&mut prefix).unwrap();
+        let (protocol, header_size, data_size) =
+            Message::decode_protocol(&mut &prefix[..]).unwrap();
+        let mut header = BytesMut::zeroed(header_size as usize);
+        stream.read_exact(&mut header).unwrap();
+        let mut data = BytesMut::zeroed(data_size as usize);
+        stream.read_exact(&mut data).unwrap();
+        Message::new(protocol, Some(header), DataSlice::Buffer(data))
+    }
+
+    fn call(stream: &mut TcpStream, message: &Message) -> Message {
+        send(stream, message);
+        receive(stream)
+    }
+
+    /// The server closed the connection without sending anything more.
+    fn assert_closed(stream: &mut TcpStream) {
+        let mut rest = Vec::new();
+        stream.read_to_end(&mut rest).unwrap();
+        assert!(rest.is_empty(), "unexpected bytes: {rest:?}");
+    }
+
+    #[test]
+    fn tokio_blocking_handler_round_trips_owned_payload() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let server = TestServer::start(compio_conf());
+        assert!(server.server.serves_on_shards());
+        let mut client = server.connect();
+
+        let payload: Vec<u8> = (0..1024 * 1024).map(|i| i as u8).collect();
+        // Pipelined, with a heartbeat in between.
+        send(&mut client, &request(ECHO, 1, &payload));
+        send(&mut client, &Message::heartbeat());
+        send(&mut client, &request(ECHO, 2, b"second"));
+
+        let first = receive(&mut client);
+        assert_eq!(first.req_id(), 1);
+        assert_eq!(first.header_bytes().unwrap(), b"header");
+        assert_eq!(first.data.as_slice(), payload);
+        let second = receive(&mut client);
+        assert_eq!(second.req_id(), 2);
+        assert_eq!(second.data.as_slice(), b"second");
+
+        assert_eq!(server.probe.requests.load(Ordering::SeqCst), 2);
+        let threads = server.probe.threads.lock().unwrap();
+        assert!(
+            threads.iter().all(|t| !t.starts_with("orpc-compio")),
+            "a handler ran on a shard: {threads:?}"
+        );
+        let peers = server.probe.peers.lock().unwrap();
+        assert_eq!(*peers, [client.local_addr().unwrap().to_string()]);
+    }
+
+    #[test]
+    fn blocking_threads_do_not_inherit_the_shard_pin() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        // A new runtime has no idle blocking thread, so this request creates one.
+        let server = TestServer::start(compio_conf());
+        let mut client = server.connect();
+
+        let response = call(&mut client, &request(CPUS, 1, b""));
+
+        let expected = format!("{:?}", allowed_cpus().unwrap());
+        assert_eq!(response.data.as_slice(), expected.as_bytes());
+    }
+
+    #[test]
+    fn async_handler_runs_on_tokio() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let server = TestServer::start(compio_conf());
+        let mut client = server.connect();
+
+        for req_id in 1..=3 {
+            let response = call(&mut client, &request(ASYNC, req_id, b""));
+            assert_eq!(response.req_id(), req_id);
+            assert!(response.is_success());
+        }
+    }
+
+    #[test]
+    fn handler_errors_and_oversized_responses_keep_the_connection() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let mut conf = compio_conf();
+        conf.compio.max_frame_size = 4096;
+        let server = TestServer::start(conf);
+        let mut client = server.connect();
+
+        for (code, expected) in [(FAIL, "handler failure"), (BIG, "over the 4096 byte limit")] {
+            let response = call(&mut client, &request(code, 7, b""));
+            assert_eq!(response.req_id(), 7);
+            assert_eq!(response.response_status(), ResponseStatus::Error);
+            let error = response.to_error_msg();
+            assert!(error.contains(expected), "{error}");
+        }
+        assert!(call(&mut client, &request(ECHO, 8, b"after")).is_success());
+    }
+
+    #[test]
+    fn smallest_frame_limit_carries_a_full_response_and_an_error() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let mut conf = compio_conf();
+        conf.compio.max_frame_size = 1024;
+        let server = TestServer::start(conf);
+        let mut client = server.connect();
+
+        // The echoed frame is exactly as large as the limit.
+        let mut full = request(ECHO, 1, b"");
+        let data = vec![1; 1024 - HEAD_SIZE as usize - full.header_len()];
+        full.data = DataSlice::Buffer(BytesMut::from(&data[..]));
+        let response = call(&mut client, &full);
+        assert!(response.is_success());
+        assert_eq!(response.data.as_slice(), data);
+
+        let response = call(&mut client, &request(BIG, 2, b""));
+        assert_eq!(response.response_status(), ResponseStatus::Error);
+        let error = response.to_error_msg();
+        assert!(error.contains("over the 1024 byte limit"), "{error}");
+    }
+
+    #[test]
+    fn oversized_request_closes_the_connection() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let mut conf = compio_conf();
+        conf.compio.max_frame_size = 4096;
+        let server = TestServer::start(conf);
+        let mut client = server.connect();
+
+        let mut prefix = BytesMut::new();
+        request(ECHO, 1, &[0; 8192]).encode_protocol(&mut prefix);
+        client.write_all(&prefix).unwrap();
+
+        assert_closed(&mut client);
+        assert_eq!(server.probe.requests.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn idle_connection_survives_when_idle_close_is_disabled() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let mut conf = compio_conf();
+        conf.close_idle = false;
+        conf.timeout_ms = SHORT_TIMEOUT.as_millis() as u64;
+        let server = TestServer::start(conf);
+        let mut client = server.connect();
+
+        for req_id in 1..=2 {
+            thread::sleep(SHORT_TIMEOUT * 2);
+            assert_eq!(
+                call(&mut client, &request(ECHO, req_id, b"x")).req_id(),
+                req_id
+            );
+        }
+    }
+
+    #[test]
+    fn idle_connection_is_closed_when_idle_close_is_enabled() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let mut conf = compio_conf();
+        conf.close_idle = true;
+        conf.timeout_ms = SHORT_TIMEOUT.as_millis() as u64;
+        let server = TestServer::start(conf);
+        let mut client = server.connect();
+        assert!(call(&mut client, &request(ECHO, 1, b"x")).is_success());
+
+        let idle_since = Instant::now();
+        assert_closed(&mut client);
+        assert!(idle_since.elapsed() >= SHORT_TIMEOUT / 2);
+        assert!(idle_since.elapsed() < WAIT / 2);
+    }
+
+    #[test]
+    fn split_heartbeats_do_not_keep_an_idle_connection_open() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let mut conf = compio_conf();
+        conf.close_idle = true;
+        conf.timeout_ms = SHORT_TIMEOUT.as_millis() as u64;
+        let server = TestServer::start(conf);
+        let mut client = server.connect();
+        client.set_nodelay(true).unwrap();
+        assert!(call(&mut client, &request(ECHO, 1, b"x")).is_success());
+
+        // Each heartbeat is part way through whenever the watchdog wakes.
+        let mut heartbeat = BytesMut::new();
+        Message::heartbeat().encode(&mut heartbeat).unwrap();
+        let (first, rest) = heartbeat.split_at(heartbeat.len() / 2);
+        thread::sleep(SHORT_TIMEOUT / 2);
+        for _ in 0..4 {
+            thread::sleep(SHORT_TIMEOUT / 5);
+            // Fails once the server has closed the connection.
+            let _ = client.write_all(first);
+            thread::sleep(SHORT_TIMEOUT * 3 / 5);
+            let _ = client.write_all(rest);
+        }
+
+        client
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let read = client.read(&mut [0]);
+        let open = matches!(&read, Err(e) if e.kind() == ErrorKind::WouldBlock);
+        assert!(!open, "the idle connection is still open");
+    }
+
+    #[test]
+    fn partial_frame_expires_without_reusing_connection() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let mut conf = compio_conf();
+        conf.close_idle = false;
+        conf.timeout_ms = SHORT_TIMEOUT.as_millis() as u64;
+        let server = TestServer::start(conf);
+        let mut client = server.connect();
+
+        let mut encoded = BytesMut::new();
+        request(ECHO, 1, b"payload").encode(&mut encoded).unwrap();
+        let started = Instant::now();
+        client.write_all(&encoded[..PROTOCOL_USIZE + 2]).unwrap();
+
+        assert_closed(&mut client);
+        assert!(started.elapsed() >= SHORT_TIMEOUT);
+        assert_eq!(server.probe.requests.load(Ordering::SeqCst), 0);
+    }
+
+    /// The last bytes can reach the reader before the watchdog has run. No
+    /// watchdog runs here, so only the reader can notice the deadline.
+    #[test]
+    fn a_request_completed_after_its_deadline_is_not_handled() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let conf = compio_conf();
+        let probe = Arc::new(Probe::default());
+        let rt = Arc::new(conf.create_runtime());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let server = listener.accept().unwrap().0;
+        let mut encoded = BytesMut::new();
+        request(ECHO, 1, b"late").encode(&mut encoded).unwrap();
+        client.write_all(&encoded[..4]).unwrap();
+        let sender = thread::spawn(move || {
+            thread::sleep(SHORT_TIMEOUT * 2);
+            client.write_all(&encoded[4..]).unwrap();
+            client
+        });
+        let settings = ConnectionSettings {
+            max_frame_size: conf.compio.max_frame_size,
+            timeout: SHORT_TIMEOUT,
+            close_idle: false,
+        };
+
+        let result = runtime.block_on(async {
+            server.set_nonblocking(true).unwrap();
+            let stream = compio::net::TcpStream::from_std(server).unwrap();
+            let progress = CompioReadProgress::new();
+            let handler = Arc::new(Handler(probe.clone()));
+            let stop = CancellationToken::new();
+            let served = serve_requests(stream, handler, rt, settings, &progress, stop);
+            compio::time::timeout(WAIT, served).await
+        });
+
+        let error = result.expect("the request was handled").unwrap_err();
+        assert!(error.to_string().contains("after its deadline"), "{error}");
+        assert_eq!(probe.requests.load(Ordering::SeqCst), 0);
+        sender.join().unwrap();
+    }
+
+    #[test]
+    fn a_slow_handler_is_not_a_receive_timeout() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let mut conf = compio_conf();
+        conf.close_idle = true;
+        conf.timeout_ms = SHORT_TIMEOUT.as_millis() as u64;
+        let server = TestServer::start(conf);
+        let mut client = server.connect();
+
+        assert!(call(&mut client, &request(SLOW, 1, b"x")).is_success());
+    }
+
+    #[test]
+    fn many_busy_connections_share_one_shard() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let mut conf = compio_conf();
+        // Attaching is bounded by this queue; waking finished requests is not.
+        conf.compio.command_capacity = 4;
+        let server = TestServer::start(conf);
+
+        let mut clients = Vec::new();
+        for _ in 0..48 {
+            let mut client = server.connect();
+            // A round trip per connection keeps the attach queue short.
+            assert!(call(&mut client, &request(ECHO, 0, b"")).is_success());
+            clients.push(client);
+        }
+        let workers: Vec<_> = clients
+            .into_iter()
+            .map(|mut client| {
+                thread::spawn(move || {
+                    for req_id in 1..=20 {
+                        let code = if req_id % 2 == 0 { ECHO } else { ASYNC };
+                        let response = call(&mut client, &request(code, req_id, b"load"));
+                        assert_eq!(response.req_id(), req_id);
+                        assert!(response.is_success());
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(server.probe.requests.load(Ordering::SeqCst), 48 * 21);
+    }
+
+    #[test]
+    fn a_half_closed_peer_gets_the_whole_response() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let server = TestServer::start(compio_conf());
+        let mut client = server.connect();
+        // Too large to sit in the socket buffers, so the server is still writing
+        // it after the read side is closed.
+        let payload = vec![7; 8 * 1024 * 1024];
+        send(&mut client, &request(ECHO, 1, &payload));
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        thread::sleep(Duration::from_millis(200));
+
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        assert!(
+            response.len() > payload.len(),
+            "got {} bytes",
+            response.len()
+        );
+        assert!(response.ends_with(&payload));
+    }
+
+    #[test]
+    fn a_connection_over_the_limit_is_closed() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let mut conf = compio_conf();
+        conf.compio.max_connections_per_shard = 1;
+        let server = TestServer::start(conf);
+        let mut first = server.connect();
+        assert!(call(&mut first, &request(ECHO, 1, b"x")).is_success());
+
+        assert_closed(&mut server.connect());
+        assert!(call(&mut first, &request(ECHO, 2, b"x")).is_success());
+    }
+
+    #[test]
+    fn rpc_server_stop_waits_for_compio_shards() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let probe = Arc::new(Probe::default());
+        let conf = compio_conf();
+        let addr = format!("127.0.0.1:{}", conf.port);
+        let service = Service {
+            probe: probe.clone(),
+            concurrent: false,
+        };
+        let server = RpcServer::new(conf, service);
+        let rt = server.clone_rt();
+        let stop = server.stop_handle();
+        let finished_before_hooks = probe.clone();
+        let hook_saw_it = Arc::new(AtomicBool::new(false));
+        let seen = hook_saw_it.clone();
+        server.add_shutdown_hook(move || {
+            let finished = finished_before_hooks.slow_finished.load(Ordering::SeqCst);
+            seen.store(finished, Ordering::SeqCst);
+        });
+        let mut listener = server.start();
+        rt.block_on(listener.wait_startup()).unwrap();
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(WAIT)).unwrap();
+        send(&mut client, &request(SLOW, 1, b"x"));
+        let deadline = Instant::now() + WAIT;
+        while !probe.slow_started.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the request never started");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        stop.notify_one();
+        rt.block_on(listener.wait_stop()).unwrap();
+
+        // The connection task was still waiting for its handler.
+        assert!(hook_saw_it.load(Ordering::SeqCst));
+        assert_eq!(receive(&mut client).req_id(), 1);
+        assert_closed(&mut client);
+    }
+
+    #[test]
+    fn stopping_answers_only_the_request_in_hand() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let probe = Arc::new(Probe::default());
+        let conf = compio_conf();
+        let addr = format!("127.0.0.1:{}", conf.port);
+        let service = Service {
+            probe: probe.clone(),
+            concurrent: false,
+        };
+        let server = RpcServer::new(conf, service);
+        let rt = server.clone_rt();
+        let stop = server.stop_handle();
+        let mut listener = server.start();
+        rt.block_on(listener.wait_startup()).unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(WAIT)).unwrap();
+
+        // Too large to sit in the socket buffers, so it is cut off if the
+        // connection is reset or closed before the client has read it all.
+        let payload = vec![7; 8 * 1024 * 1024];
+        send(&mut client, &request(SLOW, 1, &payload));
+        // These wait in the server's receive buffer behind it.
+        for req_id in 2..=20 {
+            send(&mut client, &request(ECHO, req_id, b"queued"));
+        }
+        let deadline = Instant::now() + WAIT;
+        while !probe.slow_started.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the request never started");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        stop.notify_one();
+        let reader = thread::spawn(move || {
+            let response = receive(&mut client);
+            assert_closed(&mut client);
+            response
+        });
+        rt.block_on(listener.wait_stop()).unwrap();
+
+        let response = reader.join().unwrap();
+        assert_eq!(response.req_id(), 1);
+        assert_eq!(response.data.as_slice(), payload);
+        assert_eq!(probe.requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn stopping_closes_idle_connections() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let conf = compio_conf();
+        let addr = format!("127.0.0.1:{}", conf.port);
+        let server = RpcServer::new(conf, Service::default());
+        let rt = server.clone_rt();
+        let stop = server.stop_handle();
+        let mut listener = server.start();
+        rt.block_on(listener.wait_startup()).unwrap();
+        // Part way through a request. Connected first, so it has been accepted
+        // by the time the next connection is answered.
+        let mut partial = TcpStream::connect(&addr).unwrap();
+        partial.set_read_timeout(Some(WAIT)).unwrap();
+        let mut encoded = BytesMut::new();
+        request(ECHO, 1, b"x").encode(&mut encoded).unwrap();
+        partial.write_all(&encoded[..PROTOCOL_USIZE]).unwrap();
+        let mut client = TcpStream::connect(&addr).unwrap();
+        client.set_read_timeout(Some(WAIT)).unwrap();
+        assert!(call(&mut client, &request(ECHO, 1, b"x")).is_success());
+
+        let started = Instant::now();
+        stop.notify_one();
+        rt.block_on(listener.wait_stop()).unwrap();
+
+        // Neither is waited for until the shard's grace period ends.
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_closed(&mut client);
+        assert_closed(&mut partial);
+    }
+
+    /// The error `run` returns for a server that must not start.
+    fn startup_error(conf: ServerConf, service: Service) -> String {
+        let server = RpcServer::new(conf, service);
+        let run = async { tokio::time::timeout(WAIT, server.run()).await };
+        let result = server.clone_rt().block_on(run).expect("the server started");
+        result.unwrap_err().to_string()
+    }
+
+    #[test]
+    fn the_server_does_not_start_when_its_shards_cannot() {
+        let mut conf = compio_conf();
+        // Passes validation but is outside every affinity mask.
+        conf.compio.cpus = vec![usize::MAX];
+        let port = conf.port;
+
+        let error = startup_error(conf, Service::default());
+
+        assert!(error.contains("cannot serve on Compio shards"), "{error}");
+        assert!(NetUtils::take_held_listener(port).is_some(), "it bound");
+    }
+
+    #[test]
+    fn a_concurrent_service_cannot_use_compio() {
+        let service = Service {
+            concurrent: true,
+            ..Default::default()
+        };
+
+        let error = startup_error(compio_conf(), service);
+
+        assert!(error.contains("dispatches concurrently"), "{error}");
+    }
+
+    #[test]
+    fn a_startup_failure_reaches_the_startup_listener() {
+        let mut conf = compio_conf();
+        conf.compio.cpus = vec![usize::MAX];
+        let server = RpcServer::new(conf, Service::default());
+        let rt = server.clone_rt();
+
+        let mut listener = server.start();
+
+        let started = async { tokio::time::timeout(WAIT, listener.wait_startup()).await };
+        let result = rt.block_on(started).expect("startup was never reported");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn invalid_settings_stop_the_server_before_it_binds() {
+        let mut conf = compio_conf();
+        conf.compio.ring_capacity = 0;
+        let port = conf.port;
+        let server = RpcServer::new(conf, Service::default());
+
+        let error = server.clone_rt().block_on(server.run()).unwrap_err();
+
+        assert!(error.to_string().contains("compio.ring_capacity"));
+        assert!(NetUtils::take_held_listener(port).is_some(), "it bound");
+    }
+}
