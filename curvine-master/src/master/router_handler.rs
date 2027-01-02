@@ -2616,4 +2616,38 @@ worker_num{tag=\"lost\"} 1
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(recorder.submissions().is_empty());
     }
+
+    #[tokio::test]
+    async fn mount_update_rejects_child_path_under_existing_mount() {
+        use curvine_runtime::common::Utils;
+        let handler = test_handler(true, true);
+        let dir = Utils::test_sub_dir(format!(
+            "router-handler-test/update-exact-{}",
+            Utils::rand_str(6)
+        ));
+
+        let mut req = mount_request("/web-update-exact", &format!("file://{dir}"));
+        req.check_path_consist = Some(false);
+        req.ttl_ms = Some(5000);
+        let _ = call_mount(&handler, req).await.unwrap();
+
+        let mut bad_upd = mount_request("/web-update-exact/sub", "");
+        bad_upd.update = true;
+        bad_upd.ttl_ms = Some(999);
+        let err = call_mount(&handler, bad_upd).await.unwrap_err();
+        assert!(err.to_string().contains("not found for update"), "{err}");
+
+        let stored = handler
+            .mount_manager
+            .get_mount_info(&FsPath::from_str("/web-update-exact").unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.ttl_ms, 5000);
+
+        let mut ok_upd = mount_request("/web-update-exact/", "");
+        ok_upd.update = true;
+        ok_upd.ttl_ms = Some(999);
+        let body = call_mount(&handler, ok_upd).await.unwrap();
+        assert_eq!(body["mount"]["ttl_ms"], 999);
+    }
 }
