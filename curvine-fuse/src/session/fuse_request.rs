@@ -29,31 +29,30 @@ use std::fmt::{Display, Formatter};
 pub struct FuseRequest {
     unique: u64,
     opcode: FuseOpCode,
+    /// Owned copy of the validated request header. Operators borrow it from
+    /// here, so it never depends on the alignment of `buf`.
+    header: fuse_in_header,
     buf: Bytes,
 }
 
 impl FuseRequest {
     pub fn from_bytes(buf: Bytes) -> CommonResult<Self> {
-        let mut req = Self {
+        let header = Self::decode_header(&buf)?;
+        Ok(Self {
+            unique: header.unique,
+            opcode: From::from(header.opcode),
+            header,
             buf,
-            unique: 0,
-            opcode: NOT_SUPPORTED,
-        };
-        let header = req.parse_header()?;
-        let (unique, opcode) = (header.unique, header.opcode);
-        req.unique = unique;
-        req.opcode = From::from(opcode);
-
-        Ok(req)
+        })
     }
 
-    // Get the header; not saved, to avoid lifetime problems.
-    pub fn parse_header(&self) -> FuseResult<&fuse_in_header> {
-        if self.buf.len() < FUSE_IN_HEADER_LEN {
+    // Decode and validate the header against the frame length.
+    fn decode_header(buf: &[u8]) -> FuseResult<fuse_in_header> {
+        if buf.len() < FUSE_IN_HEADER_LEN {
             return err_box!("Not enough data for arguments (short read).");
         }
 
-        let header: &fuse_in_header = FuseDecoder::parse(&self.buf[..FUSE_IN_HEADER_LEN])?;
+        let header: fuse_in_header = FuseDecoder::parse(&buf[..FUSE_IN_HEADER_LEN])?;
         let declared_len = header.len as usize;
         if declared_len < FUSE_IN_HEADER_LEN {
             return err_box!(
@@ -62,11 +61,11 @@ impl FuseRequest {
                 FUSE_IN_HEADER_LEN
             );
         }
-        if self.buf.len() != declared_len {
+        if buf.len() != declared_len {
             return err_box!(
                 "FUSE request length mismatch, declared {}, actual {}",
                 declared_len,
-                self.buf.len()
+                buf.len()
             );
         }
 
@@ -111,18 +110,20 @@ impl FuseRequest {
         !matches!(self.opcode, FUSE_READ | FUSE_WRITE)
     }
 
-    pub fn get_header(&self) -> FuseResult<&fuse_in_header> {
-        let mut decoder = FuseDecoder::new(&self.buf);
-        decoder.get_struct()
+    /// The header decoded and validated in `from_bytes`.
+    pub fn get_header(&self) -> &fuse_in_header {
+        &self.header
     }
 
     pub fn parse_operator(&self) -> FuseResult<FuseOperator<'_>> {
         let mut decoder = FuseDecoder::new(&self.buf);
-        let header: &fuse_in_header = decoder.get_struct()?;
+        // The header was decoded and validated in `from_bytes`; skip its bytes.
+        decoder.get_slice(FUSE_IN_HEADER_LEN)?;
+        let header = &self.header;
 
         let op = match self.opcode {
             FUSE_INIT => {
-                let arg: &fuse_init_in = decoder.get_struct()?;
+                let arg: fuse_init_in = decoder.get_struct()?;
                 match decoder.len() {
                     0 if arg.flags & FUSE_INIT_EXT == 0 => {}
                     0 => return err_box!("FUSE_INIT_EXT set without extended init payload"),
@@ -132,7 +133,7 @@ impl FuseRequest {
                                 "Extended FUSE init payload received without FUSE_INIT_EXT"
                             );
                         }
-                        let _: &fuse_init_in_ext_tail = decoder.get_struct()?;
+                        let _: fuse_init_in_ext_tail = decoder.get_struct()?;
                     }
                     len => {
                         return err_box!(
@@ -252,7 +253,7 @@ impl FuseRequest {
             }),
 
             FUSE_WRITE => {
-                let arg: &fuse_write_in = decoder.get_struct()?;
+                let arg: fuse_write_in = decoder.get_struct()?;
                 let data_start = self.buf.len() - decoder.len();
                 let _ = decoder.get_bytes(arg.size as usize)?;
                 let data_end = self.buf.len() - decoder.len();
@@ -294,7 +295,7 @@ impl FuseRequest {
             }),
 
             FUSE_BATCH_FORGET => {
-                let arg: &fuse_batch_forget_in = decoder.get_struct()?;
+                let arg: fuse_batch_forget_in = decoder.get_struct()?;
                 let nodes = decoder.get_struct_vec::<fuse_forget_one>(arg.count as usize)?;
                 FuseOperator::BatchForget(BatchForget { header, arg, nodes })
             }
@@ -344,7 +345,7 @@ impl FuseRequest {
             }),
 
             FUSE_IOCTL => {
-                let arg: &fuse_ioctl_in = decoder.get_struct()?;
+                let arg: fuse_ioctl_in = decoder.get_struct()?;
                 let in_data = decoder.get_bytes(arg.in_size as usize)?;
                 FuseOperator::Ioctl(Ioctl {
                     header,
@@ -654,6 +655,7 @@ mod tests {
             let request = FuseRequest {
                 unique: 1,
                 opcode,
+                header: fuse_in_header::default(),
                 buf: Bytes::new(),
             };
             assert!(!request.should_audit(), "{opcode:?} should not be audited");
@@ -663,6 +665,7 @@ mod tests {
             let request = FuseRequest {
                 unique: 1,
                 opcode,
+                header: fuse_in_header::default(),
                 buf: Bytes::new(),
             };
             assert!(request.should_audit(), "{opcode:?} should be audited");
@@ -676,6 +679,7 @@ mod tests {
             let request = FuseRequest {
                 unique: 1,
                 opcode,
+                header: fuse_in_header::default(),
                 buf: Bytes::new(),
             };
             assert!(request.is_interruptible_wait());
@@ -685,6 +689,7 @@ mod tests {
             let request = FuseRequest {
                 unique: 1,
                 opcode,
+                header: fuse_in_header::default(),
                 buf: Bytes::new(),
             };
             assert!(!request.is_interruptible_wait(), "{opcode:?}");
@@ -725,6 +730,345 @@ mod tests {
                 assert_eq!(op.arg.flags, libc::XATTR_CREATE as u32);
             }
             other => panic!("expected SetXAttr, got {other:?}"),
+        }
+    }
+
+    /// Copy `frame` into fresh storage so that it starts `misalign` bytes past
+    /// an 8-byte boundary, and return it as `Bytes` without another copy.
+    fn bytes_at(frame: &[u8], misalign: usize) -> Bytes {
+        let mut storage = vec![0u8; frame.len() + 16];
+        let base = storage.as_ptr() as usize;
+        let start = (misalign + 8 - base % 8) % 8;
+        storage[start..start + frame.len()].copy_from_slice(frame);
+        let bytes = Bytes::from(storage).slice(start..start + frame.len());
+        assert_eq!(bytes.as_ptr() as usize % 8, misalign);
+        bytes
+    }
+
+    fn abi<T>(value: &T) -> Vec<u8> {
+        FuseUtils::struct_as_bytes(value).to_vec()
+    }
+
+    /// The request header plus one argument field per operator, so a decode
+    /// that reads the wrong bytes shows up as a value mismatch.
+    fn decoded_key<'a>(op: &'a FuseOperator<'a>) -> (&'a fuse_in_header, u64) {
+        use FuseOperator::*;
+        match op {
+            Init(o) => (o.header, o.arg.minor as u64),
+            Lookup(o) => (o.header, o.name.len() as u64),
+            Access(o) => (o.header, o.arg.mask as u64),
+            GetAttr(o) => (o.header, o.arg.fh),
+            Readlink(o) => (o.header, 0),
+            Symlink(o) => (o.header, o.target.len() as u64),
+            GetXAttr(o) => (o.header, o.arg.size as u64),
+            SetXAttr(o) => (o.header, o.value.len() as u64),
+            RemoveXAttr(o) => (o.header, o.name.len() as u64),
+            SetAttr(o) => (o.header, o.arg.size),
+            OpenDir(o) => (o.header, o.arg.flags as u64),
+            StatFs(o) => (o.header, 0),
+            Mkdir(o) => (o.header, o.arg.mode as u64),
+            FAllocate(o) => (o.header, o.arg.length),
+            ReleaseDir(o) => (o.header, o.arg.lock_owner),
+            ReadDir(o) => (o.header, o.arg.offset),
+            ReadDirPlus(o) => (o.header, o.arg.offset),
+            Forget(o) => (o.header, o.arg.nlookup),
+            Read(o) => (o.header, o.arg.lock_owner),
+            Flush(o) => (o.header, o.arg.lock_owner),
+            Open(o) => (o.header, o.arg.flags as u64),
+            Write(o) => (o.header, o.arg.offset + o.data.len() as u64),
+            MkNod(o) => (o.header, o.arg.rdev as u64),
+            Create(o) => (o.header, o.arg.mode as u64),
+            Release(o) => (o.header, o.arg.lock_owner),
+            Unlink(o) => (o.header, o.name.len() as u64),
+            RmDir(o) => (o.header, o.name.len() as u64),
+            Link(o) => (o.header, o.arg.oldnodeid),
+            BatchForget(o) => (o.header, o.nodes[0].nodeid ^ o.nodes[1].nlookup),
+            Rename(o) => (o.header, o.arg.newdir),
+            Rename2(o) => (o.header, o.arg.newdir ^ o.arg.flags as u64),
+            Interrupt(o) => (o.header, o.arg.unique),
+            ListXAttr(o) => (o.header, o.arg.size as u64),
+            FSync(o) => (o.header, o.arg.fh),
+            FSyncDir(o) => (o.header, o.arg.fh),
+            GetLk(o) => (o.header, o.arg.lk.end ^ o.arg.owner),
+            SetLk(o) => (o.header, o.arg.lk.end ^ o.arg.owner),
+            SetLkW(o) => (o.header, o.arg.lk.end ^ o.arg.owner),
+            Ioctl(o) => (o.header, o.arg.arg + o.in_data.len() as u64),
+            Destroy(o) => (o.header, 0),
+            Notimplemented => panic!("every case must map to a decoded operator"),
+        }
+    }
+
+    #[test]
+    fn decodes_every_operator_from_unaligned_frames() {
+        use crate::raw::fuse_abi::*;
+
+        const W: u64 = 0x0102_0304_0506_0708;
+        const H: u32 = 0x0a0b_0c0d;
+        let name = b"name\0".to_vec();
+        let two_names = b"old\0new-name\0".to_vec();
+        let read_in = abi(&fuse_read_in {
+            fh: 1,
+            offset: W,
+            lock_owner: W,
+            ..Default::default()
+        });
+        let release_in = abi(&fuse_release_in {
+            fh: 1,
+            lock_owner: W,
+            ..Default::default()
+        });
+        let fsync_in = abi(&fuse_fsync_in {
+            fh: W,
+            ..Default::default()
+        });
+        let getxattr_in = abi(&fuse_getxattr_in {
+            size: H,
+            padding: 0,
+        });
+        let open_in = abi(&fuse_open_in {
+            flags: H,
+            unused: 0,
+        });
+        let lk_in = abi(&fuse_lk_in {
+            fh: 1,
+            owner: W,
+            lk: fuse_file_lock {
+                start: 0,
+                end: u64::MAX,
+                typ: 1,
+                pid: 2,
+            },
+            ..Default::default()
+        });
+        let lk_key = u64::MAX ^ W;
+
+        let cases: Vec<(FuseOpCode, Vec<u8>, u64)> = vec![
+            (
+                FUSE_INIT,
+                abi(&fuse_init_in {
+                    major: 7,
+                    minor: 31,
+                    max_readahead: 4096,
+                    flags: 0,
+                }),
+                31,
+            ),
+            (FUSE_LOOKUP, name.clone(), 4),
+            (
+                FUSE_ACCESS,
+                abi(&fuse_access_in {
+                    mask: H,
+                    padding: 0,
+                }),
+                H as u64,
+            ),
+            (
+                FUSE_GETATTR,
+                abi(&fuse_getattr_in {
+                    getattr_flags: 1,
+                    dummy: 0,
+                    fh: W,
+                }),
+                W,
+            ),
+            (FUSE_READLINK, vec![], 0),
+            (FUSE_SYMLINK, b"link\0target-path\0".to_vec(), 11),
+            (
+                FUSE_GETXATTR,
+                [getxattr_in.clone(), b"user.a\0".to_vec()].concat(),
+                H as u64,
+            ),
+            (
+                FUSE_SETXATTR,
+                [
+                    abi(&fuse_setxattr_in { size: 3, flags: 0 }),
+                    b"user.a\0".to_vec(),
+                    b"val".to_vec(),
+                ]
+                .concat(),
+                3,
+            ),
+            (FUSE_REMOVEXATTR, b"user.a\0".to_vec(), 6),
+            (
+                FUSE_SETATTR,
+                abi(&fuse_setattr_in {
+                    fh: 1,
+                    size: W,
+                    ..Default::default()
+                }),
+                W,
+            ),
+            (FUSE_OPENDIR, open_in.clone(), H as u64),
+            (FUSE_STATFS, vec![], 0),
+            (
+                FUSE_MKDIR,
+                [abi(&fuse_mkdir_in { mode: H, umask: 0 }), name.clone()].concat(),
+                H as u64,
+            ),
+            (
+                FUSE_FALLOCATE,
+                abi(&fuse_fallocate_in {
+                    fh: 1,
+                    offset: 2,
+                    length: W,
+                    ..Default::default()
+                }),
+                W,
+            ),
+            (FUSE_RELEASEDIR, release_in.clone(), W),
+            (FUSE_READDIR, read_in.clone(), W),
+            (FUSE_READDIRPLUS, read_in.clone(), W),
+            (FUSE_FORGET, abi(&fuse_forget_in { nlookup: W }), W),
+            (FUSE_READ, read_in.clone(), W),
+            (
+                FUSE_FLUSH,
+                abi(&fuse_flush_in {
+                    fh: 1,
+                    lock_owner: W,
+                    ..Default::default()
+                }),
+                W,
+            ),
+            (FUSE_OPEN, open_in, H as u64),
+            (
+                FUSE_WRITE,
+                [
+                    abi(&fuse_write_in {
+                        fh: 1,
+                        offset: W,
+                        size: 4,
+                        ..Default::default()
+                    }),
+                    b"data".to_vec(),
+                ]
+                .concat(),
+                W + 4,
+            ),
+            (
+                FUSE_MKNOD,
+                [
+                    abi(&fuse_mknod_in {
+                        mode: 1,
+                        rdev: H,
+                        ..Default::default()
+                    }),
+                    name.clone(),
+                ]
+                .concat(),
+                H as u64,
+            ),
+            (
+                FUSE_CREATE,
+                [
+                    abi(&fuse_create_in {
+                        mode: H,
+                        ..Default::default()
+                    }),
+                    name.clone(),
+                ]
+                .concat(),
+                H as u64,
+            ),
+            (FUSE_RELEASE, release_in, W),
+            (FUSE_UNLINK, name.clone(), 4),
+            (FUSE_RMDIR, name.clone(), 4),
+            (
+                FUSE_LINK,
+                [abi(&fuse_link_in { oldnodeid: W }), name.clone()].concat(),
+                W,
+            ),
+            (
+                FUSE_BATCH_FORGET,
+                [
+                    abi(&fuse_batch_forget_in { count: 2, dummy: 0 }),
+                    abi(&fuse_forget_one {
+                        nodeid: W,
+                        nlookup: 1,
+                    }),
+                    abi(&fuse_forget_one {
+                        nodeid: 2,
+                        nlookup: u64::MAX,
+                    }),
+                ]
+                .concat(),
+                W ^ u64::MAX,
+            ),
+            (
+                FUSE_RENAME,
+                [abi(&fuse_rename_in { newdir: W }), two_names.clone()].concat(),
+                W,
+            ),
+            (
+                FUSE_RENAME2,
+                [
+                    abi(&fuse_rename2_in {
+                        newdir: W,
+                        flags: H,
+                        padding: 0,
+                    }),
+                    two_names,
+                ]
+                .concat(),
+                W ^ H as u64,
+            ),
+            (FUSE_INTERRUPT, abi(&fuse_interrupt_in { unique: W }), W),
+            (FUSE_LISTXATTR, getxattr_in, H as u64),
+            (FUSE_FSYNC, fsync_in.clone(), W),
+            (FUSE_GETLK, lk_in.clone(), lk_key),
+            (FUSE_SETLK, lk_in.clone(), lk_key),
+            (FUSE_SETLKW, lk_in, lk_key),
+            (
+                FUSE_IOCTL,
+                [
+                    abi(&fuse_ioctl_in {
+                        fh: 1,
+                        cmd: 2,
+                        arg: W,
+                        in_size: 2,
+                        ..Default::default()
+                    }),
+                    b"io".to_vec(),
+                ]
+                .concat(),
+                W + 2,
+            ),
+            (FUSE_FSYNCDIR, fsync_in, W),
+            (FUSE_DESTROY, vec![], 0),
+        ];
+
+        for (opcode, body, want_key) in cases {
+            let mut header = header(opcode, FUSE_IN_HEADER_LEN + body.len());
+            header.unique = W;
+            header.nodeid = !W;
+            let frame = request_bytes(&header, &body);
+
+            let aligned = FuseRequest::from_bytes(bytes_at(&frame, 0)).unwrap();
+            let aligned_op = aligned.parse_operator().unwrap();
+            let aligned_debug = format!("{aligned_op:?}");
+
+            for misalign in [1usize, 2, 4] {
+                let request = FuseRequest::from_bytes(bytes_at(&frame, misalign))
+                    .unwrap_or_else(|e| panic!("{opcode:?} at +{misalign}: {e}"));
+                assert_eq!(request.unique(), W, "{opcode:?} at +{misalign}");
+                assert_eq!(request.opcode(), opcode, "{opcode:?} at +{misalign}");
+
+                let op = request
+                    .parse_operator()
+                    .unwrap_or_else(|e| panic!("{opcode:?} at +{misalign}: {e}"));
+                let (got_header, got_key) = decoded_key(&op);
+                assert_eq!(got_header.unique, W, "{opcode:?} at +{misalign}");
+                assert_eq!(got_header.nodeid, !W, "{opcode:?} at +{misalign}");
+                assert_eq!(
+                    got_header.opcode, opcode as u32,
+                    "{opcode:?} at +{misalign}"
+                );
+                assert_eq!(got_key, want_key, "{opcode:?} at +{misalign}");
+                assert_eq!(
+                    format!("{op:?}"),
+                    aligned_debug,
+                    "{opcode:?} at +{misalign}"
+                );
+            }
         }
     }
 }

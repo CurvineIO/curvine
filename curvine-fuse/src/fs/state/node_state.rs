@@ -451,7 +451,7 @@ impl NodeState {
         Ok(())
     }
 
-    pub fn batch_forget(&self, nodes: &[&fuse_forget_one]) -> FuseResult<()> {
+    pub fn batch_forget(&self, nodes: &[fuse_forget_one]) -> FuseResult<()> {
         let before = self.dir_read().inode_lens();
         let mut dir = self.dir_write();
         for node in nodes {
