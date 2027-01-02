@@ -276,9 +276,10 @@ async fn overdue_send(
                 "the peer did not take its response: nothing for {stalled:?}, {sending:?} in all"
             ));
         }
-        // Once it is over the limit, a read may start to wait at any time.
+        // Once it is over a limit, a read may start to wait at any time.
         pause = stall_limit
             .saturating_sub(stalled)
+            .min(timeout.saturating_sub(sending))
             .max(stall_limit / 10)
             .min(timeout - stalled);
     }
@@ -318,9 +319,13 @@ async fn expired_receive(
 
 #[cfg(test)]
 mod tests {
-    use super::{serve_requests, CompioReadProgress, ConnectionSettings, STALL_LIMIT};
+    use super::{
+        overdue_send, serve_requests, CompioReadProgress, ConnectionSettings, SendProgress,
+        STALL_LIMIT,
+    };
     use crate::handler::{HandlerService, LimitConf, MessageHandler};
     use crate::message::{Builder, Message, ResponseStatus, HEAD_SIZE, PROTOCOL_USIZE};
+    use crate::server::compio_admission::ReadAdmission;
     use crate::server::compio_shard::allowed_cpus;
     use crate::server::compio_test_util::{ring_runtime, temp_file};
     use crate::server::{
@@ -335,6 +340,7 @@ mod tests {
     use std::future::Future;
     use std::io::{ErrorKind, Read, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -1825,6 +1831,61 @@ mod tests {
         let error = served[0].as_ref().unwrap_err().to_string();
         assert!(error.contains("did not take"), "{error}");
         assert!(served[1].is_ok());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_slow_send_that_holds_up_reads_is_overdue_soon_after_the_timeout() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        const TIMEOUT: Duration = Duration::from_millis(1000);
+        let path = temp_file(b"data");
+        let settings = ConnectionSettings {
+            max_frame_size: 1024,
+            timeout: TIMEOUT,
+            close_idle: false,
+            read_ops: 1,
+            read_bytes: 4,
+            stall_limit: Duration::from_millis(800),
+        };
+        // How long a send lasts when another read waits for its budget after `idle`.
+        let overdue_after = |idle: Duration| {
+            let path = &path;
+            async move {
+                let reads = Rc::new(ReadAdmission::new(1, 4));
+                let io = CompioConnectionIo::new(reads.clone());
+                io.attach_file(std::fs::File::open(path).unwrap());
+                io.read_local_file(0, 4, 4).await.unwrap();
+
+                let progress = SendProgress::new();
+                let started = Instant::now();
+                let taking = async {
+                    loop {
+                        progress.sent();
+                        compio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                };
+                let waiting = async {
+                    compio::time::sleep(idle).await;
+                    reads.bytes(4).await
+                };
+                let others = futures::future::join(taking, waiting);
+                let overdue = overdue_send(&progress, &io, settings);
+                futures::pin_mut!(others, overdue);
+                futures::future::select(overdue, others).await;
+                started.elapsed()
+            }
+        };
+
+        let (early, late) = runtime.block_on(async {
+            let late = TIMEOUT + Duration::from_millis(100);
+            futures::join!(overdue_after(Duration::ZERO), overdue_after(late))
+        });
+        for took in [early, late] {
+            assert!(took >= TIMEOUT, "closed after {took:?}");
+            assert!(took < TIMEOUT * 7 / 5, "closed after {took:?}");
+        }
         std::fs::remove_file(path).unwrap();
     }
 
