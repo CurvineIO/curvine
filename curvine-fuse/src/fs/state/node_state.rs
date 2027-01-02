@@ -1658,7 +1658,7 @@ impl NodeState {
             let dir_handles = self.all_dir_handles();
             writer.write_len(dir_handles.len() as u64)?;
             for dir_handle in &dir_handles {
-                writer.write_struct(&**dir_handle)?;
+                dir_handle.persist(writer).await?;
             }
             info!(
                 "node_state::persist: {} dir_handles saved",
@@ -2631,6 +2631,37 @@ mod test {
             assert!(
                 result.is_err(),
                 "a corrupt file-handle record must fail the whole state restore"
+            );
+        });
+    }
+
+    #[test]
+    fn restore_rejects_unsupported_state_version() {
+        let rt = Arc::new(AsyncRuntime::single());
+        let task_rt = rt.clone();
+
+        rt.block_on(async move {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let fs = UnifiedFileSystem::with_rt(ClusterConf::default(), task_rt).unwrap();
+            let restored_state = NodeState::new(fs).unwrap();
+
+            let state_path = Utils::temp_file();
+            let _ = std::fs::remove_file(&state_path);
+            let mut writer = StateWriter::new(&state_path).unwrap();
+            writer.write_all(crate::STATE_FILE_MAGIC).unwrap();
+            writer.write_len(crate::STATE_FILE_VERSION + 1).unwrap();
+            writer.flush().unwrap();
+            drop(writer);
+
+            let mut reader = StateReader::new(&state_path).unwrap();
+            let result = restored_state.restore(&mut reader).await;
+            drop(reader);
+            let _ = std::fs::remove_file(&state_path);
+
+            let err = result.expect_err("an unknown state version must fail closed");
+            assert!(
+                err.to_string().contains("unsupported version"),
+                "got: {err}"
             );
         });
     }

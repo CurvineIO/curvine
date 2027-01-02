@@ -122,6 +122,21 @@ impl FuseMnt {
     pub fn auto_unmount(&mut self, auto_unmount: bool) {
         self.auto_unmount = auto_unmount;
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_mnt(path: PathBuf, auto_unmount: bool) -> Self {
+        Self {
+            path,
+            fd: -1,
+            clone_fds: Mutex::new(vec![]),
+            auto_unmount,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn auto_unmount_enabled(&self) -> bool {
+        self.auto_unmount
+    }
 }
 
 pub(super) fn describe_fuse_fd_error(stage: &str, fd: RawIO, error: IOError) -> IOError {
