@@ -103,6 +103,9 @@ impl ConfValidate for JournalConf {
         if self.retain_checkpoint_num == 0 {
             return err_box!("journal.retain_checkpoint_num must be greater than zero");
         }
+        if self.conn_size == 0 {
+            return err_box!("journal.conn_size must be greater than zero");
+        }
         if self.preflush_threshold > 100 {
             return err_box!(
                 "journal.preflush_threshold must be at most 100 (got {})",
@@ -524,5 +527,24 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("follower readiness contact timeout"));
+    }
+
+    #[test]
+    fn zero_connection_pool_sizes_are_rejected() {
+        let mut zero_client = ClusterConf::default();
+        zero_client.client.master_conn_pool_size = 0;
+        let err = zero_client.validate().unwrap_err().to_string();
+        assert!(err.contains("client.master_conn_pool_size"), "{err}");
+
+        let mut zero_journal = ClusterConf::default();
+        zero_journal.journal.conn_size = 0;
+        let err = zero_journal.validate().unwrap_err().to_string();
+        assert!(err.contains("journal.conn_size"), "{err}");
+
+        // Negative control: positive sizes continue to pass validation.
+        let mut valid = ClusterConf::default();
+        valid.client.master_conn_pool_size = 2;
+        valid.journal.conn_size = 2;
+        valid.validate().unwrap();
     }
 }
