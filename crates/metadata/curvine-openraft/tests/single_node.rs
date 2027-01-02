@@ -15,6 +15,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::sync::Notify;
+
 use curvine_config::JournalConf;
 use curvine_openraft::log::RocksLogStorage;
 use curvine_openraft::rpc::RaftClientFactory;
@@ -231,5 +233,95 @@ async fn single_node_applies_writes_and_serves_reads() {
     assert_eq!(response, LabResponse::Applied);
     assert_eq!(linearizable_read(&node, "k1").await, None);
 
+    node.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn authorize_read_bounds_its_wait_while_raft_core_is_busy() {
+    let base = test_conf();
+    let conf = Arc::new(JournalConf {
+        openraft_state_machine_channel_size: 1,
+        ..base.as_ref().clone()
+    });
+    let kv_dir = Utils::test_sub_dir(format!("openraft-single-kv-{}", Utils::rand_id()));
+    let node = start_node_with(conf, kv_dir, true).await;
+
+    // Drain startup entries so the single state-machine command slot is free.
+    let response = node
+        .client_write(KvCommand::set("warmup", "w").encode())
+        .await
+        .unwrap();
+    assert_eq!(response, LabResponse::Applied);
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let blocker = {
+        let raft = node.raft().clone();
+        let entered = entered.clone();
+        let release = release.clone();
+        tokio::spawn(async move {
+            let _ = raft
+                .with_state_machine(move |_sm| {
+                    Box::pin(async move {
+                        entered.notify_one();
+                        release.notified().await;
+                    })
+                })
+                .await;
+        })
+    };
+    entered.notified().await;
+
+    // With the worker blocked, occupy the single command slot so RaftCore
+    // blocks handing the next apply command to the worker.
+    node.raft()
+        .external_state_machine_request(|_sm| Box::pin(async {}))
+        .await
+        .unwrap();
+
+    let write = {
+        let raft = node.raft().clone();
+        tokio::spawn(async move { raft.client_write(KvCommand::set("k1", "v1").encode()).await })
+    };
+
+    let wait = Duration::from_millis(150);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let started = tokio::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            node.authorize_read(ReadPolicy::ReadIndex, wait),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert!(
+            outcome.is_ok(),
+            "authorize_read ignored its wait bound while RaftCore was busy"
+        );
+        match outcome.unwrap() {
+            Ok(_) => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "RaftCore never blocked on the full state-machine channel"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err(error) => {
+                assert!(
+                    error.to_string().contains("not ready within"),
+                    "unexpected error: {error}"
+                );
+                assert!(
+                    elapsed >= wait && elapsed < Duration::from_secs(2),
+                    "unexpected authorization wait: {elapsed:?}"
+                );
+                break;
+            }
+        }
+    }
+
+    release.notify_one();
+    let _ = blocker.await;
+    let _ = write.await;
     node.shutdown().await.unwrap();
 }

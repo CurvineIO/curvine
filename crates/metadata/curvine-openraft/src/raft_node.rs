@@ -259,7 +259,14 @@ where
         wait: Duration,
     ) -> LabResult<ReadAuthorization> {
         let option = LinearizerOption::from(policy).with_wait_timeout(wait);
-        let linearizer = self.raft.get_read_linearizer(option).await?;
+        // The quorum timer inside RaftCore starts only once the request is
+        // dequeued, so bound the API call itself as well.
+        let result = tokio::time::timeout(wait, self.raft.get_read_linearizer(option))
+            .await
+            .map_err(|_| {
+                LabError::other(format!("read authorization not ready within {wait:?}"))
+            })?;
+        let linearizer = result?;
         Ok(ReadAuthorization {
             node_id: *linearizer.node_id(),
             noop_log_id: *linearizer.noop_log_id(),
