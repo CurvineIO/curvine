@@ -148,6 +148,7 @@ impl JournalSystem {
             eviction_conf,
             fs.clone(),
             evictor.clone(),
+            mount_manager.clone(),
             rt.clone(),
             conf.testing,
         );

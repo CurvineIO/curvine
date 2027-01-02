@@ -38,6 +38,9 @@ pub struct EvictionConf {
     pub candidate_scan_page: usize,
     /// Candidates examined per trigger before giving up (0 = unlimited).
     pub max_scan: usize,
+    /// Also evict unexpired files whose data UFS still holds. See
+    /// `MasterConf::quota_eviction_unexpired`.
+    pub evict_unexpired: bool,
     pub dry_run: bool,
     pub capacity: usize,
 }
@@ -68,6 +71,7 @@ impl EvictionConf {
             low_watermark: master_conf.quota_eviction_low_rate,
             candidate_scan_page: master_conf.quota_eviction_scan_page as usize,
             max_scan: master_conf.quota_eviction_max_scan.max(0) as usize,
+            evict_unexpired: master_conf.quota_eviction_unexpired,
             dry_run: master_conf.quota_eviction_dry_run,
             capacity: master_conf.quota_eviction_capacity,
         }
