@@ -22,15 +22,21 @@ const MAX_RING_CAPACITY: u32 = 32768;
 /// Each shard preallocates its task queue at `command_capacity`, so an
 /// unbounded value can exhaust memory and abort the process.
 const MAX_COMMAND_CAPACITY: usize = 1 << 16;
+/// A shard's queue of wakes from other threads is preallocated with a slot for
+/// every connection and a spare one, 65536 in all.
+const MAX_CONNECTIONS: usize = (1 << 16) - 1;
 
 /// Settings of the Compio (io_uring) transport.
+///
+/// It needs io_uring on Linux 5.19 or newer.
 ///
 /// They are read only when the network backend is `compio`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CompioConf {
-    /// CPUs that own one shard each. When empty, `shards` CPUs are taken from
-    /// the process affinity mask.
+    /// CPUs that own one shard each. When empty, the shards take the first
+    /// `shards` CPUs of the process affinity mask, so servers on one host that
+    /// share a mask must list different CPUs here.
     pub cpus: Vec<usize>,
     /// Number of shards when `cpus` is empty.
     pub shards: usize,
@@ -38,8 +44,9 @@ pub struct CompioConf {
     pub command_capacity: usize,
     /// Submission queue entries of each shard's ring.
     pub ring_capacity: u32,
-    /// Tasks a shard runs between two ring polls.
+    /// Tasks a shard runs between two ring polls, at most `u32::MAX`.
     pub event_interval: usize,
+    /// Connections a shard serves at a time, at most 65535.
     pub max_connections_per_shard: usize,
     /// Largest RPC frame a shard accepts, in bytes.
     pub max_frame_size: usize,
@@ -96,6 +103,17 @@ impl CompioConf {
                 MAX_COMMAND_CAPACITY
             );
         }
+        if self.max_connections_per_shard > MAX_CONNECTIONS {
+            return err_box!(
+                "compio.max_connections_per_shard must be at most {}",
+                MAX_CONNECTIONS
+            );
+        }
+        // Compio cuts it to 32 bits. That can give 0, and a shard that never
+        // runs its connections.
+        if u32::try_from(self.event_interval).is_err() {
+            return err_box!("compio.event_interval must be at most {}", u32::MAX);
+        }
         // The ring is not clamped, so a larger value would fail at shard start.
         if self.ring_capacity > MAX_RING_CAPACITY {
             return err_box!("compio.ring_capacity must be at most {}", MAX_RING_CAPACITY);
@@ -113,7 +131,7 @@ impl CompioConf {
 
 #[cfg(test)]
 mod tests {
-    use super::{CompioConf, MAX_COMMAND_CAPACITY, MAX_RING_CAPACITY};
+    use super::{CompioConf, MAX_COMMAND_CAPACITY, MAX_CONNECTIONS, MAX_RING_CAPACITY};
     use crate::message::{MAX_FRAME_SIZE, PROTOCOL_USIZE};
 
     fn error(conf: &CompioConf) -> String {
@@ -158,6 +176,31 @@ mod tests {
 
         conf.command_capacity = MAX_COMMAND_CAPACITY + 1;
         assert!(error(&conf).contains("compio.command_capacity"));
+    }
+
+    #[test]
+    fn connections_fit_the_wake_queue() {
+        let mut conf = CompioConf {
+            max_connections_per_shard: MAX_CONNECTIONS,
+            ..Default::default()
+        };
+        conf.validate().unwrap();
+
+        conf.max_connections_per_shard = MAX_CONNECTIONS + 1;
+        assert!(error(&conf).contains("compio.max_connections_per_shard"));
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn event_interval_fits_32_bits() {
+        let mut conf = CompioConf {
+            event_interval: u32::MAX as usize,
+            ..Default::default()
+        };
+        conf.validate().unwrap();
+
+        conf.event_interval = u32::MAX as usize + 1;
+        assert!(error(&conf).contains("compio.event_interval"));
     }
 
     #[test]

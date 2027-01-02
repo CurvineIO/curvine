@@ -2907,6 +2907,7 @@ dependencies = [
  "curvine-runtime",
  "curvine-sys",
  "futures",
+ "libc",
  "log",
  "num_enum",
  "once_cell",
