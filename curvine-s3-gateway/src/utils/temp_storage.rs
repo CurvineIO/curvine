@@ -245,11 +245,7 @@ fn verify_part_etag(
     let actual = format!("{:x}", digest);
     // Clients may quote the ETag, may omit the quotes, or may send it weak
     // (`W/"..."`); all three denote the same MD5.
-    let expected = expected_etag
-        .trim()
-        .trim_start_matches("W/")
-        .trim_matches('"')
-        .to_ascii_lowercase();
+    let expected = crate::s3::handlers::etag_value(expected_etag);
     if expected != actual {
         return Err(format!(
             "InvalidPart: part {} etag {} does not match the staged part ({})",
