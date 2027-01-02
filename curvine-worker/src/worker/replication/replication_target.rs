@@ -827,6 +827,8 @@ mod tests {
                 client_addr: "test".into(),
                 pending_abort: None,
                 aborted: false,
+                persisted_watermark: None,
+                watermark_dirty: false,
             });
         }
         assert_eq!(raw_state(&store, 1)?, Some(BlockState::Writing));
@@ -888,6 +890,8 @@ mod tests {
                 client_addr: "test".into(),
                 pending_abort: None,
                 aborted: false,
+                persisted_watermark: None,
+                watermark_dirty: false,
             });
         }
         let available_before = store.read()?.available();
@@ -940,6 +944,8 @@ mod tests {
                 client_addr: "test".into(),
                 pending_abort: None,
                 aborted: false,
+                persisted_watermark: None,
+                watermark_dirty: false,
             });
         }
         let available_before = store.read()?.available();
@@ -1147,6 +1153,8 @@ mod tests {
             client_addr: "writer-a".into(),
             pending_abort: None,
             aborted: false,
+            persisted_watermark: None,
+            watermark_dirty: false,
         };
         let data = Builder::new()
             .code(RpcCode::WriteBlock)
@@ -1215,6 +1223,8 @@ mod tests {
                 client_addr: "test".into(),
                 pending_abort: None,
                 aborted: false,
+                persisted_watermark: None,
+                watermark_dirty: false,
             });
         }
         assert_eq!(raw_state(&store, 1)?, Some(BlockState::Writing));
