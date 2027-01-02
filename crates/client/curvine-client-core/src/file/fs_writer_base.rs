@@ -59,6 +59,36 @@ fn record_durable_commit(
     Ok(())
 }
 
+/// Installs the master's resized block list and replays every worker resize
+/// commit onto it so `alloc_opts`, surviving replica locations, pending
+/// `commit_blocks`, and `durable_blocks` stay in sync.
+fn apply_resized_state(
+    pos: &mut i64,
+    len: &mut i64,
+    file_blocks: &mut WriteFileBlocks,
+    durable_blocks: &mut FastHashSet<i64>,
+    new_len: i64,
+    mut new_file_blocks: WriteFileBlocks,
+    resized_commits: Vec<CommitBlock>,
+) -> FsResult<()> {
+    let mut next_durable = FastHashSet::with_vec(
+        new_file_blocks
+            .block_locs
+            .iter()
+            .filter(|block| block.block.len > 0 && !block.locs.is_empty())
+            .map(|block| block.block.id)
+            .collect(),
+    );
+    for commit in resized_commits {
+        record_durable_commit(&mut new_file_blocks, &mut next_durable, commit)?;
+    }
+    *pos = (*pos).min(new_len);
+    *len = new_len;
+    *file_blocks = new_file_blocks;
+    *durable_blocks = next_durable;
+    Ok(())
+}
+
 /// Completes cached writers in FIFO order, recording every returned commit as
 /// soon as the writer reports it.
 ///
@@ -686,7 +716,7 @@ impl FsWriterBase {
             .fs_client
             .resize_by_id(&self.path, self.file_blocks.status.id, opts)
             .await?;
-        let mut file_blocks = WriteFileBlocks::new(file_blocks);
+        let file_blocks = WriteFileBlocks::new(file_blocks);
         let block_size = file_blocks.status.block_size;
         if file_blocks.len() != len {
             return err_box!(
@@ -699,27 +729,25 @@ impl FsWriterBase {
 
         // Step 3: If a block with written data triggers reassignment, request worker to reassign the block.
         // At most one such block exists.
-        for lb in &mut file_blocks.block_locs {
+        let mut resized_commits = Vec::new();
+        for lb in &file_blocks.block_locs {
             if lb.should_resize() {
                 let mut writer =
                     BlockWriter::new(self.fs_context.clone(), lb.clone(), 0, block_size).await?;
-                let commit_block = writer.complete().await?;
-                self.add_durable_commit(commit_block)?;
+                resized_commits.push(writer.complete().await?);
             }
         }
 
-        // Step 4: Reset writer state
-        self.pos = self.pos.min(len);
-        self.len = len;
-        self.file_blocks = file_blocks;
-        self.durable_blocks = FastHashSet::with_vec(
-            self.file_blocks
-                .block_locs
-                .iter()
-                .filter(|block| block.block.len > 0 && !block.locs.is_empty())
-                .map(|block| block.block.id)
-                .collect(),
-        );
+        // Step 4: Reset writer state and apply worker resize commits to the new block list.
+        apply_resized_state(
+            &mut self.pos,
+            &mut self.len,
+            &mut self.file_blocks,
+            &mut self.durable_blocks,
+            len,
+            file_blocks,
+            resized_commits,
+        )?;
 
         Ok(())
     }
@@ -728,7 +756,8 @@ impl FsWriterBase {
 #[cfg(test)]
 mod tests {
     use super::{
-        complete_writers_in_place, needs_append_block, record_durable_commit, PendingBlockWriter,
+        apply_resized_state, complete_writers_in_place, needs_append_block, record_durable_commit,
+        PendingBlockWriter,
     };
     use curvine_error::{FsError, FsResult};
     use curvine_model::{
@@ -941,5 +970,95 @@ mod tests {
         assert!(durable_blocks.contains(&2));
         assert!(file_blocks.has_commit_blocks());
         assert!(writers.is_empty());
+    }
+
+    #[test]
+    fn resize_applies_worker_commits_to_new_file_blocks_not_old() {
+        use curvine_model::{BlockLocation, FileAllocMode, FileAllocOpts, WorkerAddress};
+
+        let w1 = WorkerAddress {
+            worker_id: 1,
+            hostname: "w1".to_string(),
+            ip_addr: "127.0.0.1".to_string(),
+            rpc_port: 8997,
+            web_port: 9002,
+        };
+        let w2 = WorkerAddress {
+            worker_id: 2,
+            hostname: "w2".to_string(),
+            ip_addr: "127.0.0.1".to_string(),
+            rpc_port: 8998,
+            web_port: 9003,
+        };
+
+        // Old writer state (e.g., before master returned resized block 10).
+        let mut old_blocks = WriteFileBlocks::new(FileBlocks {
+            status: FileStatus::with_name(1, "f".to_string(), false),
+            block_locs: vec![LocatedBlock::new(
+                ExtendedBlock::new(10, 128, StorageType::Disk, FileType::File),
+                vec![w1.clone(), w2.clone()],
+            )],
+        });
+        let mut durable = FastHashSet::default();
+        let mut pos = 128;
+        let mut len = 128;
+
+        // New block list returned by master resize_by_id with pending alloc_opts.
+        let mut resized_eb = ExtendedBlock::new(10, 64, StorageType::Disk, FileType::File);
+        resized_eb.alloc_opts = Some(FileAllocOpts {
+            truncate: true,
+            off: 0,
+            len: 64,
+            mode: FileAllocMode::DEFAULT,
+        });
+        let mut new_status = FileStatus::with_name(1, "f".to_string(), false);
+        new_status.len = 64;
+        let new_blocks = WriteFileBlocks::new(FileBlocks {
+            status: new_status,
+            block_locs: vec![LocatedBlock::new(resized_eb, vec![w1.clone(), w2.clone()])],
+        });
+
+        // Worker resize finalized block 10 with replica w2 degraded/evicted.
+        let commit = CommitBlock {
+            block_id: 10,
+            block_len: 64,
+            locations: vec![BlockLocation::new(w1.worker_id, StorageType::Disk)],
+        };
+
+        apply_resized_state(
+            &mut pos,
+            &mut len,
+            &mut old_blocks,
+            &mut durable,
+            64,
+            new_blocks,
+            vec![commit],
+        )
+        .unwrap();
+
+        assert_eq!(pos, 64);
+        assert_eq!(len, 64);
+        assert!(durable.contains(&10));
+        assert!(
+            old_blocks.has_commit_blocks(),
+            "worker resize commit must remain queued for master complete_file"
+        );
+        assert!(
+            old_blocks.block_locs[0].block.alloc_opts.is_none(),
+            "committed resized block must clear stale alloc_opts"
+        );
+        assert_eq!(
+            old_blocks.block_locs[0]
+                .locs
+                .iter()
+                .map(|w| w.worker_id)
+                .collect::<Vec<_>>(),
+            vec![w1.worker_id],
+            "evicted replica w2 must be pruned from cached block locations"
+        );
+        let commits = old_blocks.take_commit_blocks();
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].block_id, 10);
+        assert_eq!(commits[0].block_len, 64);
     }
 }
