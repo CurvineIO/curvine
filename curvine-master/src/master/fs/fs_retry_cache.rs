@@ -20,10 +20,10 @@ use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_fs_api::RpcCode;
 use curvine_runtime::common::DurationUnit;
-use curvine_runtime::sync::AtomicBool;
 use mini_moka::sync::{Cache, CacheBuilder};
 use num_enum::{FromPrimitive, IntoPrimitive};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -91,7 +91,7 @@ impl FsRetryCache {
                 }
             },
         };
-        RetryAttemptScope::mark(matches!(result, Ok(false)));
+        RetryAttemptScope::mark(req_id, matches!(result, Ok(false)));
         result
     }
 
@@ -112,32 +112,56 @@ impl FsRetryCache {
     }
 }
 
-thread_local! {
-    static RETRY_ATTEMPT_OWNER: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+#[derive(Default)]
+struct RetryAttemptState {
+    owned: Vec<i64>,
+    outcomes: HashMap<i64, bool>,
 }
 
-struct RetryAttemptScope {
-    previous: Option<Arc<AtomicBool>>,
+thread_local! {
+    static RETRY_ATTEMPT_STATE: RefCell<Option<Arc<Mutex<RetryAttemptState>>>> =
+        const { RefCell::new(None) };
+}
+
+pub(crate) struct RetryAttemptScope {
+    previous: Option<Arc<Mutex<RetryAttemptState>>>,
 }
 
 impl RetryAttemptScope {
-    fn enter(owner: Arc<AtomicBool>) -> Self {
-        let previous = RETRY_ATTEMPT_OWNER.with(|slot| slot.borrow_mut().replace(owner));
+    fn enter(state: Arc<Mutex<RetryAttemptState>>) -> Self {
+        let previous = RETRY_ATTEMPT_STATE.with(|slot| slot.borrow_mut().replace(state));
         Self { previous }
     }
 
-    fn mark(is_owner: bool) {
-        RETRY_ATTEMPT_OWNER.with(|slot| {
-            if let Some(owner) = slot.borrow().as_ref() {
-                owner.set(is_owner);
-            }
-        });
+    fn mark(req_id: i64, is_owner: bool) {
+        if !is_owner {
+            return;
+        }
+        let state = RETRY_ATTEMPT_STATE.with(|slot| slot.borrow().clone());
+        let Some(state) = state else {
+            return;
+        };
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.owned.contains(&req_id) {
+            state.owned.push(req_id);
+        }
+    }
+
+    pub(crate) fn record_outcome(req_id: i64, success: bool) {
+        let state = RETRY_ATTEMPT_STATE.with(|slot| slot.borrow().clone());
+        let Some(state) = state else {
+            return;
+        };
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.owned.contains(&req_id) {
+            state.outcomes.insert(req_id, success);
+        }
     }
 }
 
 impl Drop for RetryAttemptScope {
     fn drop(&mut self) {
-        RETRY_ATTEMPT_OWNER.with(|slot| {
+        RETRY_ATTEMPT_STATE.with(|slot| {
             *slot.borrow_mut() = self.previous.take();
         });
     }
@@ -145,48 +169,55 @@ impl Drop for RetryAttemptScope {
 
 pub(crate) struct RetryCompletionGuard {
     cache: Option<FsRetryCache>,
-    req_id: i64,
-    owner: Option<Arc<AtomicBool>>,
+    state: Option<Arc<Mutex<RetryAttemptState>>>,
 }
 
 impl RetryCompletionGuard {
-    pub(crate) fn new(handler: &MasterHandler, code: RpcCode, req_id: i64) -> Self {
+    pub(crate) fn new(handler: &MasterHandler, code: RpcCode) -> Self {
         let cache = handler
             .retry_cache
             .clone()
             .filter(|_| MasterHandler::uses_retry_cache(code));
-        let owner = cache.as_ref().map(|_| Arc::new(AtomicBool::new(false)));
-        Self {
-            cache,
-            req_id,
-            owner,
-        }
+        let state = cache
+            .as_ref()
+            .map(|_| Arc::new(Mutex::new(RetryAttemptState::default())));
+        Self { cache, state }
     }
 
     pub(crate) fn with_scope<T>(&self, f: impl FnOnce() -> T) -> T {
         let _scope = self
-            .owner
+            .state
             .as_ref()
-            .map(|owner| RetryAttemptScope::enter(owner.clone()));
+            .map(|state| RetryAttemptScope::enter(state.clone()));
         f()
     }
 
     pub(crate) fn finish(mut self, success: bool) {
-        self.complete(success);
+        self.complete(Some(success));
     }
 
-    fn complete(&mut self, success: bool) {
-        if let (Some(cache), Some(owner)) = (self.cache.take(), self.owner.take()) {
-            if owner.get() {
-                cache.complete(self.req_id, success);
-            }
+    fn complete(&mut self, response: Option<bool>) {
+        let (Some(cache), Some(state)) = (self.cache.take(), self.state.take()) else {
+            return;
+        };
+        let (owned, outcomes) = {
+            let state = state.lock().unwrap_or_else(|e| e.into_inner());
+            (state.owned.clone(), state.outcomes.clone())
+        };
+        for req_id in owned {
+            let success = match response {
+                None => false,
+                Some(success) if outcomes.is_empty() => success,
+                Some(_) => outcomes.get(&req_id).copied().unwrap_or(false),
+            };
+            cache.complete(req_id, success);
         }
     }
 }
 
 impl Drop for RetryCompletionGuard {
     fn drop(&mut self) {
-        self.complete(false);
+        self.complete(None);
     }
 }
 

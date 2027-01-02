@@ -15,7 +15,7 @@
 use crate::master::fs::state::{monotonic_ms, SessionHeartbeat};
 use crate::master::fs::{
     BlockReportResult, CompleteFileOptions, DeleteMode, FsRetryCache, MasterFilesystem,
-    OperationStatus, RetryCompletionGuard,
+    OperationStatus, RetryAttemptScope, RetryCompletionGuard,
 };
 use crate::master::journal::JournalTicket;
 use crate::master::meta::trash::TrashCursor;
@@ -343,6 +343,7 @@ impl MasterHandler {
         matches!(
             code,
             RpcCode::CreateFile
+                | RpcCode::CreateFilesBatch
                 | RpcCode::OpenFile
                 | RpcCode::Delete
                 | RpcCode::RestoreTrash
@@ -827,11 +828,13 @@ impl MasterHandler {
         let header: CreateFilesBatchRequest = ctx.parse_header()?;
 
         let mut results = Vec::with_capacity(header.requests.len());
-        for req in header.requests {
+        for (index, req) in header.requests.into_iter().enumerate() {
             let opts = ProtoUtils::create_opts_from_pb(req.opts);
             let flags = OpenFlags::new(req.flags);
-            let status = self.fs.create_with_opts(&req.path, opts, flags)?;
-            results.push(status);
+            let unique_req_id = ctx.msg.req_id() + index as i64;
+            let status = self.create_file0(unique_req_id, req.path, opts, flags);
+            RetryAttemptScope::record_outcome(unique_req_id, status.is_ok());
+            results.push(status?);
         }
 
         let rep_header = CreateFilesBatchResponse {
@@ -944,7 +947,7 @@ impl MasterHandler {
     ) -> impl FnOnce() -> (Message, Option<JournalTicket>, RetryCompletionGuard) + Send + 'static
     {
         move || {
-            let completion = RetryCompletionGuard::new(&handler, code, msg.req_id());
+            let completion = RetryCompletionGuard::new(&handler, code);
             let request = &msg;
             let run = || {
                 completion.with_scope(|| match handler.handle_inner(request) {
@@ -2293,6 +2296,7 @@ mod tests {
     fn retry_cache_completion_covers_only_retry_enabled_rpc_codes() {
         for code in [
             RpcCode::CreateFile,
+            RpcCode::CreateFilesBatch,
             RpcCode::OpenFile,
             RpcCode::Delete,
             RpcCode::RestoreTrash,
@@ -2309,7 +2313,6 @@ mod tests {
             RpcCode::AddBlock,
             RpcCode::CompleteFile,
             RpcCode::FileStatus,
-            RpcCode::CreateFilesBatch,
             RpcCode::SetAttr,
         ] {
             assert!(!MasterHandler::uses_retry_cache(code), "{code:?}");
@@ -2437,6 +2440,21 @@ mod tests {
             .build()
     }
 
+    fn batch_create_entry(path: &str, flags: OpenFlags) -> CreateFileRequest {
+        CreateFileRequest {
+            path: path.to_string(),
+            flags: flags.value(),
+            ..Default::default()
+        }
+    }
+
+    fn create_files_batch_rpc(req_id: i64, requests: Vec<CreateFileRequest>) -> Message {
+        Builder::new_rpc(RpcCode::CreateFilesBatch)
+            .req_id(req_id)
+            .proto_header(CreateFilesBatchRequest { requests })
+            .build()
+    }
+
     fn mkdir_rpc(path: &str, create_parent: bool) -> Message {
         Builder::new_rpc(RpcCode::Mkdir)
             .proto_header(MkdirRequest {
@@ -2530,6 +2548,202 @@ mod tests {
             .expect("cached retry must succeed");
         assert!(retry_ok.is_success());
         assert!(env.has_no_pending_record());
+    }
+
+    #[tokio::test]
+    async fn batch_create_keeps_item_retry_entries_pending_until_confirmed() {
+        use std::time::Duration;
+
+        let env = ConfirmationEnv::new(&Utils::rand_str(6));
+        let req_id = Utils::req_id();
+        let batch = || {
+            create_files_batch_rpc(
+                req_id,
+                vec![
+                    batch_create_entry("/batch-confirm-a.log", OpenFlags::new_create()),
+                    batch_create_entry("/batch-confirm-b.log", OpenFlags::new_create()),
+                ],
+            )
+        };
+        let mut join = spawn_handler_rpc(&env.handler, batch());
+
+        let first = env.recv_record().await.entry.op_id();
+        let second = env.recv_record().await.entry.op_id();
+        assert_eq!(
+            env.handler.get_req_cache(req_id),
+            Some(OperationStatus::Init)
+        );
+        assert_eq!(
+            env.handler.get_req_cache(req_id + 1),
+            Some(OperationStatus::Init)
+        );
+
+        let retry = env
+            .handler
+            .async_handle(batch())
+            .await
+            .expect("in-progress batch retry returns an error response");
+        assert!(matches!(
+            retry.check_error_ext::<FsError>(),
+            Err(FsError::InProgress(_))
+        ));
+        assert_eq!(
+            env.handler.get_req_cache(req_id),
+            Some(OperationStatus::Init)
+        );
+        assert_eq!(
+            env.handler.get_req_cache(req_id + 1),
+            Some(OperationStatus::Init)
+        );
+        assert!(env.has_no_pending_record());
+        assert!(tokio::time::timeout(Duration::from_millis(30), &mut join)
+            .await
+            .is_err());
+
+        env.confirm.confirm(first.max(second));
+        let response = tokio::time::timeout(Duration::from_secs(2), join)
+            .await
+            .expect("confirmed batch must complete")
+            .expect("handler task must not panic")
+            .expect("confirmed batch must succeed");
+        assert!(response.is_success());
+        assert_eq!(
+            env.handler.get_req_cache(req_id),
+            Some(OperationStatus::Success)
+        );
+        assert_eq!(
+            env.handler.get_req_cache(req_id + 1),
+            Some(OperationStatus::Success)
+        );
+
+        let retry_ok = env
+            .handler
+            .async_handle(batch())
+            .await
+            .expect("cached batch retry must succeed");
+        assert!(
+            retry_ok.is_success(),
+            "a retried batch must return cached statuses instead of recreating existing files"
+        );
+        assert!(env.has_no_pending_record());
+        assert_eq!(
+            env.handler.get_req_cache(req_id),
+            Some(OperationStatus::Success)
+        );
+        assert_eq!(
+            env.handler.get_req_cache(req_id + 1),
+            Some(OperationStatus::Success)
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_create_confirms_successful_items_and_marks_failed_items() {
+        use std::time::Duration;
+
+        let env = ConfirmationEnv::new(&Utils::rand_str(6));
+        let req_id = Utils::req_id();
+        let batch = || {
+            create_files_batch_rpc(
+                req_id,
+                vec![
+                    batch_create_entry("/batch-partial-ok.log", OpenFlags::new_create()),
+                    batch_create_entry("/batch-partial-bad.log", OpenFlags::new_write_only()),
+                ],
+            )
+        };
+        let mut join = spawn_handler_rpc(&env.handler, batch());
+
+        let op_id = env.recv_record().await.entry.op_id();
+        assert_eq!(
+            env.handler.get_req_cache(req_id),
+            Some(OperationStatus::Init)
+        );
+        assert_eq!(
+            env.handler.get_req_cache(req_id + 1),
+            Some(OperationStatus::Init)
+        );
+        assert!(tokio::time::timeout(Duration::from_millis(30), &mut join)
+            .await
+            .is_err());
+
+        env.confirm.confirm(op_id);
+        let response = tokio::time::timeout(Duration::from_secs(2), join)
+            .await
+            .expect("confirmed batch must complete")
+            .expect("handler task must not panic")
+            .expect("failed batch still returns a response");
+        assert!(!response.is_success());
+        assert_eq!(
+            env.handler.get_req_cache(req_id),
+            Some(OperationStatus::Success)
+        );
+        assert_eq!(
+            env.handler.get_req_cache(req_id + 1),
+            Some(OperationStatus::Failed)
+        );
+
+        let retry = env
+            .handler
+            .async_handle(batch())
+            .await
+            .expect("failed batch retry returns an error response");
+        assert!(!retry.is_success());
+        assert_eq!(
+            env.handler.get_req_cache(req_id),
+            Some(OperationStatus::Success)
+        );
+        assert_eq!(
+            env.handler.get_req_cache(req_id + 1),
+            Some(OperationStatus::Failed)
+        );
+        assert!(
+            env.has_no_pending_record(),
+            "a retry must not journal the already-created item again"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_pending_batch_marks_all_items_failed() {
+        use std::time::Duration;
+
+        let env = ConfirmationEnv::new(&Utils::rand_str(6));
+        let req_id = Utils::req_id();
+        let msg = create_files_batch_rpc(
+            req_id,
+            vec![
+                batch_create_entry("/batch-cancel-a.log", OpenFlags::new_create()),
+                batch_create_entry("/batch-cancel-b.log", OpenFlags::new_create()),
+            ],
+        );
+        let join = spawn_handler_rpc(&env.handler, msg);
+        env.recv_record().await;
+        env.recv_record().await;
+        assert_eq!(
+            env.handler.get_req_cache(req_id),
+            Some(OperationStatus::Init)
+        );
+        assert_eq!(
+            env.handler.get_req_cache(req_id + 1),
+            Some(OperationStatus::Init)
+        );
+
+        join.abort();
+        let _ = join.await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let first = env.handler.get_req_cache(req_id);
+            let second = env.handler.get_req_cache(req_id + 1);
+            if first == Some(OperationStatus::Failed) && second == Some(OperationStatus::Failed) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "a cancelled batch must not leave item entries in progress: {:?}, {:?}",
+                first,
+                second
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     #[tokio::test]
