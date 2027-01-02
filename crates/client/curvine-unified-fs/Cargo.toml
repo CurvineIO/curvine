@@ -32,6 +32,7 @@ curvine-rpc = { workspace = true }
 
 [features]
 default = []
+test-util = []
 opendal = ["dep:curvine-ufs-opendal"]
 opendal-s3 = ["opendal", "curvine-ufs-opendal/opendal-s3"]
 opendal-oss = ["opendal", "curvine-ufs-opendal/opendal-oss"]

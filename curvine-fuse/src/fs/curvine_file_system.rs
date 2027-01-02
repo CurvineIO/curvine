@@ -683,6 +683,16 @@ impl CurvineFileSystem {
         }
     }
 
+    /// Whether an OPEN must leave the inode's status alone.
+    ///
+    /// A write open on an object-store mount defers every object request, so its
+    /// writer starts with a placeholder status (length 0, mtime 0). Only
+    /// `O_TRUNC` makes that length true; any other write open leaves an existing
+    /// file's length and times untouched until a write lands.
+    fn write_open_defers_status(writer_is_ufs: bool, action: OpenAction, flags: u32) -> bool {
+        writer_is_ufs && action.write() && (flags & libc::O_TRUNC as u32) == 0
+    }
+
     fn traversal_cached_status(inode: &Inode, meta_ttl: u64) -> Option<FileStatus> {
         inode.cache_valid(meta_ttl).then(|| inode.clone_status())
     }
@@ -1147,6 +1157,7 @@ impl CurvineFileSystem {
         file_uid: u32,
         file_gid: u32,
         mode: u32,
+        object_store: bool,
     ) -> FuseResult<()> {
         let caller_uid = header.uid;
         let caller_gid = header.gid;
@@ -1155,8 +1166,15 @@ impl CurvineFileSystem {
             return Ok(());
         }
 
+        // An object store cannot record an mtime, so this mount keeps the
+        // requested time in its dcache until the metadata cache expires (a
+        // later refresh, another client or a remount reports the object's
+        // LastModified again). A denial here buys nothing and breaks every tool
+        // that preserves times after a copy (`cp -p`, `rsync -a`, `rclone copy`).
+        // Write access is still required, exactly like the explicit `*_NOW`
+        // form below.
         let setting_now = (valid & (FATTR_ATIME_NOW | FATTR_MTIME_NOW)) != 0;
-        if setting_now {
+        if setting_now || object_store {
             let permission_bits =
                 if FuseUtils::caller_in_file_group(caller_gid, file_gid, caller_pid) {
                     (mode >> 3) & 0o7
@@ -1592,6 +1610,7 @@ impl fs::FileSystem for CurvineFileSystem {
         }
 
         if Self::is_time_only_setattr(op.arg.valid) {
+            let object_store = self.fs.get_mount(&path, RpcCode::SetAttr).await?.is_some();
             Self::check_utime_setattr_permission(
                 self.conf.check_permission,
                 op.arg.valid,
@@ -1599,6 +1618,7 @@ impl fs::FileSystem for CurvineFileSystem {
                 file_uid,
                 file_gid,
                 cur_status.mode,
+                object_store,
             )?;
         } else {
             Self::check_setattr_permission(
@@ -1857,6 +1877,16 @@ impl fs::FileSystem for CurvineFileSystem {
 
         let keep_cache = if self.conf.direct_io {
             false
+        } else if Self::write_open_defers_status(handle.writer_is_ufs(), action, op.arg.flags) {
+            // A write open defers its object work, so the writer carries a
+            // placeholder status (length 0, not complete). Do not let it replace
+            // the length the inode already knows for an existing file; the
+            // writer's own progress is applied by get_attr while it is open.
+            // `O_CREAT` is not special here: the kernel resolved the name before
+            // OPEN, so a missing file arrives as FUSE_CREATE and this flag only
+            // reaches OPEN on an existing one (`open(f, O_WRONLY|O_CREAT)`,
+            // `dd conv=notrunc`), which must keep its size.
+            true
         } else {
             // Page cache consistency is handled by open flags; explicit inode
             // invalidation can deadlock inside send_inode_out on some older kernels.
@@ -1903,8 +1933,12 @@ impl fs::FileSystem for CurvineFileSystem {
             );
         }
 
-        let (entry_valid, entry_valid_nsec, attr_valid, attr_valid_nsec) =
-            FuseUtils::kernel_cache_timeouts(&self.conf);
+        let (entry_valid, entry_valid_nsec, _, _) = FuseUtils::kernel_cache_timeouts(&self.conf);
+        // A just-created file is reported with length 0, but data may land (and be
+        // committed) before the kernel would ever ask again. Never let the kernel
+        // cache that zero: the next GETATTR is answered from the dcache, which
+        // release() refreshes with the committed length (#2881).
+        let (attr_valid, attr_valid_nsec) = (0, 0);
         // Creating a name bumps the parent's mtime/ctime on the master, but the
         // daemon's metadata cache would otherwise keep serving the old times to
         // the kernel's post-create GETATTR (pjdfstest open/00 33-34).
@@ -2001,11 +2035,20 @@ impl fs::FileSystem for CurvineFileSystem {
             }
         };
 
-        let (handle, mut release_result) = self.state.release_handle(ino, op.arg.fh).await?;
+        let (handle, mut release_result, written) =
+            self.state.release_handle(ino, op.arg.fh).await?;
 
         if handle.has_writer() {
-            self.state
-                .invalid_cache(op.header.nodeid, None, INVAL_REASON_RELEASE);
+            match written {
+                // The writer's committed length is already cached on the inode.
+                Some(_) => {}
+                // No committed length to cache: either this is a native mount,
+                // where the master stays authoritative, or the close did not
+                // complete cleanly. The next stat re-reads the backend.
+                None => self
+                    .state
+                    .invalid_cache(op.header.nodeid, None, INVAL_REASON_RELEASE),
+            }
         }
 
         let log_path = path
@@ -2371,7 +2414,9 @@ impl fs::FileSystem for CurvineFileSystem {
 
         if FuseUtils::s_isreg(op.arg.mode) {
             let create_in = fuse_create_in {
-                flags: OpenFlags::new_create().value(),
+                // mknod(2) must fail on an existing name; FUSE_CREATE without
+                // O_EXCL would open it instead.
+                flags: OpenFlags::new_create().set_exclusive(true).value(),
                 mode: op.arg.mode,
                 umask: op.arg.umask,
                 padding: op.arg.padding,
@@ -2382,7 +2427,7 @@ impl fs::FileSystem for CurvineFileSystem {
                 name: op.name,
             };
             let res = self.create(op).await?;
-            let (_, close_result) = self.state.release_handle(res.0.nodeid, res.1.fh).await?;
+            let (_, close_result, _) = self.state.release_handle(res.0.nodeid, res.1.fh).await?;
             close_result?;
             let out = fuse_entry_out {
                 nodeid: res.0.nodeid,
@@ -2992,6 +3037,53 @@ mod tests {
         );
     }
 
+    /// `open(existing, O_WRONLY|O_CREAT)` must not install the writer's
+    /// placeholder status: the kernel only sends `O_CREAT` to OPEN for a name it
+    /// already resolved (a new one arrives as FUSE_CREATE), and the deferred
+    /// writer has not touched the object yet, so its length 0 and mtime 0 would
+    /// replace the file's real size for the whole attr TTL. Treating `O_CREAT`
+    /// as a reason to write the status back is the regression this pins.
+    #[test]
+    fn a_non_truncating_write_open_keeps_the_cached_status() {
+        use super::CurvineFileSystem;
+        use crate::fs::operator::OpenAction;
+
+        let write_create = (libc::O_WRONLY | libc::O_CREAT) as u32;
+        assert!(CurvineFileSystem::write_open_defers_status(
+            true,
+            OpenAction::WriteOnly,
+            write_create
+        ));
+        assert!(CurvineFileSystem::write_open_defers_status(
+            true,
+            OpenAction::WriteOnly,
+            (libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT) as u32
+        ));
+        assert!(CurvineFileSystem::write_open_defers_status(
+            true,
+            OpenAction::ReadWrite,
+            (libc::O_RDWR | libc::O_CREAT) as u32
+        ));
+
+        // O_TRUNC makes the placeholder length true; a reader and a native
+        // mount have nothing to defer.
+        assert!(!CurvineFileSystem::write_open_defers_status(
+            true,
+            OpenAction::WriteOnly,
+            (libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC) as u32
+        ));
+        assert!(!CurvineFileSystem::write_open_defers_status(
+            true,
+            OpenAction::ReadOnly,
+            libc::O_CREAT as u32
+        ));
+        assert!(!CurvineFileSystem::write_open_defers_status(
+            false,
+            OpenAction::WriteOnly,
+            write_create
+        ));
+    }
+
     #[test]
     fn traversal_ignores_synthetic_root_until_backend_status_is_loaded() {
         use super::CurvineFileSystem;
@@ -3522,8 +3614,38 @@ mod tests {
             0,
             100,
             0o660,
+            false,
         )
         .unwrap();
+    }
+
+    /// An object store cannot keep an mtime, so an explicit time from a caller
+    /// with write access must not fail the syscall: `cp -p`, `rsync -a` and
+    /// `rclone copy` all set the mtime right after writing.
+    #[test]
+    fn utime_setattr_allows_explicit_times_on_object_store_with_write() {
+        super::CurvineFileSystem::check_utime_setattr_permission(
+            true,
+            FATTR_MTIME,
+            &hdr(1000, 100, 0),
+            0,
+            100,
+            0o660,
+            true,
+        )
+        .unwrap();
+
+        let err = super::CurvineFileSystem::check_utime_setattr_permission(
+            true,
+            FATTR_MTIME,
+            &hdr(1000, 100, 0),
+            0,
+            100,
+            0o440,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.errno(), libc::EACCES);
     }
 
     #[test]
@@ -3535,6 +3657,7 @@ mod tests {
             0,
             100,
             0o666,
+            false,
         )
         .unwrap_err();
         assert_eq!(err.errno(), libc::EPERM);
@@ -3549,6 +3672,7 @@ mod tests {
             0,
             100,
             0o555,
+            false,
         )
         .unwrap_err();
         assert_eq!(err.errno(), libc::EACCES);

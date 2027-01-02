@@ -2416,6 +2416,7 @@ dependencies = [
  "curvine-rpc",
  "curvine-runtime",
  "curvine-sys",
+ "curvine-unified-fs",
  "dashmap 5.5.3",
  "futures",
  "fxhash",
