@@ -179,6 +179,26 @@ pub struct S3Conf {
 
 /// Unified OpenDAL configuration for timeout and retry settings
 /// Uses the same default values as S3Conf for consistency
+///
+/// # Flush on a backend that cannot append
+///
+/// Every backend except the local filesystem (`fs`) is treated as unable to
+/// append to a committed object. On such a backend a successful writer
+/// `flush`, which FUSE runs on every `close(2)` and `fsync(2)`, commits the
+/// bytes written so far as the whole object, so other clients can read a
+/// partially written file before the writer completes. The first write after
+/// a flush starts a new upload that sends the committed prefix again before
+/// the new bytes, so each flush followed by more writes uploads the file from
+/// offset 0 again.
+///
+/// The first of these resumes also reads the committed prefix back from the
+/// store into an anonymous spool file in the process temporary directory
+/// (`TMPDIR`, else `/tmp`); later resumes replay the prefix from that file
+/// instead of downloading it again. The spool grows to the size of the file
+/// being written and is released when the writer is dropped. If it cannot be
+/// created or written, for example on `ENOSPC`, the write fails and the writer
+/// stays failed. A file written in full before its first flush never creates
+/// one.
 #[derive(Debug, Clone)]
 pub struct OpendalConf {
     pub retry_times: u32,
@@ -221,8 +241,11 @@ pub struct OpendalConf {
     pub list_idle_timeout: Duration,
     /// Hard upper bound for a UFS operation whose duration grows with the
     /// object size: the server-side `copy` of the rename fallback on backends
-    /// without a native rename (e.g. S3), and the writer `close`, which uploads
-    /// the last part and commits a multipart upload.
+    /// without a native rename (e.g. S3); the writer `close`, which uploads
+    /// the last part and commits a multipart upload, and runs on every flush as
+    /// well as on completion; and the replay of the committed prefix by the
+    /// first write after a flush, including the one-time read of that prefix
+    /// into the spool file (see the type-level docs).
     /// Configured by [`Self::COMMIT_TIMEOUT`].
     pub commit_timeout: Duration,
 }
