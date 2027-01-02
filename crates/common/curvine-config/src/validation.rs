@@ -241,17 +241,19 @@ fn replace_scalar_with_table(doc: &mut toml::Value, path: &str) -> bool {
 /// (not errors) keep forward/backward compatibility across versions — newer
 /// binaries reading older files and vice versa must not fail to start.
 pub fn warn_unknown_keys(raw: &str) {
-    match audit_unknown_keys(raw) {
-        Ok(keys) if !keys.is_empty() => {
-            for key in &keys {
-                eprintln!(
-                    "[WARN] unrecognized config key '{}' — possible typo or a \
-                     deprecated/renamed setting; verify it is still valid",
-                    key
-                );
-            }
+    warn_unknown_keys_if(raw, |_| true);
+}
+
+/// Report only paths that have not already been handled by a section-specific audit.
+pub fn warn_unknown_keys_if(raw: &str, should_warn: impl Fn(&str) -> bool) {
+    if let Ok(keys) = audit_unknown_keys(raw) {
+        for key in keys.iter().filter(|key| should_warn(key)) {
+            eprintln!(
+                "[WARN] unrecognized config key '{}' — possible typo or a \
+                 deprecated/renamed setting; verify it is still valid",
+                key
+            );
         }
-        _ => {}
     }
 }
 

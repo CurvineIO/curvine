@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::cli::ValidateConfigArgs;
-use curvine_config::{pipeline, ClusterConf, FuseConf};
+use curvine_config::{pipeline, validation, ClusterConf, FuseConf};
 use curvine_core_error::{err_box, CommonResult};
 
 /// Validates configuration by loading and initializing cluster settings without mounting.
@@ -40,7 +40,11 @@ pub fn run_validate_config(args: ValidateConfigArgs) -> CommonResult<()> {
         }
         eprintln!("Warning: unrecognized [fuse] config keys: {}", keys);
     }
-    let conf = args.runtime.apply_to(ClusterConf::from_toml(&raw)?)?;
+    // The FUSE audit above also covers keys the scalar audit cannot see.
+    validation::warn_unknown_keys_if(&raw, |key| !key.starts_with("fuse."));
+    let conf = args
+        .runtime
+        .apply_to(ClusterConf::from_audited_toml(&raw)?)?;
 
     // (a) state_dir must be a writable directory (create if missing).
     conf.fuse.validate_state_dir()?;

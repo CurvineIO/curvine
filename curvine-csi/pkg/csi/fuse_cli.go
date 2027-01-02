@@ -149,6 +149,11 @@ func BuildFuseExecArgs(in FuseExecArgsInput) []string {
 	if in.Subcommand != "" {
 		args = append(args, in.Subcommand)
 	}
+	if in.Subcommand == "validate-config" {
+		// The shared TOML can be newer than this node during a rolling upgrade.
+		// Match mount's handling of unknown keys. CLI flags are still validated.
+		args = append(args, "--allow-unknown")
+	}
 	if in.ConfPath != "" {
 		args = append(args, "--conf", in.ConfPath)
 	}

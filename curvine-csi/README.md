@@ -223,6 +223,8 @@ What to edit before you apply, if your cluster differs:
 
 Volumes are configured through StorageClass `parameters` for dynamic provisioning and PersistentVolume `volumeAttributes` for static provisioning. The driver handles `master-addrs`, `fs-path` and `path-type` itself, a static PV also takes `curvine-path`, and both reject `mnt-path`. Any other key is passed to `curvine-fuse` as `--key value`, for example FUSE flags such as `io-threads` or client overrides such as `client.block-size`. The comments at the top of [`examples/storage-class.yaml`](examples/storage-class.yaml) and [`examples/pv-curvine.yaml`](examples/pv-curvine.yaml) explain the rules, and the [CSI driver guide](https://curvineio.github.io/docs/User-Manuals/K8S-CSI-Driver/) covers the rest.
 
+The CSI driver runs `curvine-fuse validate-config --allow-unknown` before provisioning or staging a volume. During rolling upgrades, a shared cluster TOML can contain `[fuse]` keys that older nodes do not recognize. These keys do not block provisioning. Invalid values for known keys and unsupported CLI flags still fail validation. If you override `FUSE_BINARY_PATH`, install a binary that supports `--allow-unknown` before upgrading the driver.
+
 ## Known limitations
 
 - **No volume expansion.** `ControllerExpandVolume` in [`pkg/csi/controller.go`](pkg/csi/controller.go) and `NodeExpandVolume` in both node services return `Unimplemented`, and `deploy/` has no `csi-resizer` sidecar, so a PVC cannot be resized. [`examples/storage-class.yaml`](examples/storage-class.yaml) sets `allowVolumeExpansion: false` for this reason.
