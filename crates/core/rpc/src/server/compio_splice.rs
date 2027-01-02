@@ -525,21 +525,40 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_ends_early_fails_the_splice() {
+    fn a_file_that_ends_early_fails_the_read() {
         let Some(runtime) = ring_runtime() else {
             return;
         };
         let path = temp_file(b"0123456789");
-        let (pool, reads) = (pool(1), reads(1024));
-        let io = connection(&reads, &pool, &path);
+        for two_pages in [false, true] {
+            let (pool, reads) = (pool(1), reads(1024));
+            let io = connection(&reads, &pool, &path);
+            if two_pages {
+                // The size of a new pipe once its user holds too much pipe memory.
+                let lease = pool.acquire(1).unwrap().unwrap();
+                let (writer, size) = (lease.pipe().write.as_raw_fd(), 2 * page_size());
+                // SAFETY: `writer` is an open pipe.
+                let got = unsafe { libc::fcntl(writer, libc::F_SETPIPE_SZ, size as i32) };
+                assert_eq!(got as usize, size);
+            }
 
-        runtime.block_on(async {
-            let Err(error) = io.splice_local_file(&response(), 4, 7).await else {
-                panic!("spliced past the end of the file");
-            };
-            assert!(error.to_string().contains("ends before"), "{error}");
-            assert!(pool.idle.borrow().is_empty());
-        });
+            runtime.block_on(async {
+                match io.splice_local_file(&response(), 4, 7).await {
+                    Err(error) => {
+                        assert!(!two_pages);
+                        assert!(error.to_string().contains("ends before"), "{error}");
+                    }
+                    // The prefix and the bytes there are fill two pages, so the
+                    // pipe is full before the end of the file shows.
+                    Ok(None) => {
+                        let error = io.read_local_file(4, 7, 7).await.unwrap_err();
+                        assert!(error.to_string().contains("failed to fill"), "{error}");
+                    }
+                    Ok(Some(_)) => panic!("spliced past the end of the file"),
+                }
+                assert!(pool.idle.borrow().is_empty());
+            });
+        }
         std::fs::remove_file(path).unwrap();
     }
 
