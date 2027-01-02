@@ -18,6 +18,7 @@ use crate::state::StorageType;
 use crate::{ClusterConf, CompatibilityConf};
 use curvine_core_error::{err_box, CommonResult};
 use curvine_io::SpdkConf;
+use curvine_rpc::{CompioConf, NetworkBackend};
 use curvine_runtime::common::{ByteUnit, DurationUnit, FileUtils, LogConf, Utils};
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Default, Deserialize, PartialEq)]
@@ -192,6 +193,11 @@ pub struct WorkerConf {
 
     pub enable_splice: bool,
     pub enable_send_file: bool,
+
+    /// Network transport of the Worker data plane: `tokio` (default) or `compio`.
+    pub network_backend: NetworkBackend,
+    /// Compio transport settings, the `[worker.compio]` section.
+    pub compio: CompioConf,
 
     /// Write block data checksums (#1921). Off by default.
     ///
@@ -435,6 +441,8 @@ impl Default for WorkerConf {
 
             enable_splice: false,
             enable_send_file: true,
+            network_backend: NetworkBackend::Tokio,
+            compio: CompioConf::default(),
             block_checksum: false,
             block_checksum_verify: false,
             block_checksum_allow_missing: true,

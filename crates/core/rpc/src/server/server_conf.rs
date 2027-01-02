@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::server::{CompioConf, NetworkBackend};
+use curvine_io::IOResult;
 use curvine_net::net::{InetAddr, NetUtils};
 use curvine_runtime::runtime::Runtime;
 use curvine_sys::pipe::PipePool;
@@ -48,6 +50,11 @@ pub struct ServerConf {
     pub pipe_pool_idle_time: usize,
 
     pub enable_send_file: bool,
+
+    /// Network transport that serves this server's connections.
+    pub network_backend: NetworkBackend,
+    /// Settings of the Compio transport.
+    pub compio: CompioConf,
 }
 
 impl ServerConf {
@@ -74,7 +81,29 @@ impl ServerConf {
             pipe_pool_idle_time: 0,
 
             enable_send_file: true,
+
+            network_backend: NetworkBackend::Tokio,
+            compio: CompioConf::default(),
         }
+    }
+
+    /// Rejects a configuration the server cannot run, before any socket is opened.
+    pub fn validate(&self) -> IOResult<()> {
+        self.network_backend.validate()?;
+        match self.network_backend {
+            NetworkBackend::Tokio => Ok(()),
+            NetworkBackend::Compio => self.validate_compio(),
+        }
+    }
+
+    fn validate_compio(&self) -> IOResult<()> {
+        // Compio bounds every receive with this timeout; zero would disable the bound.
+        if self.timeout_ms == 0 {
+            return err_box!(
+                "timeout_ms (worker.io_timeout) must be greater than zero for the compio backend"
+            );
+        }
+        self.compio.validate()
     }
 
     pub fn with_port(port: u16) -> Self {
@@ -109,5 +138,55 @@ impl Default for ServerConf {
         let hostname = NetUtils::local_hostname();
         let port = NetUtils::get_available_port();
         Self::with_hostname(hostname, port)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ServerConf;
+    use crate::server::{CompioConf, NetworkBackend};
+
+    fn conf() -> ServerConf {
+        ServerConf::with_hostname("localhost", 0)
+    }
+
+    #[test]
+    fn default_backend_is_tokio_and_valid() {
+        let conf = conf();
+        assert_eq!(conf.network_backend, NetworkBackend::Tokio);
+        assert_eq!(conf.compio, CompioConf::default());
+        conf.validate().unwrap();
+        conf.validate_compio().unwrap();
+    }
+
+    #[test]
+    fn tokio_ignores_compio_settings() {
+        let mut conf = conf();
+        conf.compio.shards = 0;
+        conf.compio.ring_capacity = 0;
+        conf.validate().unwrap();
+    }
+
+    #[test]
+    fn unavailable_backend_is_rejected() {
+        let mut conf = conf();
+        conf.network_backend = NetworkBackend::Compio;
+        assert_eq!(conf.validate().is_ok(), NetworkBackend::Compio.compiled());
+    }
+
+    #[test]
+    fn compio_requires_a_receive_timeout() {
+        let mut conf = conf();
+        conf.timeout_ms = 0;
+        let error = conf.validate_compio().unwrap_err().to_string();
+        assert!(error.contains("worker.io_timeout"), "{error}");
+    }
+
+    #[test]
+    fn compio_validation_includes_its_settings() {
+        let mut conf = conf();
+        conf.compio.ring_capacity = 0;
+        let error = conf.validate_compio().unwrap_err().to_string();
+        assert!(error.contains("compio.ring_capacity"), "{error}");
     }
 }

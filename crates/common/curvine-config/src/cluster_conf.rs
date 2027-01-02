@@ -308,7 +308,22 @@ impl ClusterConf {
         conf.pipe_pool_idle_time = self.worker.pipe_pool_idle_time;
 
         conf.enable_send_file = self.worker.enable_send_file;
+
+        conf.network_backend = self.worker.network_backend;
+        conf.compio = self.worker.compio.clone();
         conf
+    }
+
+    /// Rejects Worker network settings the RPC server cannot run.
+    ///
+    /// Called at Worker startup rather than at load, so other roles can still
+    /// read a cluster file whose `[worker]` section selects a transport that
+    /// only the Worker binary needs.
+    pub fn validate_worker_network(&self) -> CommonResult<()> {
+        match self.worker_server_conf().validate() {
+            Ok(()) => Ok(()),
+            Err(e) => err_box!("invalid [worker] network settings: {}", e),
+        }
     }
 
     pub fn worker_web_conf(&self) -> ServerConf {
@@ -515,8 +530,88 @@ impl Default for S3GatewayConf {
 #[cfg(test)]
 mod tests {
     use super::ClusterConf;
+    use crate::validation::{audit_unknown_keys, ConfValidate};
     use crate::{RaftPeer, TransferMode};
+    use curvine_rpc::{CompioConf, NetworkBackend};
     use curvine_runtime::common::Utils;
+
+    #[test]
+    fn worker_network_settings_round_trip_and_reach_worker_server() {
+        let mut conf = ClusterConf::default();
+        conf.worker.network_backend = NetworkBackend::Compio;
+        conf.worker.compio = CompioConf {
+            cpus: vec![2, 4],
+            shards: 9,
+            command_capacity: 128,
+            ring_capacity: 512,
+            event_interval: 16,
+            max_connections_per_shard: 64,
+            max_frame_size: 8 * 1024 * 1024,
+        };
+
+        let encoded = toml::to_string(&conf).unwrap();
+        assert!(encoded.contains("network_backend = \"compio\""));
+        assert!(encoded.contains("[worker.compio]"));
+        let decoded: ClusterConf = toml::from_str(&encoded).unwrap();
+        let server = decoded.worker_server_conf();
+        assert_eq!(server.network_backend, NetworkBackend::Compio);
+        assert_eq!(server.compio, conf.worker.compio);
+    }
+
+    #[test]
+    fn partial_compio_section_keeps_other_defaults_and_typos_are_reported() {
+        let raw = "[worker.compio]\nshards = 4\nshard = 4\n";
+        let conf: ClusterConf = toml::from_str(raw).unwrap();
+        assert_eq!(
+            conf.worker.compio,
+            CompioConf {
+                shards: 4,
+                ..CompioConf::default()
+            }
+        );
+        assert_eq!(
+            audit_unknown_keys(raw).unwrap(),
+            vec!["worker.compio.shard".to_string()]
+        );
+    }
+
+    #[test]
+    fn worker_network_defaults_to_tokio_and_validates() {
+        let conf = ClusterConf::default();
+        assert_eq!(conf.worker.network_backend, NetworkBackend::Tokio);
+        assert_eq!(
+            conf.worker_server_conf().network_backend,
+            NetworkBackend::Tokio
+        );
+        conf.validate_worker_network().unwrap();
+
+        let absent: ClusterConf = toml::from_str("[worker]\nweight = 1\n").unwrap();
+        assert_eq!(absent.worker.network_backend, NetworkBackend::Tokio);
+    }
+
+    #[test]
+    fn unavailable_worker_backend_is_rejected_only_by_worker_validation() {
+        let mut conf: ClusterConf =
+            toml::from_str("[worker]\nnetwork_backend = \"compio\"\n").unwrap();
+        assert_eq!(conf.worker.network_backend, NetworkBackend::Compio);
+        // Loading stays role-neutral: a client or Master reading this file is unaffected.
+        conf.validate().unwrap();
+
+        let result = conf.validate_worker_network();
+        assert_eq!(result.is_ok(), NetworkBackend::Compio.compiled());
+        if let Err(e) = result {
+            let message = e.to_string();
+            assert!(message.contains("[worker]"), "{message}");
+            assert!(message.contains("compio"), "{message}");
+        }
+    }
+
+    #[test]
+    fn unknown_worker_backend_fails_to_parse() {
+        assert!(
+            toml::from_str::<ClusterConf>("[worker]\nnetwork_backend = \"reactor\"\n").is_err()
+        );
+    }
 
     // Components that can share a host must not default to the same web port;
     // the S3 gateway and FUSE both used 9003 before (#2876).
