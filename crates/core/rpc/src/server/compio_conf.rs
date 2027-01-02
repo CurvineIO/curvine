@@ -50,8 +50,9 @@ pub struct CompioConf {
     pub event_interval: usize,
     /// Open connections one shard accepts, at most 65535. The server closes a
     /// connection when every shard is full, so `shards` times this is a limit on
-    /// the whole server, 1024 with the defaults. The Tokio backend has no such
-    /// limit.
+    /// the connections served by shards, 1024 with the defaults. Connections that
+    /// have not sent a request yet, and those served on Tokio, are not counted.
+    /// The Tokio backend has no such limit.
     pub max_connections_per_shard: usize,
     /// Largest RPC frame a shard accepts or sends, in bytes, at least 1024.
     pub max_frame_size: usize,

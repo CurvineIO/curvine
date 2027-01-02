@@ -166,6 +166,7 @@ where
     S: TransferStore,
 {
     type Error = FsError;
+    type CompioState = ();
 
     fn handle(&self, msg: &Message) -> FsResult<Message> {
         match RpcCode::from(msg.code()) {

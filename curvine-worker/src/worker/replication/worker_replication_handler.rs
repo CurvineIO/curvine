@@ -68,6 +68,7 @@ impl WorkerReplicationHandler {
 
 impl MessageHandler for WorkerReplicationHandler {
     type Error = FsError;
+    type CompioState = ();
 
     fn handle(&self, msg: &Message) -> FsResult<Message> {
         let code = RpcCode::from(msg.code());

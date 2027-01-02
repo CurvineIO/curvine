@@ -14,6 +14,8 @@
 
 use crate::handler::{HandlerService, MessageHandler, RpcFrame};
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
+use crate::server::compio_route::first_protocol;
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
 use crate::server::compio_server;
 #[cfg(all(feature = "compio-net", target_os = "linux"))]
 use crate::server::compio_shard::{CompioShards, ShardsStopped, STOP_LIMIT};
@@ -32,9 +34,13 @@ use log::*;
 use socket2::SockRef;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+use std::time::Duration;
 use std::{env, thread};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
+#[cfg(all(feature = "compio-net", target_os = "linux"))]
+use tokio::task::JoinSet;
 
 pub struct RpcServer<S> {
     rt: Arc<Runtime>,
@@ -231,27 +237,31 @@ where
 
         loop {
             let (stream, client_addr) = Self::accept(&listener, &bind_addr).await?;
-            let frame = RpcFrame::with_server(stream, &self.conf);
-            let bind_addr = self.bind_addr().clone();
-            if self.service.is_stream() {
-                let mut handler =
-                    self.service
-                        .get_stream_handler(self.rt.clone(), frame, &self.conf);
-                self.rt.spawn(async move {
-                    if let Err(e) = handler.run().await {
-                        error!("Connection[{} -> {}]: {}", bind_addr, client_addr, e);
-                    }
-                });
-            } else {
-                let handler = self
-                    .service
-                    .get_buffer_handler(self.rt.clone(), frame, &self.conf);
-                self.rt.spawn(async move {
-                    if let Err(e) = handler.run().await {
-                        error!("Connection[{} -> {}]: {}", bind_addr, client_addr, e);
-                    }
-                });
-            }
+            self.serve_on_tokio(stream, client_addr);
+        }
+    }
+
+    fn serve_on_tokio(&self, stream: TcpStream, client_addr: SocketAddr) {
+        let frame = RpcFrame::with_server(stream, &self.conf);
+        let bind_addr = self.bind_addr().clone();
+        if self.service.is_stream() {
+            let mut handler = self
+                .service
+                .get_stream_handler(self.rt.clone(), frame, &self.conf);
+            self.rt.spawn(async move {
+                if let Err(e) = handler.run().await {
+                    error!("Connection[{} -> {}]: {}", bind_addr, client_addr, e);
+                }
+            });
+        } else {
+            let handler = self
+                .service
+                .get_buffer_handler(self.rt.clone(), frame, &self.conf);
+            self.rt.spawn(async move {
+                if let Err(e) = handler.run().await {
+                    error!("Connection[{} -> {}]: {}", bind_addr, client_addr, e);
+                }
+            });
         }
     }
 
@@ -300,31 +310,66 @@ where
     ) -> CommonResult<()> {
         self.monitor.advance_running();
 
+        let timeout = Duration::from_millis(self.conf.timeout_ms);
+        let close_idle = self.conf.close_idle;
+        // Connections that have not said yet what they are for.
+        let mut undecided = JoinSet::new();
         loop {
-            let (stream, client) = Self::accept(&listener, bind_addr).await?;
-            let conn_state = self.service.has_conn_state().then(|| {
-                let local = stream
-                    .local_addr()
-                    .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
-                ConnState::new(client.into(), local.into())
-            });
-            let connection = compio_server::Connection {
-                handler: self.service.get_message_handler(conn_state),
-                client,
-            };
-            let stream = match stream.into_std() {
-                Ok(stream) => stream,
-                Err(e) => {
-                    error!("Connection[{} -> {}]: {}", bind_addr, client, e);
-                    continue;
+            tokio::select! {
+                accepted = Self::accept(&listener, bind_addr) => {
+                    let (stream, client) = accepted?;
+                    undecided.spawn(async move {
+                        let first = first_protocol(&stream, timeout, close_idle).await;
+                        (stream, client, first)
+                    });
                 }
-            };
-            if let Err(rejected) = shards.try_attach(stream, connection) {
-                warn!(
-                    "Connection[{} -> {}] refused: {}",
-                    bind_addr, client, rejected.error
-                );
+                Some(decided) = undecided.join_next() => {
+                    let Ok((stream, client, first)) = decided else {
+                        continue;
+                    };
+                    match first {
+                        Ok(Some(first)) if self.service.compio_accepts(&first) => {
+                            self.serve_on_shard(&shards, stream, client, bind_addr)
+                        }
+                        Ok(Some(_)) => self.serve_on_tokio(stream, client),
+                        Ok(None) => {}
+                        Err(e) => error!("Connection[{} -> {}]: {}", bind_addr, client, e),
+                    }
+                }
             }
+        }
+    }
+
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    fn serve_on_shard(
+        &self,
+        shards: &CompioShards<compio_server::Connection<S::Item>>,
+        stream: TcpStream,
+        client: SocketAddr,
+        bind_addr: &str,
+    ) {
+        let conn_state = self.service.has_conn_state().then(|| {
+            let local = stream
+                .local_addr()
+                .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
+            ConnState::new(client.into(), local.into())
+        });
+        let connection = compio_server::Connection {
+            handler: self.service.get_message_handler(conn_state),
+            client,
+        };
+        let stream = match stream.into_std() {
+            Ok(stream) => stream,
+            Err(e) => {
+                error!("Connection[{} -> {}]: {}", bind_addr, client, e);
+                return;
+            }
+        };
+        if let Err(rejected) = shards.try_attach(stream, connection) {
+            warn!(
+                "Connection[{} -> {}] refused: {}",
+                bind_addr, client, rejected.error
+            );
         }
     }
 
@@ -421,6 +466,7 @@ mod shutdown_tests {
 
     impl MessageHandler for Echo {
         type Error = CommonErrorExt;
+        type CompioState = ();
 
         fn handle(&self, message: &Message) -> CommonResultExt<Message> {
             Ok(message.success())

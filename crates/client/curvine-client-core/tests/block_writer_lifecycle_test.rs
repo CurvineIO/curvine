@@ -111,6 +111,7 @@ struct WriteHandler {
 
 impl MessageHandler for WriteHandler {
     type Error = curvine_core_error::CommonErrorExt;
+    type CompioState = ();
 
     // A matched terminal request runs asynchronously so the fixture can
     // withhold or reject its reply; everything else stays synchronous.

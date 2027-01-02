@@ -32,6 +32,7 @@ pub struct SimpleHandler {
 
 impl MessageHandler for SimpleHandler {
     type Error = CommonErrorExt;
+    type CompioState = ();
 
     fn handle(&self, msg: &Message) -> CommonResultExt<Message> {
         let id = msg.req_id();

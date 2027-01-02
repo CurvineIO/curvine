@@ -63,6 +63,7 @@ impl MasterReplicationHandler {
 
 impl MessageHandler for MasterReplicationHandler {
     type Error = FsError;
+    type CompioState = ();
 
     fn handle(&self, msg: &Message) -> FsResult<Message> {
         let code = RpcCode::from(msg.code());
