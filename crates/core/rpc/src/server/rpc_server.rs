@@ -20,10 +20,18 @@ use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use curvine_runtime::sync::StateCtl;
 use log::*;
 use socket2::SockRef;
+use std::io;
 use std::sync::{Arc, Mutex};
 use std::{env, thread};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
+
+fn configure_accepted_socket(stream: &TcpStream) -> io::Result<()> {
+    let sock_ref = SockRef::from(stream);
+    sock_ref.set_keepalive(true)?;
+    sock_ref.set_tcp_nodelay(true)?;
+    Ok(())
+}
 
 pub struct RpcServer<S> {
     rt: Arc<Runtime>,
@@ -171,7 +179,19 @@ where
             self.rt.worker_threads()
         );
         self.monitor.advance_running();
+        self.serve_listener(listener, &bind_addr, configure_accepted_socket)
+            .await
+    }
 
+    async fn serve_listener<F>(
+        &self,
+        listener: TcpListener,
+        bind_addr: &str,
+        mut configure_socket: F,
+    ) -> CommonResult<()>
+    where
+        F: FnMut(&TcpStream) -> io::Result<()>,
+    {
         loop {
             let (stream, client_addr) = match listener.accept().await {
                 Ok(conn) => conn,
@@ -187,10 +207,16 @@ where
                 }
             };
 
-            // Set the tcp parameter through socket2.
-            let sock_ref = SockRef::from(&stream);
-            sock_ref.set_keepalive(true)?;
-            sock_ref.set_tcp_nodelay(true)?;
+            // A peer that resets the connection between TCP handshake and
+            // setsockopt returns EINVAL/ECONNRESET on that socket alone; drop
+            // the dead connection instead of terminating the accept loop.
+            if let Err(e) = configure_socket(&stream) {
+                warn!(
+                    "failed to configure accepted socket {} on {}: {}",
+                    client_addr, bind_addr, e
+                );
+                continue;
+            }
 
             let frame = RpcFrame::with_server(stream, &self.conf);
             let bind_addr = self.bind_addr().clone();
@@ -347,5 +373,66 @@ mod shutdown_tests {
         let task = rt.spawn(async move { server.do_shutdown_hook().await });
         rt.block_on(task).unwrap();
         assert_eq!(*order.lock().unwrap(), [2, 1]);
+    }
+
+    #[test]
+    fn accept_loop_survives_per_connection_socket_option_error() {
+        use crate::client::{ClientConf, RpcClient};
+        use crate::message::{Builder, RequestStatus};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let rt = Arc::new(Runtime::new("rpc-accept-test", 2, 2));
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let addr = InetAddr::new("127.0.0.1", port);
+            let server = Arc::new(RpcServer::with_rt(
+                rt.clone(),
+                ServerConf::with_hostname("127.0.0.1", port),
+                Echo,
+            ));
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let attempts_clone = attempts.clone();
+
+            let srv = server.clone();
+            let bind_str = format!("127.0.0.1:{port}");
+            let handle = rt.spawn(async move {
+                srv.serve_listener(listener, &bind_str, move |stream| {
+                    if attempts_clone.fetch_add(1, Ordering::SeqCst) == 0 {
+                        // Simulate peer RST causing setsockopt failure on the first socket.
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "simulated peer RST on setsockopt",
+                        ));
+                    }
+                    configure_accepted_socket(stream)
+                })
+                .await
+            });
+
+            // Connection 1 triggers the simulated socket configuration error.
+            let _dead = TcpStream::connect(format!("127.0.0.1:{port}"))
+                .await
+                .unwrap();
+
+            // Connection 2 must still be accepted and served normally.
+            let conf = ClientConf::default();
+            let client = RpcClient::new(true, rt.clone(), &addr, &conf)
+                .await
+                .expect("server must keep accepting after single-socket setsockopt error");
+            let req = Builder::new_rpc(1i8)
+                .request(RequestStatus::Complete)
+                .build();
+            let req_id = req.req_id();
+            let resp = client
+                .timeout_rpc(Duration::from_secs(5), req)
+                .await
+                .expect("subsequent RPC must succeed");
+            assert_eq!(resp.req_id(), req_id);
+            assert!(attempts.load(Ordering::SeqCst) >= 2);
+
+            handle.abort();
+            drop(client);
+        });
     }
 }
