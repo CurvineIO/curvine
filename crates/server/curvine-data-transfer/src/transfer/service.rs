@@ -874,7 +874,10 @@ where
         let mut jobs = self.store.list_transfers(filter)?;
         let next_page_token = if jobs.len() > page_size {
             jobs.truncate(page_size);
-            Some((offset + page_size).to_string())
+            offset
+                .checked_add(page_size)
+                .filter(|next| i64::try_from(*next).is_ok())
+                .map(|next| next.to_string())
         } else {
             None
         };
@@ -912,7 +915,10 @@ where
         let mut summaries = self.store.list_tenant_summaries(page_size + 1, offset)?;
         let next_page_token = if summaries.len() > page_size {
             summaries.truncate(page_size);
-            Some((offset + page_size).to_string())
+            offset
+                .checked_add(page_size)
+                .filter(|next| i64::try_from(*next).is_ok())
+                .map(|next| next.to_string())
         } else {
             None
         };
@@ -1751,10 +1757,19 @@ fn task_state_code(state: TransferTaskState) -> i32 {
 }
 
 fn parse_page_token(page_token: Option<String>) -> FsResult<usize> {
-    match page_token.filter(|token| !token.is_empty()) {
-        Some(token) => token.parse::<usize>().map_err(|_| {
-            FsError::common("Invalid transfer page token; use a non-negative integer")
-        }),
+    match page_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
+        Some(token) => {
+            let offset = token.parse::<i64>().map_err(|_| {
+                FsError::invalid_argument("Invalid transfer page token; use a non-negative integer")
+            })?;
+            usize::try_from(offset).map_err(|_| {
+                FsError::invalid_argument("Invalid transfer page token; use a non-negative integer")
+            })
+        }
         None => Ok(0),
     }
 }

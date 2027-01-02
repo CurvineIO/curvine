@@ -742,6 +742,66 @@ mod sqlite {
     }
 
     #[test]
+    fn sqlite_rejects_out_of_range_offsets_and_page_tokens() {
+        use crate::transfer::TransferService;
+        use curvine_proto::{ListTransferTenantsRequest, ListTransfersRequest};
+        use std::sync::Arc;
+
+        let store = Arc::new(SqliteTransferStore::open(":memory:").unwrap());
+        let mut job1 = job(TransferKind::Load);
+        job1.job_id = "job-a".into();
+        job1.client_request_id = "req-a".into();
+        job1.tenant = "tenant-a".into();
+        let mut job2 = job(TransferKind::Load);
+        job2.job_id = "job-b".into();
+        job2.client_request_id = "req-b".into();
+        job2.tenant = "tenant-b".into();
+        store.create_or_get_by_request_id(job1.clone()).unwrap();
+        store.create_or_get_by_request_id(job2).unwrap();
+        let t1 = task(&job1);
+        store.insert_tasks(vec![t1]).unwrap();
+
+        let bad_offset = (i64::MAX as usize) + 1;
+        assert!(store
+            .list_transfers(TransferListFilter {
+                limit: 10,
+                offset: bad_offset,
+                ..Default::default()
+            })
+            .is_err());
+        assert!(store.list_tenant_summaries(10, bad_offset).is_err());
+        assert!(store
+            .list_task_page(&job1.job_id, job1.run_id, bad_offset, 10)
+            .is_err());
+
+        let service = TransferService::new(store);
+        for token in [bad_offset.to_string(), usize::MAX.to_string()] {
+            let err = service
+                .list_transfers(ListTransfersRequest {
+                    page_size: Some(1),
+                    page_token: Some(token.clone()),
+                    ..Default::default()
+                })
+                .unwrap_err();
+            assert!(
+                matches!(err, curvine_error::FsError::InvalidArgument(_)),
+                "{token}: {err}"
+            );
+
+            let err = service
+                .list_tenant_summaries(ListTransferTenantsRequest {
+                    page_size: Some(1),
+                    page_token: Some(token.clone()),
+                })
+                .unwrap_err();
+            assert!(
+                matches!(err, curvine_error::FsError::InvalidArgument(_)),
+                "{token}: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn sqlite_spec_and_result_roundtrip_after_reopen() {
         let db = TestDb::new();
         let (job, task) = records_with_spec();
