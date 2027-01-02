@@ -172,12 +172,18 @@ impl StateListener {
             return Ok(());
         }
         loop {
-            let cur = self.next_state().await?;
-            if cur == target {
-                return Ok(());
-            }
-            if self.ctl.value() == target {
-                return Ok(());
+            match self.next_state().await {
+                Ok(cur) => {
+                    if cur == target || self.ctl.value() == target {
+                        return Ok(());
+                    }
+                }
+                Err(e) => {
+                    if self.ctl.value() == target {
+                        return Ok(());
+                    }
+                    return Err(e);
+                }
             }
         }
     }
@@ -189,12 +195,18 @@ impl StateListener {
             return Ok(());
         }
         loop {
-            let cur = self.next_state().await?;
-            if cur >= target {
-                return Ok(());
-            }
-            if self.ctl.value() >= target {
-                return Ok(());
+            match self.next_state().await {
+                Ok(cur) => {
+                    if cur >= target || self.ctl.value() >= target {
+                        return Ok(());
+                    }
+                }
+                Err(e) => {
+                    if self.ctl.value() >= target {
+                        return Ok(());
+                    }
+                    return Err(e);
+                }
             }
         }
     }
@@ -221,6 +233,29 @@ mod tests {
         rt.block_on(async move {
             listener.wait_progress(2).await.unwrap();
             println!("server is shutdown");
+        });
+    }
+
+    #[test]
+    fn wait_state_and_progress_succeed_when_sender_drops_at_target_state() {
+        let monitor = StateMonitor::new(0);
+        let mut listener = monitor.new_listener();
+        let mut listener2 = monitor.new_listener();
+        let rt = AsyncRuntime::single();
+
+        rt.block_on(async {
+            // Spawn tasks that enter next_state() before the state advances without
+            // broadcast and the sender drops, exercising the Closed-after-ctl path.
+            let h1 = tokio::spawn(async move { listener.wait_state(3).await });
+            let h2 = tokio::spawn(async move { listener2.wait_progress(2).await });
+            tokio::task::yield_now().await;
+
+            monitor.advance_state(2, false);
+            monitor.advance_state(3, false);
+            drop(monitor);
+
+            h1.await.unwrap().unwrap();
+            h2.await.unwrap().unwrap();
         });
     }
 }
