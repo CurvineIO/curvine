@@ -46,7 +46,7 @@ pub struct CompioConnectionIo {
     file: RefCell<Option<CompioLocalFile>>,
     reads: Rc<ReadAdmission>,
     /// Byte budget of the read buffers in the response being built.
-    held: RefCell<Option<OwnedSemaphorePermit>>,
+    held: RefCell<Vec<HeldBytes>>,
     read_time: Cell<Duration>,
     metrics: Option<ShardMetrics>,
 }
@@ -56,7 +56,7 @@ impl CompioConnectionIo {
         Self {
             file: RefCell::new(None),
             reads,
-            held: RefCell::new(None),
+            held: RefCell::default(),
             read_time: Cell::new(Duration::ZERO),
             metrics: None,
         }
@@ -103,6 +103,7 @@ impl CompioConnectionIo {
         let metrics = self.metrics.as_ref();
         let waiting = StageTimer::start(metrics.map(|metrics| &metrics.admission));
         let bytes = self.reads.bytes(len.max(response_len)).await?;
+        let bytes = HeldBytes::new(bytes, metrics.map(|metrics| &metrics.read_bytes));
         // Before the bytes are stored, so a read given up here returns them.
         let _operation = match len {
             0 => None,
@@ -110,16 +111,7 @@ impl CompioConnectionIo {
         };
         drop(waiting);
 
-        if let Some(metrics) = metrics {
-            metrics.read_bytes.add(bytes.num_permits() as i64);
-        }
-        let mut held = self.held.take();
-        match &mut held {
-            Some(held) => held.merge(bytes),
-            None => held = Some(bytes),
-        }
-        self.held.replace(held);
-
+        self.held.borrow_mut().push(bytes);
         if len == 0 {
             // The caller has the bytes already, or pads the whole response.
             self.read_time.set(Duration::ZERO);
@@ -141,24 +133,43 @@ impl CompioConnectionIo {
 
     /// Whether the response being sent keeps other reads of the shard waiting.
     pub(super) fn holds_up_reads(&self) -> bool {
-        self.held.borrow().is_some() && self.reads.is_waited_for()
+        !self.held.borrow().is_empty() && self.reads.is_waited_for()
     }
 
     /// Return the byte budget, once the response is sent or given up.
     pub(super) fn release_reads(&self) {
-        if let Some(held) = self.held.take() {
-            if let Some(metrics) = &self.metrics {
-                metrics.read_bytes.sub(held.num_permits() as i64);
-            }
-        }
+        self.held.borrow_mut().clear();
     }
 }
 
 impl Drop for CompioConnectionIo {
     fn drop(&mut self) {
-        self.release_reads();
         if let Some(metrics) = &self.metrics {
             metrics.connections.dec();
+        }
+    }
+}
+
+/// Part of the shard's byte budget, counted in a gauge for as long as it is held.
+struct HeldBytes {
+    permit: OwnedSemaphorePermit,
+    gauge: Option<Gauge>,
+}
+
+impl HeldBytes {
+    fn new(permit: OwnedSemaphorePermit, gauge: Option<&Gauge>) -> Self {
+        if let Some(gauge) = gauge {
+            gauge.add(permit.num_permits() as i64);
+        }
+        let gauge = gauge.cloned();
+        Self { permit, gauge }
+    }
+}
+
+impl Drop for HeldBytes {
+    fn drop(&mut self) {
+        if let Some(gauge) = &self.gauge {
+            gauge.sub(self.permit.num_permits() as i64);
         }
     }
 }
@@ -184,6 +195,7 @@ mod tests {
     use super::CompioConnectionIo;
     use crate::server::compio_admission::ReadAdmission;
     use crate::server::compio_test_util::{ring_runtime, temp_file};
+    use crate::server::io_metrics::ShardMetrics;
     use std::fs::File;
     use std::rc::Rc;
     use std::time::{Duration, Instant};
@@ -210,6 +222,40 @@ mod tests {
 
         std::fs::remove_file(first).unwrap();
         std::fs::remove_file(second).unwrap();
+    }
+
+    #[test]
+    fn a_read_waiting_for_an_operation_is_counted_in_the_read_bytes() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let path = temp_file(b"first");
+        let reads = Rc::new(ReadAdmission::new(1, 1024));
+        // A shard index that no other test reports for.
+        let metrics = ShardMetrics::new(true, 1000).unwrap();
+        let io = CompioConnectionIo::new(reads.clone()).with_metrics(Some(metrics.clone()));
+        io.attach_file(File::open(&path).unwrap());
+
+        runtime.block_on(async {
+            let in_flight = reads.operation().await.unwrap();
+            let mut given_up = Box::pin(io.read_local_file(0, 5, 100));
+            assert!(futures::poll!(given_up.as_mut()).is_pending());
+            assert_eq!(metrics.read_bytes.get(), 100);
+            drop(given_up);
+            assert_eq!(metrics.read_bytes.get(), 0);
+
+            drop(in_flight);
+            io.read_local_file(0, 5, 100).await.unwrap();
+            // Until the response is sent, or its connection is gone.
+            assert_eq!(metrics.read_bytes.get(), 100);
+            io.release_reads();
+            assert_eq!(metrics.read_bytes.get(), 0);
+            io.read_local_file(0, 5, 5).await.unwrap();
+            assert_eq!(metrics.read_bytes.get(), 5);
+            drop(io);
+            assert_eq!(metrics.read_bytes.get(), 0);
+        });
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

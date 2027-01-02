@@ -72,7 +72,7 @@ fn registered() -> Option<&'static Registered> {
             #[cfg(all(feature = "compio-net", target_os = "linux"))]
             read_bytes: Metrics::new_gauge_vec(
                 "compio_shard_read_bytes",
-                "Bytes of a shard's read budget held by unsent responses",
+                "Bytes of a shard's read budget held by reads and unsent responses",
                 &["shard"],
             )?,
         })
