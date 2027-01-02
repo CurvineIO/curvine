@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use curvine_runtime::common::FileUtils;
@@ -146,47 +147,54 @@ impl StagingCleanup {
     }
 }
 
-/// Owns one snapshot staging directory. Leaving scope without
-/// [`StagingDir::keep`] removes the directory in the background, so a
-/// cancelled or failed caller cannot leak a partial or rejected checkpoint.
-#[derive(Debug)]
+/// Owns one snapshot staging directory. Cloning shares ownership: the
+/// directory is removed in the background only after the last handle drops
+/// without [`StagingDir::keep`], so in-flight file tasks block the deletion
+/// until they stop creating and writing files.
+#[derive(Clone, Debug)]
 pub struct StagingDir {
+    inner: Arc<StagingDirInner>,
+}
+
+#[derive(Debug)]
+struct StagingDirInner {
     dir: String,
     cleanup: StagingCleanup,
-    armed: bool,
+    armed: AtomicBool,
+}
+
+impl Drop for StagingDirInner {
+    fn drop(&mut self) {
+        if self.armed.load(Ordering::Acquire) {
+            self.cleanup.remove_in_background(&self.dir);
+        }
+    }
 }
 
 impl StagingDir {
     pub fn new(dir: String, cleanup: StagingCleanup) -> Self {
         Self {
-            dir,
-            cleanup,
-            armed: true,
+            inner: Arc::new(StagingDirInner {
+                dir,
+                cleanup,
+                armed: AtomicBool::new(true),
+            }),
         }
     }
 
     pub fn dir(&self) -> &str {
-        &self.dir
+        &self.inner.dir
     }
 
     /// Keeps the directory: it was selected or installed as a snapshot.
-    pub fn keep(mut self) {
-        self.armed = false;
+    pub fn keep(self) {
+        self.inner.armed.store(false, Ordering::Release);
     }
 
     /// Removes the directory and waits for the deletion to finish.
-    pub async fn remove(mut self) {
-        if self.armed {
-            self.armed = false;
-            self.cleanup.remove_and_wait(&self.dir).await;
-        }
-    }
-}
-
-impl Drop for StagingDir {
-    fn drop(&mut self) {
-        if self.armed {
-            self.cleanup.remove_in_background(&self.dir);
+    pub async fn remove(self) {
+        if self.inner.armed.swap(false, Ordering::AcqRel) {
+            self.inner.cleanup.remove_and_wait(&self.inner.dir).await;
         }
     }
 }

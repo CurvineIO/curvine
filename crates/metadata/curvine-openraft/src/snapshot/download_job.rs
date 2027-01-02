@@ -132,8 +132,12 @@ impl DownloadJob {
             let dir = self.files.dir.clone();
             let node_id = self.node_id;
             let chunk_size = self.chunk_size;
+            // The task holds the staging ownership while it can still create
+            // its file, so deleting the directory waits until it stops.
+            let staging = self.staging.clone();
 
             tasks.spawn(async move {
+                let _staging = staging;
                 let _permit = semaphore
                     .acquire_owned()
                     .await
@@ -142,6 +146,8 @@ impl DownloadJob {
                 let client = factory
                     .snapshot_client(node_id, dir, file, chunk_size)
                     .await?;
+                #[cfg(test)]
+                file_create_gate::arrive(&path);
                 let writer = FileWriter::from_file(&path, chunk_size)?;
                 Self::download_file(client, writer).await
             });
@@ -260,6 +266,62 @@ impl DownloadJob {
                 }
                 _ => return err_box!("Unsupported data transfer method"),
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod file_create_gate {
+    use std::sync::{Condvar, Mutex};
+
+    struct State {
+        target: String,
+        entered: bool,
+    }
+
+    static STATE: Mutex<Option<State>> = Mutex::new(None);
+    static CHANGED: Condvar = Condvar::new();
+
+    /// Pauses the file task in its synchronous file-creation section for the
+    /// armed path so a test can cancel the job while the task is about to
+    /// create its file. Releasing the gate or dropping it resumes the task.
+    pub(super) struct Gate;
+
+    impl Gate {
+        pub(super) fn arm(target: &str) -> Self {
+            *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(State {
+                target: target.to_string(),
+                entered: false,
+            });
+            Self
+        }
+
+        pub(super) fn wait_entered(&self) {
+            let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            while !state.as_ref().is_some_and(|s| s.entered) {
+                state = CHANGED.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+
+        pub(super) fn release(self) {}
+    }
+
+    impl Drop for Gate {
+        fn drop(&mut self) {
+            *STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            CHANGED.notify_all();
+        }
+    }
+
+    pub(super) fn arrive(path: &str) {
+        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        match state.as_mut() {
+            Some(s) if s.target == path => s.entered = true,
+            _ => return,
+        }
+        CHANGED.notify_all();
+        while state.as_ref().is_some_and(|s| s.target == path) {
+            state = CHANGED.wait(state).unwrap_or_else(|e| e.into_inner());
         }
     }
 }
@@ -595,13 +657,98 @@ mod tests {
         assert!(err.is_cancelled(), "unexpected join error: {}", err);
         stop.notify_waiters();
 
-        // The removal runs on a blocking worker after cancellation.
+        // The removal runs on a blocking worker once the file task is gone.
+        wait_for_staging_removal(&cleanup, &snapshot_dir).await;
+
+        let _ = FileUtils::delete_path(&source, true);
+        let _ = FileUtils::delete_path(&target_root, true);
+    }
+
+    async fn wait_for_staging_removal(cleanup: &StagingCleanup, snapshot_dir: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            cleanup.drain().await;
+            if !FileUtils::exists(snapshot_dir) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a cancelled download must remove its staging directory: {}",
+                snapshot_dir
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancelling_during_file_creation_removes_staging_after_the_file_task_stops() {
+        let source = Utils::test_sub_dir(format!("openraft-dl-create-src-{}", Utils::rand_id()));
+        let data: Vec<u8> = (0..5000).map(|i| (i % 233) as u8).collect();
+        std::fs::write(Path::new(&source).join("000009.sst"), &data).unwrap();
+        let files = SnapshotFileList::scan(&source).unwrap();
+        assert_eq!(files.files.len(), 1);
+
+        let target_root =
+            Utils::test_sub_dir(format!("openraft-dl-create-dst-{}", Utils::rand_id()));
+        let snapshot_dir = format!("{}/ck-1", target_root);
+        let port = NetUtils::hold_available_port();
+        let service = DownloadTestService {
+            chunk_size: 1024,
+            checkpoint_root: Path::new(&source)
+                .parent()
+                .expect("source has a parent")
+                .display()
+                .to_string(),
+            stats: Arc::new(DownloadStats::default()),
+            open_delay: Duration::ZERO,
+            corrupt_checksum: false,
+        };
+
+        let mut server_conf = ServerConf::with_hostname("127.0.0.1", port);
+        server_conf.io_threads = 2;
+        server_conf.worker_threads = 8;
+        let server = RpcServer::new(server_conf, service);
+        let stop = server.stop_handle();
+        let mut listener = RpcServer::run_server(server);
+        listener.wait_startup().await.unwrap();
+
+        let factory = client_factory(port);
+        let cleanup = StagingCleanup::new();
+        let mut job = DownloadJob::new(
+            1,
+            snapshot_dir.clone(),
+            files.clone(),
+            1024,
+            1,
+            factory,
+            cleanup.clone(),
+        );
+        let target_file =
+            crate::RaftUtils::snapshot_file_path(&snapshot_dir, &files.files[0].path).unwrap();
+        let gate = super::file_create_gate::Gate::arm(&target_file);
+
+        // The file task is paused inside its synchronous file creation when the
+        // job future is dropped, as it is when a report connection resets.
+        let handle = tokio::spawn(async move { job.run().await });
+        gate.wait_entered();
+        handle.abort();
+        let err = handle
+            .await
+            .expect_err("an aborted download task must be cancelled");
+        assert!(err.is_cancelled(), "unexpected join error: {}", err);
+        stop.notify_waiters();
+
+        // The file task still owns the staging directory, so nothing may be
+        // removed while it can still create its file.
         cleanup.drain().await;
         assert!(
-            !FileUtils::exists(&snapshot_dir),
-            "a cancelled download must remove its staging directory: {}",
+            FileUtils::exists(&snapshot_dir),
+            "staging must survive while the file task is creating a file: {}",
             snapshot_dir
         );
+
+        gate.release();
+        wait_for_staging_removal(&cleanup, &snapshot_dir).await;
 
         let _ = FileUtils::delete_path(&source, true);
         let _ = FileUtils::delete_path(&target_root, true);
