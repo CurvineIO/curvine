@@ -18,6 +18,12 @@ pub(crate) use self::commit_tracker::CommitTracker;
 mod journal_writer;
 pub use self::journal_writer::{JournalRecord, JournalWriter};
 
+mod preflush_trigger;
+pub(crate) use self::preflush_trigger::PreflushTrigger;
+
+mod snapshot_manager;
+pub(crate) use self::snapshot_manager::SnapshotManager;
+
 mod journal_loader;
 pub use self::journal_loader::JournalLoader;
 
@@ -50,3 +56,4 @@ mod journal_entry_compat_test;
 #[cfg(test)]
 #[path = "tests/journal_entry_proto_test.rs"]
 mod journal_entry_proto_test;
+pub mod openraft;

@@ -27,6 +27,7 @@ use curvine_model::{
 };
 use curvine_raft::conf::JournalConfExt;
 use curvine_runtime::common::{FileUtils, LocalTime, TimeSpent};
+use curvine_runtime::runtime::Runtime;
 use curvine_runtime::sync::channel::{BlockingChannel, BlockingReceiver, BlockingSender};
 use curvine_runtime::sync::{AtomicBool, AtomicCounter};
 use log::{debug, info, warn};
@@ -66,10 +67,11 @@ pub struct JournalWriter {
     snapshot_min_interval_ms: u64,
     last_snapshot_ms: AtomicCounter,
     entries_since_snapshot: AtomicCounter,
+    preflush: PreflushTrigger,
 }
 
 impl JournalWriter {
-    pub fn new(conf: &JournalConf) -> FsResult<Self> {
+    pub fn new(conf: &JournalConf, rt: Arc<Runtime>) -> FsResult<Self> {
         let node_id = conf.node_id()?;
         let metrics = Master::get_metrics()?;
         let (sender, receiver) = BlockingChannel::new(conf.writer_channel_size).split();
@@ -103,8 +105,13 @@ impl JournalWriter {
             snapshot_min_interval_ms: conf.snapshot_min_interval.as_millis(),
             last_snapshot_ms: AtomicCounter::new(0),
             entries_since_snapshot: AtomicCounter::new(0),
+            preflush: PreflushTrigger::new(conf, rt),
         };
         Ok(writer)
+    }
+
+    fn maybe_preflush(&self, entries: u64, fs_dir: &FsDir) {
+        self.preflush.maybe_flush(entries, &fs_dir.store.store);
     }
 
     pub fn take_receiver(&self) -> Option<BlockingReceiver<JournalRecord>> {
@@ -238,12 +245,14 @@ impl JournalWriter {
 
         let entries = self.entries_since_snapshot.add_and_get(1);
         if entries < self.snapshot_entries {
+            self.maybe_preflush(entries, fs_dir);
             return Ok(());
         }
 
         let now = LocalTime::mills();
         let last = self.last_snapshot_ms.get();
         if last > 0 && now.saturating_sub(last) < self.snapshot_min_interval_ms {
+            self.maybe_preflush(entries, fs_dir);
             return Ok(());
         }
 
@@ -663,7 +672,7 @@ mod tests {
     use curvine_runtime::common::DurationUnit;
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
+    use std::sync::{Arc, OnceLock};
     use std::time::Duration;
 
     fn test_conf(name: &str) -> ClusterConf {
@@ -684,7 +693,12 @@ mod tests {
 
     fn build_writer(conf: &ClusterConf) -> FsResult<JournalWriter> {
         Master::init_test_metrics();
-        JournalWriter::new(&conf.journal)
+        JournalWriter::new(&conf.journal, test_runtime())
+    }
+
+    fn test_runtime() -> Arc<Runtime> {
+        static RT: OnceLock<Arc<Runtime>> = OnceLock::new();
+        RT.get_or_init(|| Arc::new(Runtime::single())).clone()
     }
 
     fn build_fs_dir(conf: &ClusterConf, writer: Arc<JournalWriter>) -> FsResult<FsDir> {

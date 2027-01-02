@@ -21,7 +21,7 @@ use crate::master::Master;
 use crate::master::MetadataCodec;
 use curvine_core_error::{err_box, try_err, try_option, CommonResult};
 use curvine_model::{BlockLocation, CommitBlock, FileLock, FileStatus, MountInfo};
-use curvine_rocksdb::{DBConf, RocksUtils};
+use curvine_rocksdb::{DBConf, DBEngine, RocksUtils};
 use curvine_runtime::common::{FileUtils, TimeSpent, Utils};
 use log::{info, warn};
 use std::collections::{HashMap, HashSet, LinkedList, VecDeque};
@@ -1343,20 +1343,18 @@ impl InodeStore {
         Ok(hash)
     }
 
-    // Create a checkpoint and record its flush and total duration, also when it fails.
+    // Create a checkpoint and record its total duration, also when it fails.
     // The inode id allocator high-water mark is persisted alongside the tree (#2064):
     // create_tree rebuilds `last_inode_id` as the max *live* inode id, so without
     // this key the allocator regresses after TTL-heavy churn and reuses ids.
     pub fn create_checkpoint(&self, id: u64, last_inode_id: i64) -> CommonResult<String> {
         let spend = TimeSpent::new();
-        let flushed = self
+        let result = self
             .save_last_inode_id(last_inode_id)
-            .and_then(|_| self.store.db.flush(true));
-        let flush_ms = spend.used_ms();
-        let result = flushed.and_then(|_| self.store.db.create_flushed_checkpoint(id));
+            .and_then(|_| self.store.db.create_checkpoint(id));
 
         if let Ok(metrics) = Master::get_metrics() {
-            metrics.record_checkpoint(flush_ms, spend.used_ms(), result.is_ok());
+            metrics.record_checkpoint(spend.used_ms(), result.is_ok());
         }
         result
     }
@@ -1426,6 +1424,13 @@ impl InodeStore {
         }
     }
 
+    pub fn validate_restore_checkpoint(&self, path: &str) -> CommonResult<()> {
+        let mut conf = self.store.db.conf().clone();
+        conf.data_dir = path.to_string();
+        let _db = DBEngine::open_read_only(conf)?;
+        Ok(())
+    }
+
     pub fn restore<T: AsRef<str>>(&mut self, path: T) -> CommonResult<()> {
         self.reopen(Some(path.as_ref()))?;
         // A completed restore supersedes any interrupted reset.
@@ -1452,6 +1457,11 @@ impl InodeStore {
     /// Release the DB lock, drop the current data dir and reopen it. `source`
     /// is the checkpoint to copy in; `None` reopens an empty store.
     fn reopen(&mut self, source: Option<&str>) -> CommonResult<()> {
+        // Wait for an in-flight preflush (and any other holder) to release the
+        // store before checking the refcount and swapping the DB out.
+        let gate = self.store.flush_gate();
+        let _flush_guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+
         // Check if there are other references to the Arc, which would prevent the lock from being released
         let ref_count = Arc::strong_count(&self.store);
         if ref_count > 1 {
@@ -1579,15 +1589,20 @@ mod tests {
     use crate::master::meta::inode::{Inode, InodeDir, InodeFile, ROOT_INODE_ID};
     use crate::master::Master;
 
-    fn new_store(name: &str) -> CommonResult<InodeStore> {
+    fn new_store_with_disable_wal(name: &str, disable_wal: bool) -> CommonResult<InodeStore> {
         Master::init_test_metrics();
         let conf = DBConf::new(Utils::test_sub_dir(format!(
             "inode-store-test/{}-{}",
             name,
             Utils::rand_str(6)
-        )));
+        )))
+        .set_disable_wal(disable_wal);
         let rocks = RocksInodeStore::new(conf, true)?;
         InodeStore::new(rocks, Arc::new(TtlBucketList::new(60_000)?))
+    }
+
+    fn new_store(name: &str) -> CommonResult<InodeStore> {
+        new_store_with_disable_wal(name, true)
     }
 
     // Counters only increase, so delta assertions stay valid even when other
@@ -1605,10 +1620,6 @@ mod tests {
             metrics.checkpoint_count.get() > count,
             "every checkpoint must be counted"
         );
-        // `record_checkpoint` adds to the total before the flush time, so reading
-        // the flush time first keeps `total >= flush` under concurrent updates.
-        let flush_time = metrics.checkpoint_flush_time.get();
-        assert!(metrics.checkpoint_time.get() >= flush_time);
 
         Ok(())
     }
@@ -1673,6 +1684,82 @@ mod tests {
         // A stale caller value must not lower the value already recorded.
         store.create_checkpoint(2, 5)?;
         assert_eq!(store.store.get_last_inode_id()?, Some(9000));
+
+        Ok(())
+    }
+
+    #[test]
+    fn reopen_waits_for_inflight_preflush() -> CommonResult<()> {
+        let mut store = new_store("reopen-waits-preflush")?;
+        let gate = store.store.flush_gate();
+        let held = Arc::clone(&store.store);
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let flush = std::thread::spawn(move || {
+            let _gate = gate.lock().unwrap_or_else(|e| e.into_inner());
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            drop(held);
+        });
+        started_rx.recv().unwrap();
+
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            release_tx.send(()).unwrap();
+        });
+
+        store.reset()?;
+        releaser.join().unwrap();
+        flush.join().unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn rocks_inode_store_preserves_configured_disable_wal() -> CommonResult<()> {
+        let wal_store = new_store_with_disable_wal("wal-config-off", false)?;
+        assert!(
+            !wal_store.store.db.conf().disable_wal,
+            "explicit disable_wal=false must not be overridden"
+        );
+
+        let no_wal_store = new_store_with_disable_wal("wal-config-on", true)?;
+        assert!(no_wal_store.store.db.conf().disable_wal);
+
+        Ok(())
+    }
+
+    #[test]
+    fn wal_enabled_checkpoint_restores_unflushed_data_and_watermark() -> CommonResult<()> {
+        let mut store = new_store_with_disable_wal("wal-checkpoint-restore", false)?;
+        let root = FsDir::create_root();
+        let dir = InodeView::new_dir("wal-dir".to_string(), InodeDir::new(2_001, 0));
+        {
+            let mut batch = store.new_batch();
+            batch.write_inode(&root)?;
+            batch.write_inode(&dir)?;
+            batch.add_child(ROOT_INODE_ID, "wal-dir", dir.id())?;
+            batch.commit()?;
+        }
+
+        let checkpoint_dir = store.create_checkpoint(1, 9_999)?;
+        let has_wal = std::fs::read_dir(&checkpoint_dir)?
+            .filter_map(|e| e.ok())
+            .any(|entry| entry.file_name().to_string_lossy().ends_with(".log"));
+        assert!(
+            has_wal,
+            "WAL-enabled checkpoint must carry a WAL file: {}",
+            checkpoint_dir
+        );
+
+        store.restore(&checkpoint_dir)?;
+        let (last_inode_id, _) = store.create_tree()?;
+        assert_eq!(last_inode_id, 9_999);
+        let restored = store.get_inode(dir.id(), Some("wal-dir"))?;
+        assert!(
+            restored.is_some(),
+            "unflushed inode writes must survive restore through WAL replay"
+        );
 
         Ok(())
     }
