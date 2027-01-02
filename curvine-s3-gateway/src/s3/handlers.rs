@@ -1331,7 +1331,7 @@ impl crate::s3::s3_api::MultiUploadObjectHandler for S3Handlers {
         key: String,
         upload_id: String,
         data: Vec<(String, u32)>,
-        _opts: crate::s3::s3_api::MultiUploadObjectCompleteOption,
+        opts: crate::s3::s3_api::MultiUploadObjectCompleteOption,
     ) -> Result<String, String> {
         let final_path = match self.cv_object_path(&bucket, &key) {
             Ok(p) => p,
@@ -1389,6 +1389,24 @@ impl crate::s3::s3_api::MultiUploadObjectHandler for S3Handlers {
             staged_parts.push((*part_num, recorded));
         }
         validate_staged_parts(&part_list, &staged_parts)?;
+
+        // S3 applies `If-Match` / `If-None-Match` to the destination on
+        // CompleteMultipartUpload just like PutObject. Check before staging or
+        // streaming parts so a failed precondition returns 412 without altering
+        // the existing object or deleting staged parts.
+        if opts.if_match.is_some() || opts.if_none_match.is_some() {
+            let existing = match self.fs.get_status(&final_path).await {
+                Ok(st) => Some(st),
+                Err(FsError::FileNotFound(_)) => None,
+                Err(e) => {
+                    return Err(fs_error_text_with(
+                        "Failed to inspect destination for preconditions",
+                        e,
+                    ));
+                }
+            };
+            check_complete_preconditions(&opts, existing.as_ref())?;
+        }
 
         // Stage the assembled object beside the destination and publish it with
         // a rename, so the destination is only ever the previous object or the
@@ -1682,6 +1700,33 @@ impl ListObjectVersionsHandler for S3Handlers {
     }
 }
 
+/// Evaluate S3 destination conditional write headers (`If-Match`,
+/// `If-None-Match`) for `CompleteMultipartUpload`.
+fn check_complete_preconditions(
+    opts: &crate::s3::s3_api::MultiUploadObjectCompleteOption,
+    existing: Option<&curvine_model::FileStatus>,
+) -> Result<(), String> {
+    let dest_conditions = Preconditions {
+        if_match: opts.if_match.clone(),
+        if_none_match: opts.if_none_match.clone(),
+        ..Default::default()
+    };
+    if dest_conditions.is_empty() {
+        return Ok(());
+    }
+    let etag = existing.map(crate::utils::s3_utils::generate_etag);
+    if evaluate_precondition_headers(
+        &dest_conditions,
+        etag.as_deref(),
+        existing.map(|st| st.mtime),
+    )
+    .is_some()
+    {
+        return Err("PreconditionFailed: destination condition not met".to_string());
+    }
+    Ok(())
+}
+
 /// S3 multipart ETag: `hex(md5(concat(part-md5-bytes)))-<part count>`.
 ///
 /// Each part's ETag is already the hex MD5 of that part, so the digest is
@@ -1924,6 +1969,60 @@ mod put_destination_condition_tests {
             evaluate_precondition_headers(&cond(None, Some("*")), None, None),
             None
         );
+    }
+
+    #[test]
+    fn complete_multipart_destination_preconditions_are_enforced() {
+        use crate::s3::handlers::check_complete_preconditions;
+        use crate::s3::s3_api::MultiUploadObjectCompleteOption;
+        use curvine_model::FileStatus;
+
+        let mut existing = FileStatus::default();
+        existing.x_attr.insert(
+            crate::utils::s3_utils::XATTR_S3_ETAG.to_string(),
+            b"abc123-2".to_vec(),
+        );
+        let current_etag = crate::utils::s3_utils::generate_etag(&existing);
+
+        // `If-None-Match: *` blocks overwriting an existing object, allows creating absent key.
+        let if_none_match_star = MultiUploadObjectCompleteOption {
+            if_match: None,
+            if_none_match: Some("*".to_string()),
+        };
+        assert!(
+            check_complete_preconditions(&if_none_match_star, Some(&existing))
+                .unwrap_err()
+                .starts_with("PreconditionFailed:")
+        );
+        assert!(check_complete_preconditions(&if_none_match_star, None).is_ok());
+
+        // `If-Match` rejects stale ETag and missing destination, accepts matching ETag.
+        let stale_if_match = MultiUploadObjectCompleteOption {
+            if_match: Some("\"stale-1\"".to_string()),
+            if_none_match: None,
+        };
+        assert!(
+            check_complete_preconditions(&stale_if_match, Some(&existing))
+                .unwrap_err()
+                .starts_with("PreconditionFailed:")
+        );
+        assert!(check_complete_preconditions(&stale_if_match, None)
+            .unwrap_err()
+            .starts_with("PreconditionFailed:"));
+
+        let matching_if_match = MultiUploadObjectCompleteOption {
+            if_match: Some(current_etag),
+            if_none_match: None,
+        };
+        assert!(check_complete_preconditions(&matching_if_match, Some(&existing)).is_ok());
+
+        // Unconditional complete passes regardless of existing destination.
+        let unconditional = MultiUploadObjectCompleteOption {
+            if_match: None,
+            if_none_match: None,
+        };
+        assert!(check_complete_preconditions(&unconditional, Some(&existing)).is_ok());
+        assert!(check_complete_preconditions(&unconditional, None).is_ok());
     }
 }
 
