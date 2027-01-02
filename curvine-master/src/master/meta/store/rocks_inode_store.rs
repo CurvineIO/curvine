@@ -22,7 +22,7 @@ use curvine_rocksdb::{
     DBIteratorWithThreadMode, DBPinnableSlice, Error, WriteBatchWithTransaction, DB,
 };
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 #[cfg(test)]
 thread_local! {
@@ -44,6 +44,9 @@ pub struct RocksInodeStore {
     /// and invalidated by `add_mountpoint`/`remove_mountpoint`, the only
     /// mutation points.
     mount_roots: RwLock<Option<Arc<HashSet<String>>>>,
+    /// Serializes a preflush with a store reopen: reopen waits for an in-flight
+    /// flush before releasing the RocksDB lock and replacing the store.
+    flush_gate: Arc<Mutex<()>>,
 }
 
 impl RocksInodeStore {
@@ -63,7 +66,6 @@ impl RocksInodeStore {
 
     pub fn new(conf: DBConf, format: bool) -> CommonResult<Self> {
         let conf = conf
-            .set_disable_wal(true)
             .add_cf(Self::CF_INODES)
             .add_cf(Self::CF_EDGES)
             .add_cf(Self::CF_BLOCK)
@@ -73,7 +75,12 @@ impl RocksInodeStore {
         Ok(Self {
             db,
             mount_roots: RwLock::new(None),
+            flush_gate: Arc::new(Mutex::new(())),
         })
+    }
+
+    pub(crate) fn flush_gate(&self) -> Arc<Mutex<()>> {
+        self.flush_gate.clone()
     }
 
     pub fn get_child_ids(

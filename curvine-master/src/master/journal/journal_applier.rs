@@ -103,6 +103,11 @@ impl JournalApplier {
         fs_dir.create_checkpoint(id)
     }
 
+    pub fn validate_checkpoint(&self, dir: &str) -> CommonResult<()> {
+        let fs_dir = self.fs_dir.read();
+        fs_dir.store.validate_restore_checkpoint(dir)
+    }
+
     /// Replace the metadata store with a checkpoint directory and reserve the
     /// op-id watermark the snapshot carried, under the same write lock so a
     /// concurrent writer cannot allocate an id below the restored watermark.

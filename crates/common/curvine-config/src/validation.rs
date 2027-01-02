@@ -103,6 +103,12 @@ impl ConfValidate for JournalConf {
         if self.retain_checkpoint_num == 0 {
             return err_box!("journal.retain_checkpoint_num must be greater than zero");
         }
+        if self.preflush_threshold > 100 {
+            return err_box!(
+                "journal.preflush_threshold must be at most 100 (got {})",
+                self.preflush_threshold
+            );
+        }
         // A typo here would make one replay cycle issue that many raft-log
         // point reads and hold that many batches at once. Reject it at load
         // instead of booting with it; `JournalConf::MAX_UFS_REPLAY_WINDOW`

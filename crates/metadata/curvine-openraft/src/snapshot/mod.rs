@@ -12,9 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod snapshot_dir_manager;
-pub use snapshot_dir_manager::{SnapshotDirGuard, SnapshotDirManager};
-
 mod file_reader;
 pub use file_reader::FileReader;
 
