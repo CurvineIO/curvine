@@ -1432,6 +1432,11 @@ impl InodeStore {
     }
 
     pub fn restore<T: AsRef<str>>(&mut self, path: T) -> CommonResult<()> {
+        // Mark the rebuild before touching the existing store: if the process
+        // dies while copying the checkpoint or reopening RocksDB, startup
+        // validation must accept this member instead of refusing it as
+        // meta-missing/journal-present.
+        self.write_rebuild_marker()?;
         self.reopen(Some(path.as_ref()))?;
         // A completed restore supersedes any interrupted reset.
         self.clear_rebuild_marker()
@@ -1761,6 +1766,39 @@ mod tests {
             "unflushed inode writes must survive restore through WAL replay"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn restore_keeps_rebuild_marker_when_reopen_fails() -> CommonResult<()> {
+        let mut store = new_store("restore-failed-marker")?;
+        let conf = store.store.db.conf().clone();
+        let marker = InodeStore::rebuild_marker_path(&conf);
+        assert!(!marker.exists());
+
+        let missing = format!("{}/missing-checkpoint", conf.checkpoint_dir);
+        assert!(
+            store.restore(&missing).is_err(),
+            "a missing checkpoint must fail restore"
+        );
+        assert!(
+            marker.exists(),
+            "a failed restore must leave the durable rebuild marker"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn completed_restore_clears_the_rebuild_marker() -> CommonResult<()> {
+        let mut store = new_store("restore-clears-marker")?;
+        let marker = InodeStore::rebuild_marker_path(store.store.db.conf());
+        let checkpoint_dir = store.create_checkpoint(1, ROOT_INODE_ID)?;
+
+        store.restore(&checkpoint_dir)?;
+        assert!(
+            !marker.exists(),
+            "a completed restore must clear the durable rebuild marker"
+        );
         Ok(())
     }
 
