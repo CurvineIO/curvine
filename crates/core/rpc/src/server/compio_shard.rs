@@ -1031,7 +1031,7 @@ mod tests {
                         })
                         .detach();
                         let file = CompioLocalFile::new(file);
-                        let mut read = Box::pin(async move { file.read_exact(0, 4).await });
+                        let mut read = Box::pin(async move { file.read_exact(0, 4, 4).await });
                         if stuck {
                             assert!(futures::poll!(read.as_mut()).is_pending());
                             // Never dropped, so never cancelled: like a read that

@@ -26,13 +26,15 @@
 //! When the server stops, the request in hand is still answered and no new one
 //! is taken.
 
+use super::compio_admission::ReadAdmission;
 use super::compio_dispatch::{CompioConnectionIo, CompioDispatch};
-use super::compio_frame::{CompioReadProgress, CompioRpcFrame, ReceiveTimeoutKind};
+use super::compio_frame::{CompioReadProgress, CompioRpcFrame, ReceiveTimeoutKind, SendProgress};
 use super::compio_shard::{stopping, CompioShards, ShardsStopped};
 use crate::handler::stream_handler::{dispatch, frame_size, limit_response};
 use crate::handler::MessageHandler;
 use crate::message::{Builder, Message};
 use crate::server::ServerConf;
+use bytes::BytesMut;
 use compio::buf::BufResult;
 use compio::io::AsyncRead;
 use compio::net::TcpStream;
@@ -41,6 +43,7 @@ use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use futures::future::{select, Either};
 use log::{debug, error};
 use socket2::SockRef;
+use std::future::Future;
 use std::net::{Shutdown, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -48,6 +51,10 @@ use tokio_util::sync::CancellationToken;
 
 /// Longest single pause of the watchdog, which keeps its timer arithmetic in range.
 const MAX_WATCHDOG_PAUSE: Duration = Duration::from_secs(3600);
+
+/// How long a peer may take nothing of its response while that response holds
+/// memory other reads of the shard wait for.
+const STALL_LIMIT: Duration = Duration::from_secs(30);
 
 /// What a shard needs to serve one accepted connection.
 pub(super) struct Connection<M> {
@@ -60,6 +67,10 @@ struct ConnectionSettings {
     max_frame_size: usize,
     timeout: Duration,
     close_idle: bool,
+    read_ops: usize,
+    read_bytes: usize,
+    /// See [`STALL_LIMIT`].
+    stall_limit: Duration,
 }
 
 /// Start the shards that serve connections for a server configured by `conf`.
@@ -72,6 +83,9 @@ pub(super) fn start<M: MessageHandler>(
         max_frame_size: conf.compio.max_frame_size,
         timeout: Duration::from_millis(conf.timeout_ms),
         close_idle: conf.close_idle,
+        read_ops: conf.compio.max_read_ops_per_shard,
+        read_bytes: conf.compio.read_bytes()?,
+        stall_limit: STALL_LIMIT,
     };
     CompioShards::start(&conf.compio, move |stream, connection: Connection<M>| {
         let (rt, name) = (rt.clone(), name.clone());
@@ -146,7 +160,8 @@ async fn serve_requests<M: MessageHandler>(
     let frame = CompioRpcFrame::new(settings.max_frame_size)?;
     let socket = stream.clone();
     let (mut reader, mut writer) = stream.into_split();
-    let io = CompioConnectionIo::new();
+    let reads = ReadAdmission::of_current_shard(settings.read_ops, settings.read_bytes);
+    let io = CompioConnectionIo::new(reads);
     let mut state = M::CompioState::default();
     while !stop.is_cancelled() {
         let Some(request) = frame
@@ -185,10 +200,14 @@ async fn serve_requests<M: MessageHandler>(
 
         let written = if response.not_empty() {
             let response = limit_response(response, settings.max_frame_size);
-            frame.write(&mut writer, response).await.0
+            let progress = SendProgress::new();
+            let write = frame.write(&mut writer, response, &progress);
+            let overdue = overdue_send(&progress, &io, settings);
+            write_unless(write, overdue, &socket).await
         } else {
             Ok(())
         };
+        io.release_reads();
         if on_shard {
             handler.compio_complete(&written, &mut state)?;
         }
@@ -212,6 +231,57 @@ async fn discard_input<R: AsyncRead>(reader: &mut R) {
         }
         buffer = returned;
         buffer.clear();
+    }
+}
+
+/// Write a response, unless `overdue` resolves first.
+async fn write_unless(
+    write: impl Future<Output = (IOResult<()>, Option<BytesMut>)>,
+    overdue: impl Future<Output = IOError>,
+    socket: &TcpStream,
+) -> IOResult<()> {
+    futures::pin_mut!(write, overdue);
+    match select(write, overdue).await {
+        Either::Left(((written, _), _)) => written,
+        Either::Right((error, write)) => {
+            // Ends the write. It is awaited, so the kernel is done with the
+            // buffers before they are released.
+            let _ = SockRef::from(socket).shutdown(Shutdown::Both);
+            let _ = write.await;
+            Err(error)
+        }
+    }
+}
+
+/// Resolves when the peer has had its time to take a response.
+///
+/// A peer that takes nothing has `timeout`. Until the response is sent, its read
+/// buffers count against the shard's budget. While other reads wait for that, a
+/// peer that takes nothing has only `stall_limit`, and one that is merely slow
+/// has `timeout` for the whole response.
+async fn overdue_send(
+    progress: &SendProgress,
+    io: &CompioConnectionIo,
+    settings: ConnectionSettings,
+) -> IOError {
+    let timeout = settings.timeout;
+    let stall_limit = settings.stall_limit.min(timeout);
+    let mut pause = stall_limit;
+    loop {
+        compio::time::sleep(pause).await;
+        let (stalled, sending) = (progress.stalled_for(), progress.sending_for());
+        let holds_up = io.holds_up_reads() && (stalled >= stall_limit || sending >= timeout);
+        if stalled >= timeout || holds_up {
+            return IOError::create(format!(
+                "the peer did not take its response: nothing for {stalled:?}, {sending:?} in all"
+            ));
+        }
+        // Once it is over a limit, a read may start to wait at any time.
+        pause = stall_limit
+            .saturating_sub(stalled)
+            .min(timeout.saturating_sub(sending))
+            .max(stall_limit / 10)
+            .min(timeout - stalled);
     }
 }
 
@@ -249,9 +319,13 @@ async fn expired_receive(
 
 #[cfg(test)]
 mod tests {
-    use super::{serve_requests, CompioReadProgress, ConnectionSettings};
+    use super::{
+        overdue_send, serve_requests, CompioReadProgress, ConnectionSettings, SendProgress,
+        STALL_LIMIT,
+    };
     use crate::handler::{HandlerService, LimitConf, MessageHandler};
     use crate::message::{Builder, Message, ResponseStatus, HEAD_SIZE, PROTOCOL_USIZE};
+    use crate::server::compio_admission::ReadAdmission;
     use crate::server::compio_shard::allowed_cpus;
     use crate::server::compio_test_util::{ring_runtime, temp_file};
     use crate::server::{
@@ -262,9 +336,11 @@ mod tests {
     use curvine_io::{DataSlice, IOError, IOResult};
     use curvine_net::net::{ConnState, NetUtils};
     use curvine_runtime::runtime::RpcRuntime;
+    use socket2::SockRef;
     use std::future::Future;
     use std::io::{ErrorKind, Read, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -730,6 +806,9 @@ mod tests {
             max_frame_size: conf.compio.max_frame_size,
             timeout: SHORT_TIMEOUT,
             close_idle: false,
+            read_ops: conf.compio.max_read_ops_per_shard,
+            read_bytes: conf.compio.read_bytes().unwrap(),
+            stall_limit: STALL_LIMIT,
         };
 
         let result = runtime.block_on(async {
@@ -1054,6 +1133,9 @@ mod tests {
     /// Reads `FILE_RANGE` of the attached file.
     const READ: i8 = 19;
     const FILE_RANGE: (u64, usize) = (64 * 1024, 128 * 1024);
+    /// Reads the smallest byte budget a shard may have, all of it.
+    const READ_BUDGET: i8 = 20;
+    const BUDGET: usize = 16 * 1024 * 1024;
 
     #[derive(Default)]
     struct ShardProbe {
@@ -1146,7 +1228,11 @@ mod tests {
                     }
                     READ => {
                         let (offset, len) = FILE_RANGE;
-                        let data = io.read_local_file(offset, len).await?;
+                        let data = io.read_local_file(offset, len, len).await?;
+                        msg.success_with_data(None, DataSlice::Buffer(data))
+                    }
+                    READ_BUDGET => {
+                        let data = io.read_local_file(0, BUDGET, BUDGET).await?;
                         msg.success_with_data(None, DataSlice::Buffer(data))
                     }
                     _ => return Ok(CompioDispatch::Forward(msg)),
@@ -1531,6 +1617,298 @@ mod tests {
         assert_eq!(response.response_status(), ResponseStatus::Error);
         assert!(response.to_error_msg().contains("no file is attached"));
         assert_eq!(server.probe.forwarded.load(Ordering::SeqCst), 0);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_sent_response_returns_its_budget_while_the_connection_stays_open() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let path = temp_file(&vec![1; BUDGET]);
+        let mut conf = compio_conf();
+        conf.compio.max_read_bytes_per_shard = "16MB".to_string();
+        let server = ShardServer::start(conf);
+        let (mut first, mut second) = (server.connect(), server.connect());
+
+        // Each read takes the whole budget, and the first connection stays idle.
+        for client in [&mut first, &mut second] {
+            let attach = request(ATTACH, 1, path.to_str().unwrap().as_bytes());
+            assert!(call(client, &attach).is_success());
+            let response = call(client, &request(READ_BUDGET, 2, b""));
+            assert_eq!(response.data_len(), BUDGET);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_peer_that_does_not_take_its_response_is_closed_and_frees_the_budget() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let path = temp_file(&vec![1; BUDGET]);
+        let mut conf = compio_conf();
+        conf.timeout_ms = SHORT_TIMEOUT.as_millis() as u64;
+        conf.compio.max_read_bytes_per_shard = "16MB".to_string();
+        let server = ShardServer::start(conf);
+        let attached = |client: &mut TcpStream| {
+            let attach = request(ATTACH, 1, path.to_str().unwrap().as_bytes());
+            assert!(call(client, &attach).is_success());
+        };
+        let (mut stalled, mut other) = (server.connect(), server.connect());
+        attached(&mut stalled);
+        attached(&mut other);
+
+        // Too large for the socket buffers, and never read.
+        send(&mut stalled, &request(READ_BUDGET, 2, b""));
+        thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        let response = call(&mut other, &request(READ_BUDGET, 3, b""));
+
+        assert_eq!(response.data_len(), BUDGET);
+        assert!(
+            started.elapsed() > Duration::from_millis(100),
+            "did not wait"
+        );
+        // Answered in order, so the earlier completions have run.
+        assert!(call(&mut other, &request(ECHO, 4, b"")).is_success());
+        let completed = server.probe.completed.lock().unwrap().clone();
+        assert_eq!(completed, [true, true, false, true]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Serve one connection of the shard handler for each of `clients` on this
+    /// thread, while the clients run on threads of their own. The connections
+    /// share a budget of one `READ_BUDGET`, and their socket buffers are small,
+    /// so responses go out in pieces. Returns how serving each of them ended.
+    fn serve_clients(
+        probe: &Arc<ShardProbe>,
+        timeout: Duration,
+        stall_limit: Duration,
+        clients: Vec<Box<dyn FnOnce(TcpStream) + Send>>,
+    ) -> Vec<IOResult<()>> {
+        let runtime = ring_runtime().unwrap();
+        let conf = compio_conf();
+        let rt = Arc::new(conf.create_runtime());
+        let settings = ConnectionSettings {
+            max_frame_size: conf.compio.max_frame_size,
+            timeout,
+            close_idle: false,
+            read_ops: conf.compio.max_read_ops_per_shard,
+            read_bytes: BUDGET,
+            stall_limit,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut streams = Vec::new();
+        let mut threads = Vec::new();
+        for client in clients {
+            let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            stream.set_read_timeout(Some(WAIT)).unwrap();
+            SockRef::from(&stream)
+                .set_recv_buffer_size(64 * 1024)
+                .unwrap();
+            let server = listener.accept().unwrap().0;
+            SockRef::from(&server)
+                .set_send_buffer_size(64 * 1024)
+                .unwrap();
+            server.set_nonblocking(true).unwrap();
+            streams.push(server);
+            threads.push(thread::spawn(move || client(stream)));
+        }
+
+        let served = runtime.block_on(async {
+            let served = streams.into_iter().map(|server| {
+                let (rt, probe) = (rt.clone(), probe.clone());
+                async move {
+                    let stream = compio::net::TcpStream::from_std(server).unwrap();
+                    let progress = CompioReadProgress::new();
+                    let handler = Arc::new(ShardHandler(probe));
+                    let stop = CancellationToken::new();
+                    serve_requests(stream, handler, rt, settings, &progress, stop).await
+                }
+            });
+            compio::time::timeout(WAIT, futures::future::join_all(served)).await
+        });
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        served.expect("serving did not end")
+    }
+
+    /// Take up to `len` bytes, at most 256KB every 20ms: 16MB in 1.3s or more.
+    /// Returns how many there were.
+    fn take_slowly(stream: &mut TcpStream, len: usize) -> usize {
+        let mut piece = vec![0; 256 * 1024];
+        let mut taken = 0;
+        while taken < len {
+            let wanted = piece.len().min(len - taken);
+            if stream.read_exact(&mut piece[..wanted]).is_err() {
+                break;
+            }
+            taken += wanted;
+            thread::sleep(Duration::from_millis(20));
+        }
+        taken
+    }
+
+    fn attach_file(client: &mut TcpStream, path: &std::path::Path) {
+        let attach = request(ATTACH, 1, path.to_str().unwrap().as_bytes());
+        assert!(call(client, &attach).is_success());
+    }
+
+    /// The bytes of a `READ_BUDGET` response, which has no header.
+    const BUDGET_FRAME: usize = PROTOCOL_USIZE + BUDGET;
+
+    /// A client that asks for the whole budget once another one holds it.
+    fn waiting_client(
+        file: std::path::PathBuf,
+        within: Duration,
+    ) -> Box<dyn FnOnce(TcpStream) + Send> {
+        Box::new(move |mut client| {
+            attach_file(&mut client, &file);
+            thread::sleep(Duration::from_millis(150));
+            let started = Instant::now();
+            let response = call(&mut client, &request(READ_BUDGET, 2, b""));
+            assert_eq!(response.data_len(), BUDGET);
+            let waited = started.elapsed();
+            assert!(waited > Duration::from_millis(100), "did not wait");
+            assert!(waited < within, "waited for {waited:?}");
+        })
+    }
+
+    #[test]
+    fn a_slow_peer_gets_a_response_that_takes_longer_than_the_timeout() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let path = temp_file(&vec![1; BUDGET]);
+        let probe = Arc::new(ShardProbe::default());
+        let file = path.clone();
+        let slow = Box::new(move |mut client: TcpStream| {
+            attach_file(&mut client, &file);
+            send(&mut client, &request(READ_BUDGET, 2, b""));
+            let started = Instant::now();
+            assert_eq!(take_slowly(&mut client, BUDGET_FRAME), BUDGET_FRAME);
+            assert!(started.elapsed() > SHORT_TIMEOUT * 3, "it was not slow");
+        });
+
+        let served = serve_clients(&probe, SHORT_TIMEOUT, STALL_LIMIT, vec![slow]);
+
+        served.into_iter().for_each(|served| served.unwrap());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_stalled_peer_is_closed_early_only_if_reads_wait_for_its_budget() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let path = temp_file(&vec![1; BUDGET]);
+        let stalled = |file: std::path::PathBuf, pause: Duration, expected: bool| {
+            Box::new(move |mut client: TcpStream| {
+                attach_file(&mut client, &file);
+                send(&mut client, &request(READ_BUDGET, 2, b""));
+                thread::sleep(pause);
+                let whole = take_slowly(&mut client, BUDGET_FRAME) == BUDGET_FRAME;
+                assert_eq!(whole, expected);
+            }) as Box<dyn FnOnce(TcpStream) + Send>
+        };
+
+        // Nobody waits: it may pause for much longer than the stall limit.
+        let probe = Arc::new(ShardProbe::default());
+        let paused = stalled(path.clone(), SHORT_TIMEOUT * 3, true);
+        let served = serve_clients(&probe, WAIT, SHORT_TIMEOUT, vec![paused]);
+        served.into_iter().for_each(|served| served.unwrap());
+
+        // A new thread has a shard budget of its own.
+        let in_the_way = stalled(path.clone(), WAIT / 4, false);
+        let waiting = waiting_client(path.clone(), WAIT / 4);
+        let served = thread::spawn(move || {
+            let probe = Arc::new(ShardProbe::default());
+            serve_clients(&probe, WAIT, SHORT_TIMEOUT, vec![in_the_way, waiting])
+        });
+        let served = served.join().unwrap();
+        let error = served[0].as_ref().unwrap_err().to_string();
+        assert!(error.contains("did not take"), "{error}");
+        assert!(served[1].is_ok());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_slow_send_that_holds_up_reads_is_overdue_soon_after_the_timeout() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        const TIMEOUT: Duration = Duration::from_millis(1000);
+        let path = temp_file(b"data");
+        let settings = ConnectionSettings {
+            max_frame_size: 1024,
+            timeout: TIMEOUT,
+            close_idle: false,
+            read_ops: 1,
+            read_bytes: 4,
+            stall_limit: Duration::from_millis(800),
+        };
+        // How long a send lasts when another read waits for its budget after `idle`.
+        let overdue_after = |idle: Duration| {
+            let path = &path;
+            async move {
+                let reads = Rc::new(ReadAdmission::new(1, 4));
+                let io = CompioConnectionIo::new(reads.clone());
+                io.attach_file(std::fs::File::open(path).unwrap());
+                io.read_local_file(0, 4, 4).await.unwrap();
+
+                let progress = SendProgress::new();
+                let started = Instant::now();
+                let taking = async {
+                    loop {
+                        progress.sent();
+                        compio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                };
+                let waiting = async {
+                    compio::time::sleep(idle).await;
+                    reads.bytes(4).await
+                };
+                let others = futures::future::join(taking, waiting);
+                let overdue = overdue_send(&progress, &io, settings);
+                futures::pin_mut!(others, overdue);
+                futures::future::select(overdue, others).await;
+                started.elapsed()
+            }
+        };
+
+        let (early, late) = runtime.block_on(async {
+            let late = TIMEOUT + Duration::from_millis(100);
+            futures::join!(overdue_after(Duration::ZERO), overdue_after(late))
+        });
+        for took in [early, late] {
+            assert!(took >= TIMEOUT, "closed after {took:?}");
+            assert!(took < TIMEOUT * 7 / 5, "closed after {took:?}");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_slow_peer_that_holds_up_reads_has_the_timeout_for_its_response() {
+        if ring_runtime().is_none() {
+            return;
+        }
+        let path = temp_file(&vec![1; BUDGET]);
+        let probe = Arc::new(ShardProbe::default());
+        let waiting = waiting_client(path.clone(), WAIT / 2);
+        let file = path.clone();
+        let slow = Box::new(move |mut client: TcpStream| {
+            attach_file(&mut client, &file);
+            send(&mut client, &request(READ_BUDGET, 2, b""));
+            assert!(take_slowly(&mut client, BUDGET_FRAME) < BUDGET_FRAME);
+        });
+
+        let served = serve_clients(&probe, SHORT_TIMEOUT * 2, STALL_LIMIT, vec![slow, waiting]);
+
+        let error = served[0].as_ref().unwrap_err().to_string();
+        assert!(error.contains("did not take"), "{error}");
+        assert!(served[1].is_ok());
         std::fs::remove_file(path).unwrap();
     }
 }

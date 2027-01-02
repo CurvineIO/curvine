@@ -14,14 +14,16 @@
 
 //! Types of the `MessageHandler` hooks that run on a Compio shard.
 
+use super::compio_admission::ReadAdmission;
 use super::compio_file::CompioLocalFile;
 use crate::message::Message;
 use bytes::BytesMut;
 use curvine_io::{IOError, IOResult};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs::File;
-use std::marker::PhantomData;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
+use tokio::sync::OwnedSemaphorePermit;
 
 /// What `MessageHandler::compio_handle` did with a request.
 pub enum CompioDispatch {
@@ -40,14 +42,19 @@ pub enum CompioDispatch {
 /// holds at most one local file, the one the connection is reading.
 pub struct CompioConnectionIo {
     file: RefCell<Option<CompioLocalFile>>,
-    _shard_bound: PhantomData<Rc<()>>,
+    reads: Rc<ReadAdmission>,
+    /// Byte budget of the read buffers in the response being built.
+    held: RefCell<Option<OwnedSemaphorePermit>>,
+    read_time: Cell<Duration>,
 }
 
 impl CompioConnectionIo {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(reads: Rc<ReadAdmission>) -> Self {
         Self {
             file: RefCell::new(None),
-            _shard_bound: PhantomData,
+            reads,
+            held: RefCell::new(None),
+            read_time: Cell::new(Duration::ZERO),
         }
     }
 
@@ -62,22 +69,66 @@ impl CompioConnectionIo {
     }
 
     /// Read exactly `len` bytes of the attached file, starting at `offset`, on
-    /// this shard's ring. The file's cursor is neither used nor moved.
+    /// this shard's ring. The file's cursor is neither used nor moved. Fails
+    /// without an attached file, or if the file ends first.
     ///
-    /// Fails without an attached file, or if the file ends first. `len` is
-    /// allocated up front, so the caller has to bound it.
-    pub async fn read_local_file(&self, offset: u64, len: usize) -> IOResult<BytesMut> {
+    /// Waits for the shard's limits. `response_len` is what the response will
+    /// hold, for a caller that pads the bytes read; the larger of the two counts
+    /// against the byte budget until the response is sent, and the buffer has
+    /// room for it, so padding does not allocate again. Call it once for a
+    /// request: connections that each hold some budget and wait for more could
+    /// wait forever.
+    pub async fn read_local_file(
+        &self,
+        offset: u64,
+        len: usize,
+        response_len: usize,
+    ) -> IOResult<BytesMut> {
         let file = self.file.borrow().clone();
         let file = file.ok_or_else(|| IOError::create("no file is attached to the connection"))?;
-        file.read_exact(offset, len).await
+
+        let bytes = self.reads.bytes(len.max(response_len)).await?;
+        // Before the bytes are stored, so a read given up here returns them.
+        let _operation = self.reads.operation().await?;
+
+        let mut held = self.held.take();
+        match &mut held {
+            Some(held) => held.merge(bytes),
+            None => held = Some(bytes),
+        }
+        self.held.replace(held);
+
+        let started = Instant::now();
+        let data = file.read_exact(offset, len, response_len).await;
+        self.read_time.set(started.elapsed());
+        data
+    }
+
+    /// How long the last [`Self::read_local_file`] spent on the file, without
+    /// its wait for the shard's limits.
+    pub fn last_read_time(&self) -> Duration {
+        self.read_time.get()
+    }
+
+    /// Whether the response being sent keeps other reads of the shard waiting.
+    pub(super) fn holds_up_reads(&self) -> bool {
+        self.held.borrow().is_some() && self.reads.is_waited_for()
+    }
+
+    /// Return the byte budget, once the response is sent or given up.
+    pub(super) fn release_reads(&self) {
+        self.held.take();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::CompioConnectionIo;
+    use crate::server::compio_admission::ReadAdmission;
     use crate::server::compio_test_util::{ring_runtime, temp_file};
     use std::fs::File;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn attaching_replaces_the_file_and_clearing_releases_it() {
@@ -86,20 +137,76 @@ mod tests {
         };
         let first = temp_file(b"first");
         let second = temp_file(b"other");
-        let io = CompioConnectionIo::new();
+        let io = CompioConnectionIo::new(Rc::new(ReadAdmission::new(1, 1024)));
 
         runtime.block_on(async {
             for path in [&first, &second] {
                 io.attach_file(File::open(path).unwrap());
-                let data = io.read_local_file(0, 5).await.unwrap();
+                let data = io.read_local_file(0, 5, 5).await.unwrap();
                 assert_eq!(&data[..], &std::fs::read(path).unwrap()[..]);
             }
             io.clear_file();
-            let error = io.read_local_file(0, 5).await.unwrap_err();
+            let error = io.read_local_file(0, 5, 5).await.unwrap_err();
             assert!(error.to_string().contains("no file is attached"), "{error}");
         });
 
         std::fs::remove_file(first).unwrap();
         std::fs::remove_file(second).unwrap();
+    }
+
+    #[test]
+    fn the_read_buffer_has_room_for_the_padded_response() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let path = temp_file(b"first");
+        let io = CompioConnectionIo::new(Rc::new(ReadAdmission::new(1, 1024)));
+        io.attach_file(File::open(&path).unwrap());
+
+        runtime.block_on(async {
+            // The second read is entirely in the padding.
+            for len in [5, 0] {
+                let data = io.read_local_file(0, len, 100).await.unwrap();
+                assert_eq!(&data[..], &b"first"[..len]);
+                assert!(data.capacity() >= 100, "{}", data.capacity());
+            }
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn the_wait_for_the_limits_is_not_counted_as_read_time() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        const WAIT: Duration = Duration::from_millis(200);
+        let path = temp_file(b"first");
+        let reads = Rc::new(ReadAdmission::new(1, 5));
+        let holder = CompioConnectionIo::new(reads.clone());
+        let waiter = CompioConnectionIo::new(reads);
+        holder.attach_file(File::open(&path).unwrap());
+        waiter.attach_file(File::open(&path).unwrap());
+
+        runtime.block_on(async {
+            // Takes the whole byte budget until it is released.
+            holder.read_local_file(0, 5, 5).await.unwrap();
+            let release = async {
+                compio::time::sleep(WAIT).await;
+                holder.release_reads();
+            };
+            let started = Instant::now();
+            // Timed here: the join also waits for the release.
+            let read = async {
+                let data = waiter.read_local_file(0, 5, 5).await;
+                (data, started.elapsed())
+            };
+            let ((data, waited), ()) = futures::join!(read, release);
+
+            assert_eq!(&data.unwrap()[..], b"first");
+            assert!(waited >= WAIT, "did not wait");
+            assert!(waiter.last_read_time() < WAIT);
+        });
+
+        std::fs::remove_file(path).unwrap();
     }
 }

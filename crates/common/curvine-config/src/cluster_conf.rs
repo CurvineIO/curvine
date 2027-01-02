@@ -561,6 +561,8 @@ mod tests {
             event_interval: 16,
             max_connections_per_shard: 64,
             max_frame_size: 8 * 1024 * 1024,
+            max_read_ops_per_shard: 32,
+            max_read_bytes_per_shard: "64MB".to_string(),
         };
 
         let encoded = toml::to_string(&conf).unwrap();
