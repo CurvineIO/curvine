@@ -97,6 +97,9 @@ impl ServerConf {
     pub fn validate(&self) -> IOResult<()> {
         self.network_backend.validate()?;
         match self.network_backend {
+            NetworkBackend::Tokio if self.compio.splice_read => {
+                err_box!("compio.splice_read needs network_backend = \"compio\"")
+            }
             NetworkBackend::Tokio => Ok(()),
             NetworkBackend::Compio => self.validate_compio(),
         }
@@ -171,6 +174,20 @@ mod tests {
         conf.compio.shards = 0;
         conf.compio.ring_capacity = 0;
         conf.validate().unwrap();
+    }
+
+    #[test]
+    fn compio_splice_read_requires_the_compio_backend() {
+        let mut conf = conf();
+        assert!(!conf.compio.splice_read);
+        conf.compio.splice_read = true;
+        let error = conf.validate().unwrap_err().to_string();
+        assert!(error.contains("compio.splice_read"), "{error}");
+
+        // Independent of the splice of the Tokio path.
+        conf.network_backend = NetworkBackend::Compio;
+        assert!(!conf.enable_splice);
+        conf.validate_compio().unwrap();
     }
 
     #[test]

@@ -41,6 +41,10 @@ pub struct WorkerMetrics {
     pub(crate) compio_read_bytes: Counter,
     #[cfg(all(feature = "compio-net", target_os = "linux"))]
     pub(crate) compio_forwarded_requests: Counter,
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    pub(crate) compio_splice_read_count: Counter,
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    pub(crate) compio_splice_read_fallbacks: Counter,
     pub(crate) checksum_invalidated_count: Counter,
     pub(crate) truncated_invalidated_count: Counter,
     pub(crate) replication_bytes_total: Counter,
@@ -120,6 +124,16 @@ impl WorkerMetrics {
             compio_forwarded_requests: m::new_counter(
                 "compio_forwarded_requests",
                 "Requests a Compio shard received and handed to Tokio",
+            )?,
+            #[cfg(all(feature = "compio-net", target_os = "linux"))]
+            compio_splice_read_count: m::new_counter(
+                "compio_splice_read_count",
+                "Reads sent from the block file by splice on a Compio shard",
+            )?,
+            #[cfg(all(feature = "compio-net", target_os = "linux"))]
+            compio_splice_read_fallbacks: m::new_counter(
+                "compio_splice_read_fallbacks",
+                "Reads that could be spliced and were read into a buffer instead",
             )?,
             read_error_count: m::new_counter_vec(
                 "read_error_count",

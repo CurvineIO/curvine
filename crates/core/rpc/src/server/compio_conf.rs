@@ -73,6 +73,18 @@ pub struct CompioConf {
     /// Not counted: with `block_checksum_verify`, each open read session can also
     /// keep the rest of its last checksum chunk, under 64KB by default.
     pub max_read_bytes_per_shard: String,
+    /// Send a block read from the page cache to the socket with splice, without
+    /// a copy through the Worker. Off by default, and independent of
+    /// `worker.enable_splice`. Verified reads, reads reaching into a sparse tail,
+    /// reads too large for a pipe of 1MB and files that cannot be spliced are
+    /// read into a buffer as before.
+    ///
+    /// Each response holds one of the shard's `max_read_ops_per_shard` pipes
+    /// until it is sent. A Worker without `CAP_SYS_RESOURCE` may get fewer large
+    /// pipes than that, see `/proc/sys/fs/pipe-user-pages-soft`; reads without
+    /// one are read into a buffer. Pipes not in use are kept up to a capacity of
+    /// 32MB for all shards, and 8MB for each.
+    pub splice_read: bool,
 }
 
 impl Default for CompioConf {
@@ -87,6 +99,7 @@ impl Default for CompioConf {
             max_frame_size: MAX_FRAME_SIZE as usize,
             max_read_ops_per_shard: 256,
             max_read_bytes_per_shard: "256MB".to_string(),
+            splice_read: false,
         }
     }
 }

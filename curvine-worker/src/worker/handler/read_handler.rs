@@ -304,6 +304,30 @@ impl ReadHandler {
         Ok(msg.success_with_data(None, region))
     }
 
+    /// The second half for a planned read staged for splice, which is sent
+    /// from the file.
+    #[cfg(all(feature = "compio-net", target_os = "linux"))]
+    pub(crate) fn finish_splice_read(
+        &mut self,
+        msg: &Message,
+        read: PositionalRead,
+        used_us: u64,
+    ) -> FsResult<()> {
+        let file = try_option_mut!(self.file);
+        let context = try_option_mut!(self.context);
+        Self::check_context(context, msg)?;
+
+        let len = read.response_len();
+        file.finish_splice_read(read)
+            .inspect_err(|e| Self::record_read_error(self.metrics, context.dir_id, e))?;
+
+        self.record_read(len, used_us);
+        self.metrics.compio_read_count.inc();
+        self.metrics.compio_read_bytes.inc_by(len as i64);
+        self.metrics.compio_splice_read_count.inc();
+        Ok(())
+    }
+
     pub fn complete(&mut self, msg: &Message) -> FsResult<Message> {
         let _block_id = match &self.context {
             Some(v) => {

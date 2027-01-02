@@ -277,6 +277,12 @@ impl PositionalRead {
     pub fn device_len(&self) -> usize {
         self.device_len
     }
+
+    /// Whether the result is the file's own bytes, with nothing to verify, cut
+    /// or pad, so that they can be sent without being read into memory.
+    pub fn is_splicable(&self) -> bool {
+        matches!(self.source, ReadSource::Device) && self.physical == self.len && self.len > 0
+    }
 }
 
 /// Block-relative read session produced by layout.
@@ -492,14 +498,7 @@ impl BlockReadContext {
     /// verify them if the session does, append the sparse tail and move the
     /// cursor.
     pub fn finish_read(&mut self, read: PositionalRead, data: BytesMut) -> IOResult<DataSlice> {
-        if read.block_start != self.block_pos {
-            return err_box!(
-                "read of block {} planned at {} finished at {}",
-                self.device.path(),
-                read.block_start,
-                self.block_pos
-            );
-        }
+        self.check_planned_at_cursor(&read)?;
         if data.len() != read.device_len {
             return err_box!(
                 "short physical read: expected {}, got {}, block {} position {}",
@@ -524,14 +523,45 @@ impl BlockReadContext {
             DataSlice::Buffer(buf)
         };
 
+        self.advance(read.len)?;
+        Ok(region)
+    }
+
+    /// Complete a planned read whose bytes were sent from the file: move the
+    /// cursor.
+    pub fn finish_splice_read(&mut self, read: PositionalRead) -> IOResult<()> {
+        self.check_planned_at_cursor(&read)?;
+        if !read.is_splicable() {
+            return err_box!(
+                "read of block {} at {} cannot be spliced",
+                self.device.path(),
+                read.block_start
+            );
+        }
+        self.advance(read.len)
+    }
+
+    fn check_planned_at_cursor(&self, read: &PositionalRead) -> IOResult<()> {
+        if read.block_start != self.block_pos {
+            return err_box!(
+                "read of block {} planned at {} finished at {}",
+                self.device.path(),
+                read.block_start,
+                self.block_pos
+            );
+        }
+        Ok(())
+    }
+
+    fn advance(&mut self, len: usize) -> IOResult<()> {
         // Not `seek_to`: a sequential read keeps the verified cache.
-        let end = self.block_pos + read.len as i64;
+        let end = self.block_pos + len as i64;
         self.device.seek(absolute_offset(
             self.device_base,
             end.min(self.physical_len),
         )?)?;
         self.block_pos = end;
-        Ok(region)
+        Ok(())
     }
 
     /// `[start, end)` of the block, if it is already verified.
@@ -919,6 +949,38 @@ mod tests {
         context.seek_to(5)?;
         assert!(context.finish_read(stale, BytesMut::zeroed(4)).is_err());
         assert_eq!(context.block_pos(), 5);
+        remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn only_whole_device_ranges_are_spliced() -> Result<(), Box<dyn std::error::Error>> {
+        let path = Utils::test_file();
+        ensure_parent(&path)?;
+        std::fs::write(&path, b"0123456789")?;
+        // 6 physical bytes of 10.
+        let mut context = BlockReadContext::with_physical(shared_read_device(&path)?, 0, 10, 6, 0)?;
+
+        let read = context.plan_read(4)?;
+        assert!(read.is_splicable());
+        context.finish_splice_read(read)?;
+        assert_eq!(context.block_pos(), 4);
+
+        // One that reaches into the sparse tail has to be padded.
+        let padded = context.plan_read(4)?;
+        assert!(!padded.is_splicable());
+        assert!(context.finish_splice_read(padded).is_err());
+        assert_eq!(context.block_pos(), 4);
+
+        context.seek_to(0)?;
+        let stale = context.plan_read(2)?;
+        context.seek_to(1)?;
+        assert!(context.finish_splice_read(stale).is_err());
+
+        let data = b"0123456789abcdef";
+        let (verified_path, verified) = verified_reader(data, data.len() as i64, 1)?;
+        assert!(!verified.plan_read(4)?.is_splicable());
+        remove_file(verified_path)?;
         remove_file(path)?;
         Ok(())
     }

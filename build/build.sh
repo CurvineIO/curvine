@@ -686,6 +686,13 @@ append_extra_features() {
           remember_skipped_server_native_feature "$feature"
         fi
         ;;
+      compio-net|curvine-server/compio-net)
+        if [ "$scope" = "server-native" ] || [ "$scope" = "tests" ]; then
+          add_feature "curvine-server/compio-net"
+        else
+          remember_skipped_server_native_feature "$feature"
+        fi
+        ;;
       curvine-ufs/oss-hdfs|curvine-ufs/opendal-s3|curvine-ufs/opendal-oss|curvine-ufs/opendal-gcs|curvine-ufs/opendal-azblob|curvine-ufs/opendal-cos|curvine-ufs/opendal-hdfs|curvine-ufs/opendal-webhdfs|curvine-ufs/opendal-hdfs-native|curvine-ufs/cosn)
         echo "Error: ${feature} does not enable the corresponding client adapter; use --ufs instead" >&2
         exit 1
@@ -929,7 +936,14 @@ if [ $ENABLE_SPDK_RDMA -eq 1 ]; then
   add_feature "curvine-server/spdk-rdma"
 fi
 TEST_FEATURES=("${FEATURES[@]}")
-OBJECT_FEATURES=("${FEATURES[@]}")
+# The gateway does not depend on curvine-server, so Cargo rejects its features.
+OBJECT_FEATURES=()
+for feature in "${FEATURES[@]}"; do
+  case "$feature" in
+    curvine-server/*) ;;
+    *) OBJECT_FEATURES+=("$feature") ;;
+  esac
+done
 
 if [ ${#CLIENT_SKIPPED_SERVER_NATIVE_FEATURES[@]} -gt 0 ]; then
   echo "Client artifacts skip server-native features: ${CLIENT_SKIPPED_SERVER_NATIVE_FEATURES[*]}"

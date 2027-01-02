@@ -147,16 +147,18 @@ impl MessageHandler for WorkerHandler {
             Worker::get_metrics()?.compio_forwarded_requests.inc();
             return Ok(CompioDispatch::Forward(msg));
         }
-        let response = match msg.request_status() {
+        let reply = match msg.request_status() {
             RequestStatus::Running => self.read_on_shard(&msg, io).await,
-            status => self.session_on_shard(&msg, status, io),
+            status => self
+                .session_on_shard(&msg, status, io)
+                .map(CompioDispatch::Handled),
         };
         // A request of another session ends this one, whose file must not stay
         // open. After any other error the session goes on.
-        if response.is_err() && self.handler.lock().is_none() {
+        if reply.is_err() && self.handler.lock().is_none() {
             io.clear_file();
         }
-        Ok(CompioDispatch::Handled(response?))
+        reply
     }
 }
 
@@ -209,22 +211,49 @@ impl WorkerHandler {
         Ok(response)
     }
 
-    /// One chunk of the open session, read on the shard's ring. The session lock
-    /// is not held across the read.
+    /// One chunk of the open session, read or spliced on the shard's ring. The
+    /// session lock is not held across the file I/O.
     #[cfg(all(feature = "compio-net", target_os = "linux"))]
-    async fn read_on_shard(&self, msg: &Message, io: &CompioConnectionIo) -> FsResult<Message> {
+    async fn read_on_shard(
+        &self,
+        msg: &Message,
+        io: &CompioConnectionIo,
+    ) -> FsResult<CompioDispatch> {
         self.before_dispatch(msg)?;
         let read = self.with_reader(msg, |reader| reader.plan_read(msg))?;
+        // Not the wait for the shard's limits, which would look like a slow disk.
+        let used_us = || io.last_read_time().as_micros() as u64;
+
+        let mut failed = None;
+        if io.splice_enabled() && read.is_splicable() {
+            let response = msg.success();
+            let staged = io
+                .splice_local_file(&response, read.device_offset(), read.device_len())
+                .await;
+            match staged {
+                Ok(Some(spliced)) => {
+                    self.with_reader(msg, |reader| {
+                        reader.finish_splice_read(msg, read, used_us())
+                    })?;
+                    return Ok(CompioDispatch::Splice(spliced));
+                }
+                Ok(None) => Worker::get_metrics()?.compio_splice_read_fallbacks.inc(),
+                Err(error) => failed = Some(error),
+            }
+        }
 
         // A range in the sparse tail, or one already verified, has no bytes to
         // read, but its response still counts against the byte budget.
-        let data = io
-            .read_local_file(read.device_offset(), read.device_len(), read.response_len())
-            .await;
-        // Not the wait for the shard's limits, which would look like a slow disk.
-        let used_us = io.last_read_time().as_micros() as u64;
-
-        self.with_reader(msg, |reader| reader.finish_read(msg, read, data, used_us))
+        let data = match failed {
+            Some(error) => Err(error),
+            None => {
+                io.read_local_file(read.device_offset(), read.device_len(), read.response_len())
+                    .await
+            }
+        };
+        let response =
+            self.with_reader(msg, |reader| reader.finish_read(msg, read, data, used_us()))?;
+        Ok(CompioDispatch::Handled(response))
     }
 
     #[cfg(all(feature = "compio-net", target_os = "linux"))]

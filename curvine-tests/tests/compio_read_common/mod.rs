@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! A Tokio client against a Worker that serves its blocks on Compio shards.
-//! Shared by the plain and the verified run, which need a process each.
+//! Shared by the plain, verified and splice runs, which need a process each.
 
 use bytes::BytesMut;
 use curvine_config::ClusterConf;
@@ -52,6 +52,8 @@ struct Reads {
     shard_sessions: i64,
     /// Requests a shard received and could not serve itself.
     forwarded: i64,
+    spliced: i64,
+    splice_fallbacks: i64,
 }
 
 /// A Worker counter. It is a total of this process.
@@ -75,6 +77,8 @@ impl Reads {
             on_shard_bytes: value("compio_read_bytes"),
             shard_sessions: value("compio_read_sessions"),
             forwarded: value("compio_forwarded_requests"),
+            spliced: value("compio_splice_read_count"),
+            splice_fallbacks: value("compio_splice_read_fallbacks"),
         })
     }
 }
@@ -141,7 +145,45 @@ async fn read_to_end(reader: &mut impl Reader) -> CommonResult<Vec<u8>> {
     }
 }
 
-pub fn run(verify: bool) -> CommonResult<()> {
+/// Read the whole of `path` with a client that asks for `chunk` bytes at a time,
+/// and return what the Worker counted for it.
+async fn read_in_chunks(
+    testing: &Testing,
+    path: &Path,
+    expected: &[u8],
+    chunk: usize,
+) -> CommonResult<Reads> {
+    let mut conf = testing.get_active_cluster_conf()?;
+    conf.client.read_chunk_size = chunk;
+    conf.client.read_chunk_size_str = format!("{}KB", chunk / 1024);
+    // Derived again, as it must be a multiple of the chunk size.
+    conf.client.read_slice_size = 0;
+    conf.client.read_slice_size_str = "0".to_string();
+    conf.client.init()?;
+    let fs = testing.get_fs(None, Some(conf))?;
+    let before = Reads::now()?;
+
+    let mut reader = fs.open(path).await?;
+    let mut content = vec![0; expected.len()];
+    reader.read_full(&mut content).await?;
+    assert!(content == expected, "with chunks of {chunk}");
+    reader.complete().await?;
+
+    let after = Reads::now()?;
+    Ok(Reads {
+        all: after.all - before.all,
+        all_bytes: after.all_bytes - before.all_bytes,
+        on_shard: after.on_shard - before.on_shard,
+        on_shard_bytes: after.on_shard_bytes - before.on_shard_bytes,
+        shard_sessions: after.shard_sessions - before.shard_sessions,
+        forwarded: after.forwarded - before.forwarded,
+        spliced: after.spliced - before.spliced,
+        splice_fallbacks: after.splice_fallbacks - before.splice_fallbacks,
+    })
+}
+
+/// `verify` checks block checksums on read, `splice` enables `compio.splice_read`.
+pub fn run(verify: bool, splice: bool) -> CommonResult<()> {
     if !io_uring_available() {
         let required = std::env::var("CURVINE_REQUIRE_IO_URING").as_deref() == Ok("1");
         assert!(!required, "io_uring is required but unavailable");
@@ -159,6 +201,7 @@ pub fn run(verify: bool) -> CommonResult<()> {
             conf.worker.network_backend = NetworkBackend::Compio;
             conf.worker.io_stage_metrics_enabled = verify;
             conf.worker.compio.ring_capacity = 256;
+            conf.worker.compio.splice_read = splice;
             // Asks for file-backed read payloads on Tokio, which a shard does not use.
             conf.worker.enable_send_file = true;
             conf.client.short_circuit = false;
@@ -172,9 +215,11 @@ pub fn run(verify: bool) -> CommonResult<()> {
     rt.block_on(async {
         let fs = testing.get_fs(Some(rt.clone()), Some(testing.get_active_cluster_conf()?))?;
         let path = Path::from_str("/compio_shard_read.data")?;
-        let expected: Vec<u8> = (0..4 * 1024 * 1024 + 17)
-            .map(|index: usize| ((index * 31 + 7) & 0xff) as u8)
+        // Numbered, so that no two chunks are the same.
+        let mut expected: Vec<u8> = (0..1024 * 1024 + 5_u32)
+            .flat_map(u32::to_le_bytes)
             .collect();
+        expected.truncate(4 * 1024 * 1024 + 17);
 
         let mut writer = fs.create(&path, true).await?;
         writer.write(&expected).await?;
@@ -216,6 +261,33 @@ pub fn run(verify: bool) -> CommonResult<()> {
             assert!(error.to_string().contains("req_id mismatch"), "{error}");
             let open = open_block_files(data_dir);
             assert!(open.is_empty(), "left open after an error: {open:?}");
+        }
+
+        // Every read so far is a whole range of the block file.
+        let plain = Reads::now()?;
+        let spliced = if splice && !verify {
+            plain.on_shard - before.on_shard
+        } else {
+            0
+        };
+        assert_eq!(plain.spliced - before.spliced, spliced);
+        assert_eq!(plain.splice_fallbacks, before.splice_fallbacks);
+
+        if splice && !verify {
+            // Larger than a new pipe, which is grown for them.
+            let large = read_in_chunks(&testing, &path, &expected, 256 * 1024).await?;
+            assert!(large.spliced > 0);
+            assert_eq!(large.spliced, large.on_shard);
+            assert_eq!(large.splice_fallbacks, 0);
+            // Larger than any pipe: read into a buffer. The file's short last
+            // chunk still fits one.
+            let oversized = read_in_chunks(&testing, &path, &expected, 2048 * 1024).await?;
+            assert!(oversized.splice_fallbacks > 0);
+            assert_eq!(
+                oversized.spliced + oversized.splice_fallbacks,
+                oversized.on_shard
+            );
+            assert_eq!(oversized.on_shard_bytes, expected.len() as i64);
         }
 
         // Only the logical length grows, so the Worker has no bytes for the tail.
