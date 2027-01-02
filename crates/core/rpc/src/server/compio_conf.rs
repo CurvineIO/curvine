@@ -28,8 +28,9 @@ const MAX_COMMAND_CAPACITY: usize = 1 << 16;
 const MAX_CONNECTIONS: usize = (1 << 16) - 1;
 /// Room for the error response that replaces a response over the frame limit.
 const MIN_FRAME_SIZE: usize = 1024;
-/// The byte budget has to hold the largest block read a client may ask for.
-const MIN_READ_BYTES: u64 = 16 * ByteUnit::MB;
+/// The byte budget has to hold the largest block read a client may ask for,
+/// 16MB, also when verifying it needs the whole checksum chunks around it.
+const MIN_READ_BYTES: u64 = 32 * ByteUnit::MB;
 /// Budget units are taken with a `u32`.
 const MAX_READ_BYTES: u64 = u32::MAX as u64;
 const MAX_READ_OPS: usize = 1 << 16;
@@ -68,6 +69,9 @@ pub struct CompioConf {
     /// is sent, such as "256MB". Further reads wait. While they do, a client that
     /// takes nothing of its response for 30 seconds is disconnected, and so is
     /// one that needs longer than the server's timeout for a whole response.
+    ///
+    /// Not counted: with `block_checksum_verify`, each open read session can also
+    /// keep the rest of its last checksum chunk, under 64KB by default.
     pub max_read_bytes_per_shard: String,
 }
 
@@ -105,7 +109,7 @@ impl CompioConf {
                 Ok(bytes.as_byte() as usize)
             }
             _ => err_box!(
-                "compio.max_read_bytes_per_shard must be a size between 16MB and 4095MB, not {:?}",
+                "compio.max_read_bytes_per_shard must be a size between 32MB and 4095MB, not {:?}",
                 size
             ),
         }
@@ -198,7 +202,7 @@ mod tests {
             };
             assert!(error(&conf).contains("compio.max_read_ops_per_shard"));
         }
-        for bytes in ["", "lots", "0", "15MB", "4GB"] {
+        for bytes in ["", "lots", "0", "31MB", "4GB"] {
             let conf = CompioConf {
                 max_read_bytes_per_shard: bytes.to_string(),
                 ..Default::default()
@@ -209,7 +213,7 @@ mod tests {
             );
         }
         let conf = CompioConf {
-            max_read_bytes_per_shard: "16MB".to_string(),
+            max_read_bytes_per_shard: "32MB".to_string(),
             ..Default::default()
         };
         conf.validate().unwrap();

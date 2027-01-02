@@ -1133,9 +1133,10 @@ mod tests {
     /// Reads `FILE_RANGE` of the attached file.
     const READ: i8 = 19;
     const FILE_RANGE: (u64, usize) = (64 * 1024, 128 * 1024);
-    /// Reads the smallest byte budget a shard may have, all of it.
+    /// Takes all of the smallest byte budget a shard may have, and answers with
+    /// half of it, as much as a frame can carry.
     const READ_BUDGET: i8 = 20;
-    const BUDGET: usize = 16 * 1024 * 1024;
+    const BUDGET: usize = 32 * 1024 * 1024;
 
     #[derive(Default)]
     struct ShardProbe {
@@ -1232,7 +1233,7 @@ mod tests {
                         msg.success_with_data(None, DataSlice::Buffer(data))
                     }
                     READ_BUDGET => {
-                        let data = io.read_local_file(0, BUDGET, BUDGET).await?;
+                        let data = io.read_local_file(0, BUDGET / 2, BUDGET).await?;
                         msg.success_with_data(None, DataSlice::Buffer(data))
                     }
                     _ => return Ok(CompioDispatch::Forward(msg)),
@@ -1625,9 +1626,9 @@ mod tests {
         if ring_runtime().is_none() {
             return;
         }
-        let path = temp_file(&vec![1; BUDGET]);
+        let path = temp_file(&vec![1; BUDGET / 2]);
         let mut conf = compio_conf();
-        conf.compio.max_read_bytes_per_shard = "16MB".to_string();
+        conf.compio.max_read_bytes_per_shard = "32MB".to_string();
         let server = ShardServer::start(conf);
         let (mut first, mut second) = (server.connect(), server.connect());
 
@@ -1636,7 +1637,7 @@ mod tests {
             let attach = request(ATTACH, 1, path.to_str().unwrap().as_bytes());
             assert!(call(client, &attach).is_success());
             let response = call(client, &request(READ_BUDGET, 2, b""));
-            assert_eq!(response.data_len(), BUDGET);
+            assert_eq!(response.data_len(), BUDGET / 2);
         }
         std::fs::remove_file(path).unwrap();
     }
@@ -1646,10 +1647,10 @@ mod tests {
         if ring_runtime().is_none() {
             return;
         }
-        let path = temp_file(&vec![1; BUDGET]);
+        let path = temp_file(&vec![1; BUDGET / 2]);
         let mut conf = compio_conf();
         conf.timeout_ms = SHORT_TIMEOUT.as_millis() as u64;
-        conf.compio.max_read_bytes_per_shard = "16MB".to_string();
+        conf.compio.max_read_bytes_per_shard = "32MB".to_string();
         let server = ShardServer::start(conf);
         let attached = |client: &mut TcpStream| {
             let attach = request(ATTACH, 1, path.to_str().unwrap().as_bytes());
@@ -1665,7 +1666,7 @@ mod tests {
         let started = Instant::now();
         let response = call(&mut other, &request(READ_BUDGET, 3, b""));
 
-        assert_eq!(response.data_len(), BUDGET);
+        assert_eq!(response.data_len(), BUDGET / 2);
         assert!(
             started.elapsed() > Duration::from_millis(100),
             "did not wait"
@@ -1757,7 +1758,7 @@ mod tests {
     }
 
     /// The bytes of a `READ_BUDGET` response, which has no header.
-    const BUDGET_FRAME: usize = PROTOCOL_USIZE + BUDGET;
+    const BUDGET_FRAME: usize = PROTOCOL_USIZE + BUDGET / 2;
 
     /// A client that asks for the whole budget once another one holds it.
     fn waiting_client(
@@ -1769,7 +1770,7 @@ mod tests {
             thread::sleep(Duration::from_millis(150));
             let started = Instant::now();
             let response = call(&mut client, &request(READ_BUDGET, 2, b""));
-            assert_eq!(response.data_len(), BUDGET);
+            assert_eq!(response.data_len(), BUDGET / 2);
             let waited = started.elapsed();
             assert!(waited > Duration::from_millis(100), "did not wait");
             assert!(waited < within, "waited for {waited:?}");
@@ -1781,7 +1782,7 @@ mod tests {
         if ring_runtime().is_none() {
             return;
         }
-        let path = temp_file(&vec![1; BUDGET]);
+        let path = temp_file(&vec![1; BUDGET / 2]);
         let probe = Arc::new(ShardProbe::default());
         let file = path.clone();
         let slow = Box::new(move |mut client: TcpStream| {
@@ -1803,7 +1804,7 @@ mod tests {
         if ring_runtime().is_none() {
             return;
         }
-        let path = temp_file(&vec![1; BUDGET]);
+        let path = temp_file(&vec![1; BUDGET / 2]);
         let stalled = |file: std::path::PathBuf, pause: Duration, expected: bool| {
             Box::new(move |mut client: TcpStream| {
                 attach_file(&mut client, &file);
@@ -1894,7 +1895,7 @@ mod tests {
         if ring_runtime().is_none() {
             return;
         }
-        let path = temp_file(&vec![1; BUDGET]);
+        let path = temp_file(&vec![1; BUDGET / 2]);
         let probe = Arc::new(ShardProbe::default());
         let waiting = waiting_client(path.clone(), WAIT / 2);
         let file = path.clone();
