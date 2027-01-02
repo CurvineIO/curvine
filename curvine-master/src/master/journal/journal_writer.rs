@@ -103,7 +103,6 @@ impl JournalWriter {
             .take()
     }
 
-    #[cfg(test)]
     pub(crate) fn clone_confirm(&self) -> Option<JournalConfirm> {
         self.confirm.clone()
     }
