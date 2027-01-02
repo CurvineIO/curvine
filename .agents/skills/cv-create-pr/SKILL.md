@@ -290,7 +290,12 @@ Closes #<issueNumber> / Related to #<n> / No linked issue (small self-contained 
 
 For **bug fixes**, include:
 - Root cause
-- Reproduction steps
+- **Failure story** (required): tell one concrete scenario as a short story a reviewer can replay, not an abstract bug description:
+  - **Setup**: exact minimal steps, configuration, data, and request order that reach the failing state (e.g. mounts/flags, file layout, operations)
+  - **Expected behavior**: what should happen
+  - **Actual behavior**: what happens instead on the base commit, including observed output/errno/state; if behavior varies by mode, ordering, or configuration, show the variants in a `Scenario | Expected | Actual` table
+  - **Reproduction steps**: commands or test entry point that replay the story
+  - See [failure story example](references/pr-story-example.md)
 - Fix approach
 
 For **features**, include:
@@ -373,6 +378,7 @@ gh pr edit <number> --title "..." --body "..."
 - [ ] DCO verified per commit against the actual PR base; after a repair, confirm the GitHub `dco` check on the new head
 - [ ] Sensitive data gate run on the diff **and** on `/tmp/pr_body.md` (PASS recorded)
 - [ ] Tests run and recorded in **Test verified**
+- [ ] Bug fixes include a concrete failure story (setup / expected behavior / actual behavior)
 - [ ] Title matches format; issue number included whenever an issue exists
 - [ ] Issue decision made per the issue linking policy (linked / no issue needed / multi-PR tracking issue)
 - [ ] Changes table covers key modules
