@@ -108,7 +108,7 @@ func MergeVolumeParameters(volumeContext, publishContext map[string]string) map[
 }
 
 // CollectPassthroughParams returns StorageClass/PV keys that should be forwarded to
-// curvine-fuse as --key value pairs. The returned map is unordered; deterministic argv
+// curvine-fuse. The returned map is unordered; deterministic argv
 // ordering is applied in appendPassthroughArgs when building CLI flags.
 func CollectPassthroughParams(volumeContext, publishContext map[string]string) map[string]string {
 	merged := MergeVolumeParameters(volumeContext, publishContext)
@@ -179,7 +179,22 @@ func appendPassthroughArgs(args []string, passthrough map[string]string) []strin
 	sort.Strings(keys)
 	for _, key := range keys {
 		flag := passthroughCLIKey(key)
-		args = append(args, flag, passthrough[key])
+		value := passthrough[key]
+		// FuseMountArgs declares these as SetTrue switches. Other boolean
+		// options such as --direct-io take an explicit value.
+		if key == "debug" || key == "readonly" {
+			switch value {
+			case "true":
+				args = append(args, flag)
+			case "false":
+				// Leave the setting from the shared configuration in effect.
+			default:
+				// Keep invalid input attached to the flag for clap to reject.
+				args = append(args, flag+"="+value)
+			}
+			continue
+		}
+		args = append(args, flag, value)
 	}
 	return args
 }

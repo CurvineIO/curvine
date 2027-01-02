@@ -141,3 +141,34 @@ func TestRejectDisallowedVolumeParameters(t *testing.T) {
 		t.Fatal("expected error for mnt-path in volume context")
 	}
 }
+
+func TestAppendPassthroughArgsFuseSwitches(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		params map[string]string
+		want   []string
+	}{
+		{
+			name:   "enabled switches and value-taking booleans",
+			params: map[string]string{"readonly": "true", "debug": "true", "direct-io": "false", "client.short-circuit": "true"},
+			want:   []string{"--client.short-circuit", "true", "--debug", "--direct-io", "false", "--readonly"},
+		},
+		{
+			name:   "disabled switches",
+			params: map[string]string{"readonly": "false", "debug": "false", "io-threads": "4"},
+			want:   []string{"--io-threads", "4"},
+		},
+		{
+			name:   "invalid switch still reaches CLI validation",
+			params: map[string]string{"readonly": "typo", "debug": "--readonly"},
+			want:   []string{"--debug=--readonly", "--readonly=typo"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := appendPassthroughArgs(nil, tc.params)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

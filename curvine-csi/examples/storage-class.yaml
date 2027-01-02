@@ -5,7 +5,9 @@
 #     master-addrs, fs-path, path-type
 #   Rejected in StorageClass / PV parameters:
 #     mnt-path  (computed internally by the CSI node plugin)
-#   Passthrough (any other non-empty key → curvine-fuse --key value):
+#   Switches: debug and readonly use "true" to pass the flag. "false" omits
+#     it and keeps the setting from the cluster configuration.
+#   Passthrough (other non-empty keys → curvine-fuse --key value):
 #     FUSE mount flags, e.g. io-threads, entry-timeout
 #     ClientConf overrides with client.* prefix, e.g. client.block-size, client.umask
 #
