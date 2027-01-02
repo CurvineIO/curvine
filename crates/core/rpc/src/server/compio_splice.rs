@@ -218,6 +218,10 @@ impl CompioSpliceResponse {
 /// Splice from `pipe` to the non-blocking `socket` on this thread. It does not
 /// wait, as the data is in the pipe already. The ring would hand the splice to a
 /// kernel worker thread, which costs more than the call.
+///
+/// `splice` has no `MSG_NOSIGNAL`: on a closed socket it raises `SIGPIPE`, which
+/// must be ignored to get `EPIPE` here. Rust does that before `main`; a process
+/// that is not started by Rust has to do it itself.
 fn splice_to_socket(pipe: &File, socket: BorrowedFd<'_>, len: usize) -> io::Result<usize> {
     // SAFETY: both descriptors are open for the call, which takes no offsets.
     let sent = unsafe {
