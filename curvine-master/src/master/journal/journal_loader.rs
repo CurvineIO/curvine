@@ -40,7 +40,6 @@ use log::{error, info, warn};
 use raft::eraftpb::{Entry, EntryType};
 use raft::StateRole;
 use std::fs;
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 #[cfg(test)]
@@ -61,7 +60,7 @@ pub struct JournalLoader {
     log_store: LogStore,
     sender: AsyncSender<ApplyMsg>,
     fsm_state: Arc<Mutex<FsmState>>,
-    retain_checkpoint_num: usize,
+    snapshot_manager: SnapshotManager,
     ignore_reply_error: bool,
     batch_size: u64,
     metrics: &'static MasterMetrics,
@@ -81,7 +80,7 @@ impl JournalLoader {
         cluster_conf: &ClusterConf,
     ) -> CommonResult<Self> {
         let rt = conf.create_runtime();
-        let journal_writer = Arc::new(JournalWriter::new(conf)?);
+        let journal_writer = Arc::new(JournalWriter::new(conf, rt.clone())?);
         let log_store = LogStore::from_conf(conf, false);
         Self::build(
             rt,
@@ -167,7 +166,7 @@ impl JournalLoader {
             log_store,
             sender,
             fsm_state,
-            retain_checkpoint_num: conf.retain_checkpoint_num,
+            snapshot_manager: SnapshotManager::new(conf),
             ignore_reply_error: conf.ignore_reply_error,
             batch_size: conf.scan_batch_size,
             metrics: Master::get_metrics()?,
@@ -646,7 +645,7 @@ impl JournalLoader {
         Self::attach_owed_entries(&self.log_store, &dir, &mut data)?;
         Self::publish_owed_payload(&self.metrics.journal_ufs, &data);
 
-        if let Err(e) = self.purge_checkpoint(&dir) {
+        if let Err(e) = self.snapshot_manager.purge_checkpoint(&dir) {
             warn!("purge checkpoint: {}", e);
         }
 
@@ -945,44 +944,6 @@ impl JournalLoader {
     #[doc(hidden)]
     pub fn ufs_loader(&self) -> &UfsLoader {
         &self.ufs_loader
-    }
-
-    // Clean up expired checkpoints.
-    pub fn purge_checkpoint(&self, current_ck: impl AsRef<str>) -> CommonResult<()> {
-        let current_ck = current_ck.as_ref();
-        let ck_dir = match Path::new(current_ck).parent() {
-            None => return Ok(()),
-            Some(v) => v,
-        };
-
-        let current_mtime = match Path::new(current_ck).metadata() {
-            Ok(meta) => FileUtils::mtime(&meta)?,
-            Err(_) => return Ok(()),
-        };
-
-        let mut vec = vec![];
-        for entry in fs::read_dir(ck_dir)? {
-            let entry = entry?;
-            let meta = entry.metadata()?;
-            let mtime = FileUtils::mtime(&meta)?;
-            if mtime < current_mtime {
-                vec.push((mtime, entry.path()));
-            }
-        }
-
-        // Sort oldest-first and keep at most (retain_checkpoint_num - 1) older
-        // checkpoints so that together with current_ck the total is retain_checkpoint_num.
-        vec.sort_by_key(|x| x.0);
-        let keep = self.retain_checkpoint_num.saturating_sub(1);
-        let del_num = vec.len().saturating_sub(keep);
-
-        for (_, path) in vec.iter().take(del_num) {
-            let path = path.as_path();
-            FileUtils::delete_path(path, true)?;
-            info!("delete expired checkpoint: {}", path.to_string_lossy());
-        }
-
-        Ok(())
     }
 
     pub async fn shutdown(&self) -> RaftResult<()> {

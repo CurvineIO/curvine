@@ -97,7 +97,7 @@ impl JournalSystem {
         conf: &ClusterConf,
         rt: Arc<Runtime>,
     ) -> FsResult<JournalWriter> {
-        let writer = JournalWriter::new(&conf.journal)?;
+        let writer = JournalWriter::new(&conf.journal, rt.clone())?;
         if conf.testing {
             return Ok(writer);
         }
