@@ -122,6 +122,11 @@ func (c *K8sClient) GetSecret(ctx context.Context) (*corev1.Secret, error) {
 // the read-modify-write cycle. Updating here with a freshly built object would
 // drop the resourceVersion and every other key.
 func (c *K8sClient) CreateSecret(ctx context.Context, data map[string]string) error {
+	_, err := c.createSecretWithRV(ctx, data)
+	return err
+}
+
+func (c *K8sClient) createSecretWithRV(ctx context.Context, data map[string]string) (string, error) {
 	secretData := make(map[string][]byte)
 	for k, v := range data {
 		secretData[k] = []byte(v)
@@ -140,14 +145,15 @@ func (c *K8sClient) CreateSecret(ctx context.Context, data map[string]string) er
 		Data: secretData,
 	}
 
-	if _, err := c.clientset.CoreV1().Secrets(c.namespace).Create(ctx, secret, metav1.CreateOptions{}); err != nil {
+	created, err := c.clientset.CoreV1().Secrets(c.namespace).Create(ctx, secret, metav1.CreateOptions{})
+	if err != nil {
 		if apierrors.IsAlreadyExists(err) {
-			return err
+			return "", err
 		}
-		return fmt.Errorf("failed to create secret: %w", err)
+		return "", fmt.Errorf("failed to create secret: %w", err)
 	}
 	klog.V(5).Infof("Created Secret: %s/%s", c.namespace, c.secretName)
-	return nil
+	return created.ResourceVersion, nil
 }
 
 // DeleteSecret deletes the mount state Secret
@@ -188,7 +194,12 @@ type SecretDataMutator func(current []byte, exists bool) (next []byte, changed b
 // Secret across every mount, so concurrent Get+Update calls can lose on a
 // resourceVersion conflict; retry those with a fresh read.
 func (c *K8sClient) UpdateSecretData(ctx context.Context, key, value string) error {
-	return c.MutateSecretData(ctx, key, func([]byte, bool) ([]byte, bool, error) {
+	_, err := c.updateSecretDataWithRV(ctx, key, value)
+	return err
+}
+
+func (c *K8sClient) updateSecretDataWithRV(ctx context.Context, key, value string) (string, error) {
+	return c.mutateSecretDataWithRV(ctx, key, func([]byte, bool) ([]byte, bool, error) {
 		return []byte(value), true, nil
 	})
 }
@@ -198,10 +209,15 @@ func (c *K8sClient) UpdateSecretData(ctx context.Context, key, value string) err
 // use this instead of retrying a serialized snapshot, otherwise a retry would
 // overwrite ownership written by another instance between attempts.
 func (c *K8sClient) MutateSecretData(ctx context.Context, key string, mutate SecretDataMutator) error {
+	_, err := c.mutateSecretDataWithRV(ctx, key, mutate)
+	return err
+}
+
+func (c *K8sClient) mutateSecretDataWithRV(ctx context.Context, key string, mutate SecretDataMutator) (string, error) {
 	var lastConflict error
 	for attempt := 1; attempt <= maxSecretUpdateAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return err
+			return "", err
 		}
 		klog.Infof("Getting Secret %s/%s", c.namespace, c.secretName)
 		secret, err := c.GetSecret(ctx)
@@ -212,24 +228,24 @@ func (c *K8sClient) MutateSecretData(ctx context.Context, key string, mutate Sec
 				// read-modify-write cycle instead of failing the mount.
 				next, changed, mutateErr := mutate(nil, false)
 				if mutateErr != nil {
-					return mutateErr
+					return "", mutateErr
 				}
 				if !changed {
-					return nil
+					return "", nil
 				}
 				klog.Infof("Secret %s/%s not found, creating it", c.namespace, c.secretName)
-				createErr := c.CreateSecret(ctx, map[string]string{key: string(next)})
+				rv, createErr := c.createSecretWithRV(ctx, map[string]string{key: string(next)})
 				if createErr == nil {
-					return nil
+					return rv, nil
 				}
 				if apierrors.IsAlreadyExists(createErr) {
 					lastConflict = createErr
 					klog.Warningf("Secret %s/%s was created concurrently, retrying", c.namespace, c.secretName)
 					continue
 				}
-				return fmt.Errorf("failed to create secret: %w", createErr)
+				return "", fmt.Errorf("failed to create secret: %w", createErr)
 			}
-			return fmt.Errorf("failed to get secret: %v", err)
+			return "", fmt.Errorf("failed to get secret: %v", err)
 		}
 
 		var current []byte
@@ -242,10 +258,10 @@ func (c *K8sClient) MutateSecretData(ctx context.Context, key string, mutate Sec
 		}
 		next, changed, mutateErr := mutate(current, keyExists)
 		if mutateErr != nil {
-			return mutateErr
+			return "", mutateErr
 		}
 		if !changed {
-			return nil
+			return secret.ResourceVersion, nil
 		}
 		if secret.Data == nil {
 			secret.Data = make(map[string][]byte)
@@ -253,10 +269,10 @@ func (c *K8sClient) MutateSecretData(ctx context.Context, key string, mutate Sec
 		secret.Data[key] = next
 
 		klog.Infof("Updating Secret %s/%s", c.namespace, c.secretName)
-		_, err = c.clientset.CoreV1().Secrets(c.namespace).Update(ctx, secret, metav1.UpdateOptions{})
+		updated, err := c.clientset.CoreV1().Secrets(c.namespace).Update(ctx, secret, metav1.UpdateOptions{})
 		if err == nil {
 			klog.Infof("Secret %s/%s updated successfully", c.namespace, c.secretName)
-			return nil
+			return updated.ResourceVersion, nil
 		}
 		if apierrors.IsConflict(err) {
 			lastConflict = err
@@ -265,11 +281,11 @@ func (c *K8sClient) MutateSecretData(ctx context.Context, key string, mutate Sec
 			continue
 		}
 		klog.Errorf("Failed to update secret data: %v", err)
-		return fmt.Errorf("failed to update secret data: %v", err)
+		return "", fmt.Errorf("failed to update secret data: %v", err)
 	}
 
 	klog.Errorf("Failed to update secret data after %d attempts: %v", maxSecretUpdateAttempts, lastConflict)
-	return fmt.Errorf("failed to update secret data after %d attempts: %v", maxSecretUpdateAttempts, lastConflict)
+	return "", fmt.Errorf("failed to update secret data after %d attempts: %v", maxSecretUpdateAttempts, lastConflict)
 }
 
 // DecodeBase64Data decodes base64 encoded data from Secret

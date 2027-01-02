@@ -139,7 +139,6 @@ func newMountReconciler(mountState *MountState, fuseManager *FuseManager, tryLoc
 			return func() {}, true, nil
 		}
 	}
-	r.readSecretSnapshot = mountState.readSecretSnapshot
 	if fuseManager != nil {
 		r.stopZeroReference = fuseManager.StopFuseProcessFenced
 		r.cleanupOrphan = fuseManager.cleanupOrphanMount
@@ -179,12 +178,20 @@ func (r *mountReconciler) resetObserved() {
 // cleans a proven pending-teardown, legacy zero-reference or runtime-orphan
 // mount only after it stayed unchanged for the stability window and while its
 // lifecycle lock is free.
+func (r *mountReconciler) readSnapshot(ctx context.Context) ([]*MountInfo, string, error) {
+	if r.readSecretSnapshot != nil {
+		mounts, err := r.readSecretSnapshot(ctx)
+		return mounts, "", err
+	}
+	return r.mountState.readSecretSnapshotWithRV(ctx)
+}
+
 func (r *mountReconciler) ReconcileOnce(ctx context.Context) error {
 	r.runMu.Lock()
 	defer r.runMu.Unlock()
 
 	requestID := generateRequestID()
-	secretMounts, err := r.readSecretSnapshot(ctx)
+	secretMounts, secretRV, err := r.readSnapshot(ctx)
 	if err != nil {
 		r.resetObserved()
 		if errors.Is(err, errMountSecretSnapshotUnavailable) {
@@ -196,17 +203,30 @@ func (r *mountReconciler) ReconcileOnce(ctx context.Context) error {
 
 	memoryMounts := r.mountState.GetAllMounts()
 	if !mountSnapshotsEqual(memoryMounts, secretMounts) {
-		for _, key := range differingMountSnapshotKeys(memoryMounts, secretMounts) {
-			r.emit(reconcileEvent{
-				RequestID: requestID,
-				MountKey:  key,
-				Action:    "validate_snapshot",
-				Result:    "skip_stale",
-				Detail:    "in-memory and Secret mount snapshots differ",
-			})
+		if r.mountState.syncFromNewerSecret(secretMounts, secretRV) {
+			memoryMounts = r.mountState.GetAllMounts()
+			if mountSnapshotsEqual(memoryMounts, secretMounts) {
+				r.emit(reconcileEvent{
+					RequestID: requestID,
+					Action:    "sync_snapshot",
+					Result:    "refreshed",
+					Detail:    fmt.Sprintf("synced in-memory mount state to Secret resourceVersion %s", secretRV),
+				})
+			}
 		}
-		r.resetObserved()
-		return nil
+		if !mountSnapshotsEqual(memoryMounts, secretMounts) {
+			for _, key := range differingMountSnapshotKeys(memoryMounts, secretMounts) {
+				r.emit(reconcileEvent{
+					RequestID: requestID,
+					MountKey:  key,
+					Action:    "validate_snapshot",
+					Result:    "skip_stale",
+					Detail:    "in-memory and Secret mount snapshots differ",
+				})
+			}
+			r.resetObserved()
+			return nil
+		}
 	}
 
 	mountInfoData, err := r.readMountInfo()
@@ -426,7 +446,7 @@ func (r *mountReconciler) cleanupCandidate(ctx context.Context, requestID string
 	defer cancel()
 
 	oldPID := candidate.oldPID
-	freshMounts, err := r.readSecretSnapshot(cleanupCtx)
+	freshMounts, _, err := r.readSnapshot(cleanupCtx)
 	if err != nil {
 		err = fmt.Errorf("read Secret mount snapshot before cleanup: %w", err)
 	} else if candidate.runtimeOrphan {
