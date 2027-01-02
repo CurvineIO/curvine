@@ -17,7 +17,9 @@ use crate::master::journal::{JournalEntry, JournalWriter};
 use crate::master::meta::inode::ttl::TtlBucketList;
 use crate::master::meta::inode::InodeView::{Dir, File, FileEntry};
 use crate::master::meta::inode::*;
-use crate::master::meta::store::{InodeStore, PurgeItem, PurgeTarget, RocksInodeStore};
+use crate::master::meta::store::{
+    InodeStore, LinkAliases, PurgeItem, PurgeTarget, RocksInodeStore,
+};
 use crate::master::meta::{trash, BlockMeta, InodeId, LockValidity};
 use crate::master::quota::eviction::evictor::Evictor;
 use curvine_config::ClusterConf;
@@ -53,6 +55,21 @@ pub struct FsDir {
     preapply_epoch: AtomicCounter,
     /// Width of the `/.Trash/<checkpoint>` directories new entries land in.
     pub(crate) trash_checkpoint_ms: i64,
+    /// The extra names that share an inode, keyed by inode id.
+    ///
+    /// [`Self::link`] stores every additional name as a `FileEntry` edge, while
+    /// the inode itself records only its canonical `(parent, name)`. That is
+    /// enough to walk up from a live canonical edge, but not when the canonical
+    /// name is unlinked and an alias survives: a file handle still names a live
+    /// file and must resolve ([`Self::resolve_live_inode_path`]).
+    ///
+    /// Each recorded edge is a hint. It is re-proved against the parent's live
+    /// edge before it is used, so a stale entry can never name another inode.
+    /// A restore derives the map while it builds the tree: an edge is recorded
+    /// when it names a file but is not the canonical name the file's record
+    /// stores, so single-link files cost nothing and databases written before
+    /// the map existed need no migration.
+    link_aliases: LinkAliases,
 }
 
 #[derive(Default)]
@@ -153,6 +170,7 @@ impl FsDir {
                 .master
                 .trash_checkpoint_interval_ms()
                 .min(i64::MAX as u64) as i64,
+            link_aliases: HashMap::new(),
         };
         fs_dir.update_last_inode_id(last_inode_id)?;
 
@@ -170,6 +188,124 @@ impl FsDir {
 
     pub fn root_dir(&self) -> &InodeView {
         &self.root_dir
+    }
+
+    /// Record that `name` under `parent_id` is an extra link to `inode_id`.
+    fn record_link_alias(&mut self, inode_id: i64, parent_id: i64, name: &str) {
+        let aliases = self.link_aliases.entry(inode_id).or_default();
+        if !aliases.iter().any(|(p, n)| *p == parent_id && n == name) {
+            aliases.push((parent_id, name.to_string()));
+        }
+    }
+
+    /// Drop a recorded alias edge, and the inode's entry once it names none.
+    fn forget_link_alias(&mut self, inode_id: i64, parent_id: i64, name: &str) {
+        if let Some(aliases) = self.link_aliases.get_mut(&inode_id) {
+            aliases.retain(|(p, n)| !(*p == parent_id && n == name));
+            if aliases.is_empty() {
+                self.link_aliases.remove(&inode_id);
+            }
+        }
+    }
+
+    /// Whether `name` under `parent_id` is a recorded extra link of `inode_id`
+    /// rather than its canonical name.
+    fn is_link_alias(&self, inode_id: i64, parent_id: i64, name: &str) -> bool {
+        self.link_aliases
+            .get(&inode_id)
+            .is_some_and(|aliases| aliases.iter().any(|(p, n)| *p == parent_id && n == name))
+    }
+
+    /// The canonical `(parent, name)` the store records for `inode_id`.
+    fn canonical_name(&self, inode_id: i64) -> CommonResult<Option<(i64, String)>> {
+        let Some(inode) = self.store.get_inode(inode_id, None)? else {
+            return Ok(None);
+        };
+        let parent_id = match &inode {
+            Dir(dir) => dir.parent_id(),
+            File(file) => file.parent_id(),
+            FileEntry(_) => return Ok(None),
+        };
+        Ok(Some((parent_id, inode.name().to_string())))
+    }
+
+    /// The canonical name of `inode_id` when `name` under `parent_id` is one of
+    /// its extra links, read before a rename or exchange moves that link.
+    ///
+    /// Moving a link rewrites the inode record under the link's new name, so the
+    /// new name becomes canonical and the old canonical name becomes an extra
+    /// link. The tree cannot tell: a resolved path never ends at a `FileEntry`.
+    /// `None` when `name` is not a recorded alias.
+    fn canonical_name_before_link_move(
+        &self,
+        inode_id: i64,
+        parent_id: i64,
+        name: &str,
+    ) -> CommonResult<Option<(i64, String)>> {
+        if self.is_link_alias(inode_id, parent_id, name) {
+            self.canonical_name(inode_id)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Keep the alias map honest after a rename or exchange moved the extra link
+    /// `name` under `parent_id` onto `new_name` under `new_parent`, which made
+    /// that the canonical name of `inode_id`. The moved name stops being an
+    /// alias. The former canonical name becomes one if it still names the
+    /// inode, unless the link moved onto it and it is canonical again.
+    fn retire_moved_link_alias(
+        &mut self,
+        inode_id: i64,
+        (parent_id, name): (i64, &str),
+        (new_parent, new_name): (i64, &str),
+        former_canonical: (i64, String),
+    ) -> CommonResult<()> {
+        self.forget_link_alias(inode_id, parent_id, name);
+        let (former_parent, former_name) = former_canonical;
+        if (former_parent, former_name.as_str()) != (new_parent, new_name)
+            && self.store.get_child_id(former_parent, &former_name)? == Some(inode_id)
+        {
+            self.record_link_alias(inode_id, former_parent, &former_name);
+        }
+        Ok(())
+    }
+
+    /// The aliases recorded for `inode_id`, in recording order.
+    #[cfg(test)]
+    pub(crate) fn link_aliases_of(&self, inode_id: i64) -> Vec<(i64, String)> {
+        self.link_aliases
+            .get(&inode_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Every recorded alias as `(inode, parent, name)`, sorted: the map's
+    /// content, independent of recording order.
+    #[cfg(test)]
+    pub(crate) fn all_link_aliases(&self) -> Vec<(i64, i64, String)> {
+        let mut all: Vec<_> = self
+            .link_aliases
+            .iter()
+            .flat_map(|(id, names)| names.iter().map(|(p, n)| (*id, *p, n.clone())))
+            .collect();
+        all.sort();
+        all
+    }
+
+    /// The first recorded alias whose edge still names `inode_id`.
+    ///
+    /// The edge is read from the parent that records it, so the answer is a
+    /// proven live name rather than a remembered one. An inode with aliases in
+    /// several directories answers with whichever was recorded first; the
+    /// export's own scope check still decides whether that name is in scope.
+    fn live_link_alias(&self, inode_id: i64) -> CommonResult<Option<(i64, String)>> {
+        for (parent_id, name) in self.link_aliases.get(&inode_id).into_iter().flatten() {
+            if self.store.get_child_id(*parent_id, name)? == Some(inode_id) {
+                return Ok(Some((*parent_id, name.clone())));
+            }
+        }
+        Ok(None)
     }
 
     fn next_inode_id(&self) -> FsResult<i64> {
@@ -233,6 +369,124 @@ impl FsDir {
 
         components.reverse();
         Ok(format!("/{}", components.join("/")))
+    }
+
+    /// Rebuild the current absolute path of an inode by walking parent links and
+    /// proving every edge is still the edge its parent directory stores.
+    ///
+    /// [`Self::get_inode_path`] trusts the parent links recorded on the inodes.
+    /// An unlink removes the parent's edge but leaves the child's own
+    /// `parent_id`/`name` pointing at the deleted entry, so a later rename or
+    /// create at that name can make the recorded path describe a *different*
+    /// inode. A file handle must never follow that: this variant reads the
+    /// parent's live edge for each step and fails instead of guessing.
+    ///
+    /// Errors distinguish the two export verdicts:
+    /// * `FsError::file_not_found` when an inode or ancestor no longer exists.
+    /// * `FsError::file_expired` when the chain cannot be proven — a dangling
+    ///   edge (unlinked, trashed out of scope or re-parented by a bind view),
+    ///   a cycle, or a chain longer than `max_depth`.
+    pub fn resolve_live_inode_path(&self, inode_id: i64, max_depth: usize) -> FsResult<String> {
+        if inode_id == ROOT_INODE_ID {
+            return Ok("/".to_string());
+        }
+
+        let mut current_id = inode_id;
+        let mut components = Vec::new();
+        let mut visited = HashSet::new();
+
+        for _ in 0..=max_depth {
+            if current_id == ROOT_INODE_ID {
+                components.reverse();
+                return Ok(format!("/{}", components.join("/")));
+            }
+
+            if !visited.insert(current_id) {
+                return err_ext!(FsError::file_expired(format!(
+                    "inode_id={} (cycle in parent chain)",
+                    inode_id
+                )));
+            }
+
+            let inode_view = match self.store.get_inode(current_id, None)? {
+                Some(inode_view) => inode_view,
+                None => {
+                    return err_ext!(FsError::file_not_found(format!(
+                        "inode_id={} (missing ancestor {})",
+                        inode_id, current_id
+                    )));
+                }
+            };
+
+            // `InodeView` carries the parent link in its payload, and a FileEntry
+            // placeholder is a link edge rather than a node with ancestry.
+            let parent_id = match &inode_view {
+                Dir(dir) => dir.parent_id(),
+                File(file) => file.parent_id(),
+                FileEntry(_) => {
+                    return err_ext!(FsError::file_expired(format!(
+                        "inode_id={} (unexpected FileEntry '{}')",
+                        inode_id,
+                        inode_view.name()
+                    )))
+                }
+            };
+            if parent_id <= 0 {
+                return err_ext!(FsError::file_expired(format!(
+                    "inode_id={} (no live parent edge)",
+                    inode_id
+                )));
+            }
+
+            // Proof that the parent still names this inode: a hard link that was
+            // never removed satisfies it under its own name, and an unlinked
+            // canonical name does not.
+            if self.store.get_child_id(parent_id, inode_view.name())? != Some(current_id) {
+                return err_ext!(FsError::file_expired(format!(
+                    "inode_id={} (edge {}/{} no longer names it)",
+                    inode_id,
+                    parent_id,
+                    inode_view.name()
+                )));
+            }
+
+            components.push(inode_view.name().to_string());
+            current_id = parent_id;
+        }
+
+        err_ext!(FsError::file_expired(format!(
+            "inode_id={} (ancestor chain exceeds {} levels)",
+            inode_id, max_depth
+        )))
+    }
+
+    /// [`Self::resolve_live_inode_path`], except a target whose canonical name
+    /// was unlinked may answer through a surviving hard link.
+    ///
+    /// The export resolver is the only caller that wants this: a file handle
+    /// still names a live inode when an alias kept it alive, and the alias is
+    /// proved against its parent's live edge before it is used. A caller that
+    /// supplied a path must not reach this — the path it named is exactly what
+    /// must not resolve ([`Self::live_link_alias`] documents the proof).
+    pub fn resolve_live_inode_path_or_alias(
+        &self,
+        inode_id: i64,
+        max_depth: usize,
+    ) -> FsResult<String> {
+        match self.resolve_live_inode_path(inode_id, max_depth) {
+            Err(err @ FsError::Expired(_)) => match self.live_link_alias(inode_id)? {
+                Some((parent_id, name)) => {
+                    let parent = self.resolve_live_inode_path(parent_id, max_depth)?;
+                    Ok(if parent == "/" {
+                        format!("/{}", name)
+                    } else {
+                        format!("{}/{}", parent, name)
+                    })
+                }
+                None => Err(err),
+            },
+            other => other,
+        }
     }
 
     pub fn update_op_id(&self, op_id: u64) {
@@ -364,6 +618,17 @@ impl FsDir {
         let child = target.as_ref();
         let child_name = inp.name();
 
+        // Read before the deletion: the pointer into `inp`'s inodes is dead
+        // afterwards. A removed extra link stops naming its inode. Ask the alias
+        // map rather than the node: a resolved path never ends at a `FileEntry`,
+        // so the node is the linked inode itself. The canonical edge of a
+        // still-linked inode is deliberately kept, because losing it is what
+        // leaves the surviving alias worth resolving.
+        let parent_id = parent.as_ref().id();
+        let removed_alias = self
+            .is_link_alias(child.id(), parent_id, child_name)
+            .then(|| (child.id(), parent_id, child_name.to_string()));
+
         // Handle different types of nodes.
         // An already-expired parent TTL must keep its mtime: the checker can
         // delete child files first, and bumping mtime would un-expire the
@@ -411,6 +676,9 @@ impl FsDir {
 
         // After deletion occurs, the target address cannot be used.
         let _ = parent.delete_child(child.id(), child_name)?;
+        if let Some((inode_id, parent_id, name)) = removed_alias {
+            self.forget_link_alias(inode_id, parent_id, &name);
+        }
         Ok(del_res)
     }
 
@@ -669,6 +937,10 @@ impl FsDir {
             None => return err_ext!(FsError::file_not_found(src_inp.path())),
             Some(v) => v,
         };
+        // `src_inode` and `src_parent` are raw pointers into the tree, and the
+        // delete and the add below move those nodes. The alias update runs after
+        // them, so read what it needs while the pointers are still live.
+        let src_id = src_inode.id();
         if flags.exchange_mode() {
             self.unprotected_exchange(src_inp, dst_inp, mtime, exchange_pre_swap_ids)?;
             return Ok(None);
@@ -678,6 +950,10 @@ impl FsDir {
             None => return err_box!("Parent not exists: {}", src_inp.path()),
             Some(v) => v,
         };
+        let src_parent_id = src_parent.as_ref().id();
+        // Read before the rename rewrites the inode record under the new name.
+        let src_former_canonical =
+            self.canonical_name_before_link_move(src_id, src_parent_id, src_inp.name())?;
 
         let del_res = if let Some(dst_inode) = dst_inp.get_last_inode() {
             let src_is_file = src_inode.is_file();
@@ -714,6 +990,7 @@ impl FsDir {
             Some(v) => v,
             None => return err_box!("Parent {} does not exist", dst_inp.get_parent_path()),
         };
+        let dst_parent_id = dst_parent.as_ref().id();
 
         // Modify the time and name of the rename node.
         let mut new_inode = src_inode.as_ref().clone_metadata();
@@ -785,6 +1062,19 @@ impl FsDir {
         new_inode.adopt_directory_children(detached);
         let _ = dst_parent.add_child(new_inode)?;
 
+        // A renamed extra link is canonical now; see
+        // `canonical_name_before_link_move`. Without this the map keeps the moved
+        // name and misses the former canonical one, so once the new name is gone
+        // the resolver answers `Expired` for a file that is still linked.
+        if let Some(former) = src_former_canonical {
+            self.retire_moved_link_alias(
+                src_id,
+                (src_parent_id, src_inp.name()),
+                (dst_parent_id, dst_inp.name()),
+                former,
+            )?;
+        }
+
         Ok(del_res)
     }
 
@@ -842,6 +1132,14 @@ impl FsDir {
 
         let src_name = src_inp.name().to_string();
         let dst_name = dst_inp.name().to_string();
+        let src_parent_id = src_parent.id();
+        let dst_parent_id = dst_parent.id();
+        // An exchange rewrites both inode records under the names they trade, so
+        // read each side's former canonical name first.
+        let src_former_canonical =
+            self.canonical_name_before_link_move(src_id, src_parent_id, &src_name)?;
+        let dst_former_canonical =
+            self.canonical_name_before_link_move(dst_id, dst_parent_id, &dst_name)?;
 
         let mut at_src = dst_inode.as_ref().clone_metadata();
         at_src.change_name(src_name.clone());
@@ -884,6 +1182,25 @@ impl FsDir {
         at_dst.adopt_directory_children(detached_src);
         let _ = src_parent.add_child(at_src)?;
         let _ = dst_parent.add_child(at_dst)?;
+
+        // Each side that was an extra link is canonical at the name it took, as
+        // for a rename.
+        if let Some(former) = src_former_canonical {
+            self.retire_moved_link_alias(
+                src_id,
+                (src_parent_id, &src_name),
+                (dst_parent_id, &dst_name),
+                former,
+            )?;
+        }
+        if let Some(former) = dst_former_canonical {
+            self.retire_moved_link_alias(
+                dst_id,
+                (dst_parent_id, &dst_name),
+                (src_parent_id, &src_name),
+                former,
+            )?;
+        }
 
         Ok(())
     }
@@ -1307,8 +1624,9 @@ impl FsDir {
     // Restore in-memory tree from RocksDB without checkpoint (for testing only).
     // In production, use restore() with checkpoint path via Raft snapshot.
     pub fn restore_from_rocksdb(&mut self) -> CommonResult<()> {
-        let (last_inode_id, root_dir) = self.store.create_tree()?;
+        let (last_inode_id, root_dir, link_aliases) = self.store.create_tree_with_aliases()?;
         self.root_dir = root_dir;
+        self.link_aliases = link_aliases;
         self.update_last_inode_id(last_inode_id)?;
         Ok(())
     }
@@ -1322,6 +1640,7 @@ impl FsDir {
     /// reset with the store.
     pub fn reset_storage(&mut self) -> CommonResult<()> {
         self.root_dir = Self::create_root();
+        self.link_aliases.clear();
         self.store.reset()?;
         self.inode_id = InodeId::new();
         self.op_id.set(0);
@@ -1351,8 +1670,9 @@ impl FsDir {
         spend.reset();
 
         // Update the directory tree
-        let (last_inode_id, root_dir) = self.store.create_tree()?;
+        let (last_inode_id, root_dir, link_aliases) = self.store.create_tree_with_aliases()?;
         self.root_dir = root_dir;
+        self.link_aliases = link_aliases;
         self.update_last_inode_id(last_inode_id)?;
         let time2 = spend.used_ms();
 
@@ -1796,6 +2116,7 @@ impl FsDir {
             original_inode_id,
             op_ms as i64,
         )?;
+        self.record_link_alias(original_inode_id, parent.as_ref().id(), &name);
 
         Ok(new_path)
     }

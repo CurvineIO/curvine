@@ -41,21 +41,31 @@ struct SnapshotData {
     dirs: HashMap<i64, InodeView>,
     /// Files sorted by id, reduced to what assembling the tree needs.
     files: Vec<(i64, FileSlot)>,
+    /// Canonical `(parent, name)` of each file with `FileSlot::may_alias` set.
+    canonical_names: HashMap<i64, (i64, String)>,
     /// Derived client ownership hints collected during the scan.
     writer_owners: Vec<(String, i64)>,
     lock_owners: Vec<(String, i64)>,
 }
 
-/// What one inode-range scan produced: its directories, files, and writer hints.
+/// Hard-link aliases by inode id: each extra `(parent, name)` edge of a file
+/// that is not the canonical name its record stores.
+pub type LinkAliases = HashMap<i64, Vec<(i64, String)>>;
+
+/// What one inode-range scan produced: its directories, files, the canonical
+/// names of files that may have an extra link, and writer hints.
 type InodeRangePart = (
     Vec<(i64, InodeView)>,
     Vec<(i64, FileSlot)>,
+    Vec<(i64, (i64, String))>,
     Vec<(String, i64)>,
 );
-/// All directories by id, all files sorted by id, and all writer hints.
+/// All directories by id, all files sorted by id, the canonical names of files
+/// that may have an extra link, and all writer hints.
 type LoadedInodes = (
     HashMap<i64, InodeView>,
     Vec<(i64, FileSlot)>,
+    HashMap<i64, (i64, String)>,
     Vec<(String, i64)>,
 );
 
@@ -72,6 +82,10 @@ struct FileSlot {
     ttl: FileTtl,
     /// Set by the first edge that reaches the file; later edges are hard links.
     linked: bool,
+    /// Whether an edge of this file can be an extra link: it has more than one
+    /// link, or the edge its record names is gone. Only these files keep their
+    /// canonical name through the restore.
+    may_alias: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -881,10 +895,20 @@ impl InodeStore {
     //            which arrive sorted by name, with the same repair logic as the
     //            previous per-inode-lookup implementation.
     pub fn create_tree(&self) -> CommonResult<(i64, InodeView)> {
+        self.create_tree_with_aliases()
+            .map(|(last_inode_id, root, _)| (last_inode_id, root))
+    }
+
+    /// [`Self::create_tree`], plus the hard-link aliases of the restored tree.
+    ///
+    /// The aliases come out of the same scan and tree build: an edge is an
+    /// alias when it names a file but is not the canonical name the file's
+    /// record stores. A namespace without hard links yields none.
+    pub fn create_tree_with_aliases(&self) -> CommonResult<(i64, InodeView, LinkAliases)> {
         let mut timer = RestoreTimer::new();
 
         let data = self.load_snapshot_data(&mut timer)?;
-        let (mut last_inode_id, root) = self.build_tree_from_data(data, &mut timer)?;
+        let (mut last_inode_id, root, aliases) = self.build_tree_from_data(data, &mut timer)?;
 
         // The live tree may sit far below the historical max inode id after TTL
         // deletes; the checkpoint-persisted watermark keeps the allocator
@@ -903,7 +927,7 @@ impl InodeStore {
         self.fs_stats.set_counts(timer.file_count, timer.dir_count);
         timer.log_summary();
 
-        Ok((last_inode_id, root))
+        Ok((last_inode_id, root, aliases))
     }
 
     /// Phase 1: Bulk-load all edges and inodes from RocksDB into memory.
@@ -924,7 +948,7 @@ impl InodeStore {
         timer.mark("scan_edges");
 
         // --- 1b. Scan and decode inodes CF in parallel id ranges ---
-        let (dirs, files, writer_owners) = self.load_inodes()?;
+        let (dirs, files, canonical_names, writer_owners) = self.load_inodes(&edges)?;
         timer.inode_count = dirs.len() + files.len();
         timer.mark("scan_inodes");
 
@@ -942,6 +966,7 @@ impl InodeStore {
             edges,
             dirs,
             files,
+            canonical_names,
             writer_owners,
             lock_owners,
         })
@@ -951,9 +976,9 @@ impl InodeStore {
     /// disjoint and ordered, so concatenating their files keeps them sorted by
     /// id for the binary search in the tree build. A negative id breaks that:
     /// keys are big-endian, so it scans after every positive id.
-    fn load_inodes(&self) -> CommonResult<LoadedInodes> {
+    fn load_inodes(&self, edges: &HashMap<i64, Vec<(String, i64)>>) -> CommonResult<LoadedInodes> {
         let Some((first, last)) = self.store.inode_id_bounds()? else {
-            return Ok((HashMap::new(), Vec::new(), Vec::new()));
+            return Ok((HashMap::new(), Vec::new(), HashMap::new(), Vec::new()));
         };
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -965,7 +990,7 @@ impl InodeStore {
         let parts = std::thread::scope(|s| -> CommonResult<Vec<InodeRangePart>> {
             let handles: Vec<_> = ranges
                 .into_iter()
-                .map(|range| s.spawn(move || Self::scan_inode_range(store, range)))
+                .map(|range| s.spawn(move || Self::scan_inode_range(store, range, edges)))
                 .collect();
             let mut parts = Vec::with_capacity(handles.len());
             for handle in handles {
@@ -977,21 +1002,23 @@ impl InodeStore {
             Ok(parts)
         })?;
 
-        let dir_count = parts.iter().map(|(d, _, _)| d.len()).sum();
-        let file_count = parts.iter().map(|(_, f, _)| f.len()).sum();
-        let owner_count = parts.iter().map(|(_, _, o)| o.len()).sum();
+        let dir_count = parts.iter().map(|(d, _, _, _)| d.len()).sum();
+        let file_count = parts.iter().map(|(_, f, _, _)| f.len()).sum();
+        let owner_count = parts.iter().map(|(_, _, _, o)| o.len()).sum();
         let mut dirs = HashMap::with_capacity(dir_count);
         let mut files = Vec::with_capacity(file_count);
+        let mut canonical_names = HashMap::new();
         let mut writer_owners = Vec::with_capacity(owner_count);
-        for (part_dirs, part_files, part_owners) in parts {
+        for (part_dirs, part_files, part_names, part_owners) in parts {
             dirs.extend(part_dirs);
             files.extend(part_files);
+            canonical_names.extend(part_names);
             writer_owners.extend(part_owners);
         }
         if !files.is_sorted_by_key(|(id, _)| *id) {
             files.sort_unstable_by_key(|(id, _)| *id);
         }
-        Ok((dirs, files, writer_owners))
+        Ok((dirs, files, canonical_names, writer_owners))
     }
 
     /// Splits the ids `first..=last` into up to `parts` ordered ranges
@@ -1019,6 +1046,7 @@ impl InodeStore {
     fn scan_inode_range(
         store: &RocksInodeStore,
         range: Option<(i64, Option<i64>)>,
+        edges: &HashMap<i64, Vec<(String, i64)>>,
     ) -> CommonResult<InodeRangePart> {
         let iter = match range {
             Some((start, end)) => store.bulk_scan_inodes_range(start, end)?,
@@ -1026,6 +1054,7 @@ impl InodeStore {
         };
         let mut dirs = Vec::new();
         let mut files = Vec::new();
+        let mut canonical_names = Vec::new();
         let mut writer_owners = Vec::new();
         for item in iter {
             let (key, value) = try_err!(item);
@@ -1034,21 +1063,36 @@ impl InodeStore {
             if inode.is_dir() {
                 dirs.push((id, inode));
             } else {
+                let mut may_alias = false;
                 if let InodeView::File(file) = &inode {
                     if let Some(write) = file.write_feature() {
                         for client in &write.clients {
                             writer_owners.push((client.clone(), id));
                         }
                     }
+                    // A single-link file whose canonical edge is present has no
+                    // other edge, so it needs nothing kept. The edges are already
+                    // loaded and sorted by name: a missed match only keeps a name
+                    // the tree build then finds canonical, never loses an alias.
+                    let canonical_present = edges.get(&file.parent_id()).is_some_and(|names| {
+                        names
+                            .binary_search_by(|(name, _)| name.as_str().cmp(inode.name()))
+                            .is_ok_and(|at| names[at].1 == id)
+                    });
+                    may_alias = file.nlink() > 1 || !canonical_present;
+                    if may_alias {
+                        canonical_names.push((id, (file.parent_id(), inode.name().to_string())));
+                    }
                 }
                 let slot = FileSlot {
                     ttl: FileTtl::of(&inode),
                     linked: false,
+                    may_alias,
                 };
                 files.push((id, slot));
             }
         }
-        Ok((dirs, files, writer_owners))
+        Ok((dirs, files, canonical_names, writer_owners))
     }
 
     /// Phase 2 + 3: Assemble the in-memory directory tree from bulk-loaded data.
@@ -1059,14 +1103,16 @@ impl InodeStore {
         &self,
         data: SnapshotData,
         timer: &mut RestoreTimer,
-    ) -> CommonResult<(i64, InodeView)> {
+    ) -> CommonResult<(i64, InodeView, LinkAliases)> {
         let SnapshotData {
             mut edges,
             mut dirs,
             mut files,
+            canonical_names,
             writer_owners,
             lock_owners,
         } = data;
+        let mut aliases = LinkAliases::new();
 
         // Load root metadata from the bulk-loaded inodes (or create default).
         let mut root = dirs
@@ -1141,6 +1187,16 @@ impl InodeStore {
                             }
                         }
                         timer.file_count += 1;
+                        if slot.may_alias
+                            && canonical_names.get(&child_id).is_some_and(|(p, name)| {
+                                *p != parent_id || name.as_str() != edge_name.as_str()
+                            })
+                        {
+                            aliases
+                                .entry(child_id)
+                                .or_default()
+                                .push((parent_id, edge_name.clone()));
+                        }
                         children.push(InodeView::new_entry(edge_name, child_id));
                     }
                     Err(_) => {
@@ -1175,7 +1231,7 @@ impl InodeStore {
         self.client_owners.rebuild(writer_owners, lock_owners);
         timer.mark("build_tree");
 
-        Ok((last_inode_id, root))
+        Ok((last_inode_id, root, aliases))
     }
 
     /// Indexes restored files in the TTL buckets, one lock per batch. An
@@ -1263,6 +1319,14 @@ impl InodeStore {
             }
         }
         Ok(inode_view)
+    }
+
+    /// The child id a directory currently stores under `name`, if any.
+    ///
+    /// Export handle recovery compares this with the child's own id to prove the
+    /// edge is live; see `RocksInodeStore::get_child_id`.
+    pub fn get_child_id(&self, parent_id: i64, name: &str) -> CommonResult<Option<i64>> {
+        self.store.get_child_id(parent_id, name)
     }
 
     pub fn batched_get_inodes(

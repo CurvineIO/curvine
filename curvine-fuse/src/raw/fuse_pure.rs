@@ -119,7 +119,7 @@ fn build_mount_options(
 
     // VFS options belong in the mount(2) flag argument, not in FUSE mount data.
     let mut vfs_options = conf.fuse_opts.join(",");
-    if conf.readonly {
+    if conf.readonly || conf.export_mode {
         if !vfs_options.is_empty() {
             vfs_options.push(',');
         }
@@ -472,6 +472,19 @@ mod tests {
         assert!(message.contains("rw"), "unexpected error: {message}");
         assert!(message.contains("readonly"), "unexpected error: {message}");
         assert!(message.contains("conflict"), "unexpected error: {message}");
+    }
+
+    #[test]
+    fn export_mode_mount_is_read_only_and_rejects_rw() {
+        let mut conf = FuseConf {
+            export_mode: true,
+            check_permission: false,
+            ..Default::default()
+        };
+        let (_, flags) = build_mount_options(10, 0o40755, &conf).unwrap();
+        assert_eq!(flags & libc::MS_RDONLY, libc::MS_RDONLY);
+        conf.fuse_opts.push("rw".to_string());
+        assert!(build_mount_options(10, 0o40755, &conf).is_err());
     }
 
     #[test]
