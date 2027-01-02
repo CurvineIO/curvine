@@ -394,6 +394,9 @@ log = { level = "info", log_dir = "logs", file_name = "transfer.log" }
 
 # fuse configuration
 [fuse]
+# `curvine-fuse validate-config` rejects unknown keys in this section.
+# For a configuration shared across versions, use `validate-config --allow-unknown`
+# to report these keys as warnings. Mount behavior is unchanged.
 # Kernel-side metadata cache timeouts (`DurationUnit`: integer milliseconds
 # or strings such as "1s" / "500ms"). The previous `*_ms` keys are still
 # accepted as aliases. Bare integers are milliseconds, not seconds.

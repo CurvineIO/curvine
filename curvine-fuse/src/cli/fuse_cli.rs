@@ -32,6 +32,17 @@ pub struct ListConfigFlagsArgs {
     pub format: ListConfigFormat,
 }
 
+/// Validation shares mount overrides, but only this command can relax the key check.
+#[derive(Debug, Parser, Clone)]
+pub struct ValidateConfigArgs {
+    #[command(flatten)]
+    pub runtime: FuseRuntimeArgs,
+
+    /// Warn instead of failing on unrecognized [fuse] configuration keys.
+    #[arg(long)]
+    pub allow_unknown: bool,
+}
+
 /// Top-level curvine-fuse CLI. Mount is the default when no subcommand is given.
 #[derive(Debug, Parser, Clone)]
 #[command(
@@ -60,7 +71,7 @@ pub enum FuseSubcommand {
     /// Mount the curvine filesystem (also the default when omitted)
     Mount(FuseRuntimeArgs),
     /// Validate configuration without mounting
-    ValidateConfig(FuseRuntimeArgs),
+    ValidateConfig(ValidateConfigArgs),
     /// List mount-related CLI flags as JSON for docs and CI
     ListConfigFlags(ListConfigFlagsArgs),
 }
@@ -74,9 +85,8 @@ impl FuseCli {
     /// Returns runtime args from the subcommand when present, otherwise top-level flags.
     pub fn resolve_runtime_args(&self) -> FuseRuntimeArgs {
         match &self.cmd {
-            Some(FuseSubcommand::Mount(args)) | Some(FuseSubcommand::ValidateConfig(args)) => {
-                args.clone()
-            }
+            Some(FuseSubcommand::Mount(args)) => args.clone(),
+            Some(FuseSubcommand::ValidateConfig(args)) => args.runtime.clone(),
             None => FuseRuntimeArgs {
                 mount: self.mount.clone(),
                 client: self.client.clone(),
@@ -156,10 +166,22 @@ mod tests {
         .unwrap();
         match cli.cmd {
             Some(FuseSubcommand::ValidateConfig(args)) => {
-                assert_eq!(args.client.read_parallel, Some(3));
+                assert_eq!(args.runtime.client.read_parallel, Some(3));
+                assert!(!args.allow_unknown);
             }
             _ => panic!("expected validate-config subcommand"),
         }
+    }
+
+    #[test]
+    fn allow_unknown_is_only_available_for_validation() {
+        let cli = FuseCli::try_parse_from(["curvine-fuse", "validate-config", "--allow-unknown"])
+            .unwrap();
+        assert!(
+            matches!(cli.cmd, Some(FuseSubcommand::ValidateConfig(args)) if args.allow_unknown)
+        );
+        assert!(FuseCli::try_parse_from(["curvine-fuse", "mount", "--allow-unknown"]).is_err());
+        assert!(FuseCli::try_parse_from(["curvine-fuse", "--allow-unknown"]).is_err());
     }
 
     #[test]

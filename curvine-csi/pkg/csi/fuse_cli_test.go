@@ -67,6 +67,7 @@ func TestBuildFuseExecArgs(t *testing.T) {
 	got := BuildFuseExecArgs(in)
 	want := []string{
 		"validate-config",
+		"--allow-unknown",
 		"--conf", "/etc/curvine/cluster.toml",
 		"--master-addrs", "m1:8995",
 		"--fs-path", "/data",

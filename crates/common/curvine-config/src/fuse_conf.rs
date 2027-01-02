@@ -504,14 +504,17 @@ impl FuseConf {
     /// Parses raw cluster TOML text and returns the unrecognized keys found
     /// under the `[fuse]` table. Missing `[fuse]` table yields an empty list.
     ///
-    /// Delegates to the workspace-wide [`crate::validation`] audit and filters
-    /// to this section, so semantics stay in lockstep with full-document
-    /// auditing (same skip-field and alias treatment).
+    /// Ask serde which fields it ignored. Unlike the advisory scalar audit,
+    /// this also catches misspelled arrays and empty tables without a second
+    /// list of accepted fields or aliases.
     pub fn unrecognized_fuse_keys_from_toml(raw: &str) -> CommonResult<Vec<String>> {
-        Ok(crate::validation::audit_unknown_keys(raw)?
-            .into_iter()
-            .filter_map(|key| key.strip_prefix("fuse.").map(str::to_string))
-            .collect())
+        let mut doc: toml::Table = toml::from_str(raw)?;
+        let mut unknown = Vec::new();
+        if let Some(fuse) = doc.remove("fuse") {
+            let _: Self = serde_ignored::deserialize(fuse, |path| unknown.push(path.to_string()))?;
+        }
+        unknown.sort();
+        Ok(unknown)
     }
 
     pub fn parse_fuse_opts(&self) -> Vec<CString> {
@@ -1654,6 +1657,26 @@ direct_iox = true
         assert_eq!(
             unknown,
             vec!["direct_iox".to_string(), "node_cache_size".to_string()]
+        );
+    }
+
+    #[test]
+    fn unrecognized_fuse_keys_include_ignored_containers_and_nested_fields() {
+        let raw = r#"
+[client]
+unrelated = true
+[fuse]
+fuse_opts = ["ro"]
+fuse_optz = ["ro"]
+"unknown.key" = true
+[fuse.empty]
+[fuse.log]
+targets = ["info"]
+levell = "info"
+"#;
+        assert_eq!(
+            FuseConf::unrecognized_fuse_keys_from_toml(raw).unwrap(),
+            ["empty", "fuse_optz", "log.levell", "unknown.key"]
         );
     }
 

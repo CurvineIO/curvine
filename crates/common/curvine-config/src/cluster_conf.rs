@@ -107,7 +107,13 @@ impl ClusterConf {
     pub fn from<T: AsRef<str>>(path: T) -> CommonResult<Self> {
         let text = pipeline::read_file_text(path.as_ref())?;
         validation::warn_unknown_keys(&text);
-        let doc = pipeline::build_document(&text, &[])?;
+        Self::from_audited_toml(&text)
+    }
+
+    /// Load TOML after the caller has reported unknown keys. All typed
+    /// validation and initialization still run as in [`Self::from`].
+    pub fn from_audited_toml(text: &str) -> CommonResult<Self> {
+        let doc = pipeline::build_document(text, &[])?;
         let mut conf: Self = doc.try_into()?;
         conf.normalize_whitespace();
         conf.validate()?;

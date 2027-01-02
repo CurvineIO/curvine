@@ -18,7 +18,9 @@ mod mount_args;
 mod mount_run;
 mod validate_run;
 
-pub use fuse_cli::{FuseCli, FuseSubcommand, ListConfigFlagsArgs, ListConfigFormat};
+pub use fuse_cli::{
+    FuseCli, FuseSubcommand, ListConfigFlagsArgs, ListConfigFormat, ValidateConfigArgs,
+};
 pub use list_config_run::run_list_config_flags;
 pub use mount_args::{FuseMountArgs, FuseRuntimeArgs};
 pub use mount_run::run_mount;
