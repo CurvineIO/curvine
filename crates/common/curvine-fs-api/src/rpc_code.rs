@@ -16,6 +16,10 @@ use curvine_model::OpenFlags;
 use num_enum::{FromPrimitive, IntoPrimitive};
 use std::fmt;
 
+/// Capability name advertised by a master that serves dir-space content
+/// summaries from a published namespace snapshot.
+pub const MASTER_CAPABILITY_GET_CONTENT_SUMMARY_SNAPSHOT: &str = "get-content-summary-snapshot-v1";
+
 #[repr(i8)]
 #[derive(Debug, IntoPrimitive, FromPrimitive, PartialEq, Eq, Hash, Copy, Clone)]
 pub enum RpcCode {
@@ -97,6 +101,7 @@ pub enum RpcCode {
     RestoreTrash = 62,
     EmptyTrash = 63,
     SubmitLoadHints = 65,
+    GetContentSummary = 68,
 
     CreateLeaderSnapshot = 70,
     BindMount = 71,

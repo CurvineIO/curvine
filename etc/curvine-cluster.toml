@@ -164,6 +164,39 @@ meta_dir = "testing/meta"
 # Example: log = { level = "info", log_dir = "logs", file_name = "master.log", max_file_size_mb = 200, time_rotation = "daily", max_log_files = 20 }
 log = { level = "info", log_dir = "logs", file_name = "master.log" }
 
+# Periodic directory-usage snapshots for `curvine fs --cache-only du --snapshot` /
+# `count --snapshot`. Disabled by default; enable only after validating scan
+# RSS, duration and metadata RPC P99 on your target hardware.
+[master.dir_space]
+enabled = false
+# Global full-namespace scan cadence and cooperative deadline (timeout must be
+# <= interval). Scans run only on the active master and never publish partial
+# results on timeout, limit or role loss.
+global_scan_interval = "10m"
+global_scan_timeout = "5m"
+# Tracked mount/config path scans (same timeout <= interval rule).
+tracked_scan_interval = "2m"
+tracked_scan_timeout = "90s"
+# Hard caps for one global scan round (inodes/edges/dirs/depth/memory/record size).
+max_inodes = 5000000
+max_edges = 10000000
+max_dirs = 1000000
+max_depth = 1024
+memory_budget = "768MB"
+max_inode_record_bytes = "16MB"
+# Separate, tighter limits for tracked-point scans.
+track_max_inodes = 1000000
+track_max_edges = 2000000
+track_max_depth = 1024
+track_memory_budget = "256MB"
+max_tracked_points = 128
+# `/` selects the global scan; other absolute paths are tracked points.
+auto_track_mounts = false
+tracked_paths = []
+# How long a snapshot restore waits for an in-flight scan lease to drop.
+# The RocksDB copy and tree rebuild are not bounded by this timeout.
+restore_wait_timeout = "30s"
+
 # Version compatibility policy.
 # mode: "diagnose" (default, allow with warnings) or "enforce" (reject
 # incompatible workers/clients). Bounds below are empty by default, meaning
