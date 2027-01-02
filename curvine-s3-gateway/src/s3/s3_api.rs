@@ -218,7 +218,11 @@ pub async fn handle_get_list_object_versions<
     handler: &H,
 ) {
     let url_path = req.url_path();
-    let bucket_name = url_path.trim_start_matches('/');
+    let bucket_name = url_path.trim_matches('/');
+    if bucket_name.is_empty() || bucket_name.contains('/') {
+        send_error(resp, "InvalidArgument: invalid bucket name").await;
+        return;
+    }
 
     let Ok(max_keys) = parse_max_keys(req.get_query("max-keys")) else {
         send_error(
@@ -230,14 +234,14 @@ pub async fn handle_get_list_object_versions<
     };
     let opt = ListObjectVersionsOption {
         bucket: bucket_name.to_string(),
-        delimiter: req.get_query("delimiter"),
+        delimiter: non_empty(req.get_query("delimiter")),
         encoding_type: req.get_query("encoding-type"),
         // The HTTP parser already decoded the query parameter. EncodingType
         // applies only to the response; decoding again changes literal %XX keys.
-        key_marker: req.get_query("key-marker"),
+        key_marker: non_empty(req.get_query("key-marker")),
         max_keys,
         prefix: req.get_query("prefix"),
-        version_id_marker: req.get_query("version-id-marker"),
+        version_id_marker: non_empty(req.get_query("version-id-marker")),
     };
 
     // S3 rejects a version-id-marker that has no key-marker to qualify.
@@ -2424,6 +2428,82 @@ mod tests {
                 .unwrap();
             let xml = std::str::from_utf8(&bytes).unwrap();
             assert!(xml.contains(&format!("<KeyMarker>{echo}</KeyMarker>")));
+        }
+    }
+
+    #[tokio::test]
+    async fn versions_trims_trailing_slash_and_normalizes_empty_markers() {
+        struct RecordBucket;
+
+        impl ListObjectVersionsHandler for RecordBucket {
+            async fn handle(
+                &self,
+                opt: &ListObjectVersionsOption,
+                bucket: &str,
+            ) -> Result<ListObjectVersionsResult, String> {
+                assert_eq!(bucket, "mybucket");
+                assert_eq!(opt.bucket, "mybucket");
+                assert_eq!(opt.key_marker, None);
+                assert_eq!(opt.version_id_marker, None);
+                assert_eq!(opt.delimiter, None);
+                Ok(ListObjectVersionsResult {
+                    xmlns: "http://s3.amazonaws.com/doc/2006-03-01/".into(),
+                    name: bucket.into(),
+                    prefix: opt.prefix.clone(),
+                    key_marker: opt.key_marker.clone(),
+                    version_id_marker: opt.version_id_marker.clone(),
+                    next_key_marker: None,
+                    next_version_id_marker: None,
+                    max_keys: None,
+                    delimiter: opt.delimiter.clone(),
+                    encoding_type: opt.encoding_type.clone(),
+                    is_truncated: false,
+                    versions: Vec::new(),
+                    delete_markers: Vec::new(),
+                    common_prefixes: Vec::new(),
+                })
+            }
+        }
+
+        // Trailing slash on bucket path and empty markers/delimiter must succeed.
+        for uri in [
+            "/mybucket/?versions",
+            "/mybucket?versions&version-id-marker=",
+            "/mybucket/?versions&key-marker=&version-id-marker=&delimiter=",
+        ] {
+            let req = crate::http::axum::Request::from(
+                axum::http::Request::builder()
+                    .uri(uri)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            );
+            let mut resp = crate::http::axum::Response::default();
+            handle_get_list_object_versions(req, &mut resp, &RecordBucket).await;
+            let response: axum::response::Response = resp.into();
+            assert_eq!(response.status(), 200, "{uri}");
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let xml = std::str::from_utf8(&bytes).unwrap();
+            assert!(xml.contains("<Name>mybucket</Name>"), "{uri}: {xml}");
+        }
+
+        // Empty key-marker with non-empty version-id-marker must be rejected (400).
+        for bad_uri in [
+            "/mybucket?versions&key-marker=&version-id-marker=null",
+            "/?versions",
+            "/mybucket/extra?versions",
+        ] {
+            let req = crate::http::axum::Request::from(
+                axum::http::Request::builder()
+                    .uri(bad_uri)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            );
+            let mut resp = crate::http::axum::Response::default();
+            handle_get_list_object_versions(req, &mut resp, &RecordBucket).await;
+            let response: axum::response::Response = resp.into();
+            assert_eq!(response.status(), 400, "{bad_uri}");
         }
     }
 
