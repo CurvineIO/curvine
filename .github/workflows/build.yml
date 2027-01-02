@@ -49,6 +49,7 @@ jobs:
   #   test-unit      codec/error, runtime, openraft, raft, build-info/sys/client, master, cancellation/lifecycle, metrics, oss-hdfs
   #   test-services  etcd, transfer, s3 gateway, cli, ufs, script tests
   #   cluster-tests  follower reads, journal rebuild, replication
+  #   compio-net     clippy and curvine-rpc unit tests with the `compio-net` feature
   #
   # Each job restores the third-party dependency artifacts (~1:15) and compiles
   # only the workspace crates it needs, so the jobs overlap instead of queueing
@@ -245,6 +246,45 @@ jobs:
 
           echo "After clippy, disk usage:"
           df -h
+
+  # `compio-net` is off by default, so no other job compiles the code behind it.
+  # Its tests need io_uring, which Docker's default seccomp profile blocks.
+  compio-net:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container:
+      image: ghcr.io/curvineio/curvine-tests:rocky9
+      options: --security-opt seccomp=unconfined
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Rust toolchain
+        run: |
+          export PATH="/root/.cargo/bin:$PATH"
+          unset RUSTUP_UPDATE_ROOT
+          unset RUSTUP_DIST_SERVER
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "curvine-build"
+          cache-all-crates: false
+          cache-targets: true
+          save-if: "false"
+
+      - name: Run compio-net clippy
+        run: |
+          cargo clippy --locked -p curvine-rpc --features compio-net --all-targets --jobs ${{ env.CARGO_BUILD_JOBS }} -- --deny warnings --allow clippy::uninlined-format-args
+
+      - name: Run compio-net unit tests
+        env:
+          # A test that cannot create a ring fails here instead of skipping.
+          CURVINE_REQUIRE_IO_URING: "1"
+        run: |
+          cargo test --locked -p curvine-rpc --features compio-net --lib --jobs ${{ env.CARGO_BUILD_JOBS }}
 
   # The build gate: every binary in the workspace is linked here (curvine-libsdk
   # is a cdylib, the CLI/gateway/bench bins are not covered by any test target),
