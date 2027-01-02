@@ -221,18 +221,46 @@ pub(crate) fn fs_error_text_with(context: &str, e: FsError) -> String {
     }
 }
 
+/// Whether an entry inside a bucket blocks `DeleteBucket`.
+///
+/// Regular files and explicit S3 directory-marker objects (`XATTR_S3_DIR_MARKER`,
+/// created via `PUT /{bucket}/prefix/`) are real S3 objects and must keep the
+/// bucket non-empty; plain intermediate directories left behind after object
+/// deletions are empty prefixes and can be cleaned up.
+fn is_non_empty_bucket_child(child: &curvine_model::FileStatus) -> bool {
+    !child.is_dir
+        || child
+            .x_attr
+            .contains_key(crate::utils::s3_utils::XATTR_S3_DIR_MARKER)
+}
+
+fn delete_bucket_stat_error(err: FsError) -> String {
+    match err {
+        FsError::FileNotFound(_) => NO_SUCH_BUCKET.to_string(),
+        other => fs_error_text(other),
+    }
+}
+
+fn delete_bucket_delete_error(err: FsError) -> String {
+    match err {
+        FsError::FileNotFound(_) => NO_SUCH_BUCKET.to_string(),
+        FsError::DirNotEmpty(_) => BUCKET_NOT_EMPTY.to_string(),
+        other => fs_error_text(other),
+    }
+}
+
 /// Directory markers below `dir`, deepest first.
 ///
 /// Iterative on purpose: an async recursion over a deep tree would have to box
-/// every level. Any file below `dir` means the bucket is not empty, which is
-/// reported as `BucketNotEmpty`.
+/// every level. Any file or explicit S3 directory-marker object below `dir`
+/// means the bucket is not empty, which is reported as `BucketNotEmpty`.
 async fn empty_directory_markers(fs: &UnifiedFileSystem, dir: &Path) -> Result<Vec<Path>, String> {
     let mut markers = Vec::new();
     let mut pending = vec![dir.clone()];
     while let Some(current) = pending.pop() {
-        let children = fs.list_status(&current).await.map_err(|e| e.to_string())?;
+        let children = fs.list_status(&current).await.map_err(fs_error_text)?;
         for child in children {
-            if !child.is_dir {
+            if is_non_empty_bucket_child(&child) {
                 return Err(BUCKET_NOT_EMPTY.to_string());
             }
             let child_path = Path::from_str(&child.path).map_err(|e| e.to_string())?;
@@ -688,30 +716,36 @@ impl crate::s3::s3_api::DeleteBucketHandler for S3Handlers {
             // S3 requires DeleteBucket to fail on a missing bucket (404) and on
             // a non-empty one (409). Passing straight to `delete` answered 500
             // for a non-empty bucket and left the client guessing.
-            let status = fs.get_status(&path).await.map_err(|e| e.to_string())?;
+            let status = fs
+                .get_status(&path)
+                .await
+                .map_err(delete_bucket_stat_error)?;
             if !status.is_dir {
                 return Err(NO_SUCH_BUCKET.to_string());
             }
             // Objects nest arbitrarily deep, so the bucket is empty only when
-            // no file remains anywhere below it. `children_num` only counts the
-            // first level and kept a bucket undeletable once its objects were
-            // removed but their parent directories were not.
+            // no file or explicit S3 directory-marker object remains anywhere
+            // below it. `children_num` only counts the first level and kept a
+            // bucket undeletable once its objects were removed but their parent
+            // directories were not.
             //
-            // The markers are then removed deepest-first WITHOUT `recursive`:
-            // a non-recursive delete of a directory only succeeds while it is
-            // empty, so an object that lands after the walk fails the delete
-            // and is reported as BucketNotEmpty instead of being removed by a
-            // recursive delete the client never asked for.
+            // The empty prefixes are then removed deepest-first WITHOUT
+            // `recursive`: a non-recursive delete of a directory only succeeds
+            // while it is empty, so an object that lands after the walk fails
+            // the delete and is reported as BucketNotEmpty instead of being
+            // removed by a recursive delete the client never asked for.
             let markers = empty_directory_markers(&fs, &path).await?;
             for marker in markers {
-                if fs.delete(&marker, false).await.is_err() {
-                    return Err(BUCKET_NOT_EMPTY.to_string());
+                match fs.delete(&marker, false).await {
+                    Ok(_) | Err(FsError::FileNotFound(_)) => {}
+                    Err(FsError::DirNotEmpty(_)) => return Err(BUCKET_NOT_EMPTY.to_string()),
+                    Err(other) => return Err(fs_error_text(other)),
                 }
             }
             fs.delete(&path, false)
                 .await
                 .map(|_| ())
-                .map_err(fs_error_text)
+                .map_err(delete_bucket_delete_error)
         }
     }
 }
@@ -2243,5 +2277,54 @@ mod part_validation_tests {
                 "{r}"
             );
         }
+    }
+
+    #[test]
+    fn delete_bucket_maps_missing_and_non_empty_errors_and_preserves_dir_markers() {
+        use super::{
+            delete_bucket_delete_error, delete_bucket_stat_error, is_non_empty_bucket_child,
+            NO_SUCH_BUCKET,
+        };
+        use crate::s3::s3_api::status_for_error;
+        use crate::utils::s3_utils::XATTR_S3_DIR_MARKER;
+        use curvine_error::FsError;
+        use curvine_model::FileStatus;
+
+        let missing = delete_bucket_stat_error(FsError::file_not_found("/missing"));
+        assert_eq!(missing, NO_SUCH_BUCKET);
+        assert_eq!(status_for_error(&missing), 404);
+
+        let ro = delete_bucket_stat_error(FsError::read_only("/ro"));
+        assert_eq!(status_for_error(&ro), 403);
+
+        let backend = delete_bucket_stat_error(FsError::common("rpc"));
+        assert_eq!(status_for_error(&backend), 500);
+
+        assert_eq!(
+            status_for_error(&delete_bucket_delete_error(FsError::file_not_found(
+                "/gone"
+            ))),
+            404
+        );
+        assert_eq!(
+            status_for_error(&delete_bucket_delete_error(FsError::dir_not_empty("/busy"))),
+            409
+        );
+        assert_eq!(
+            status_for_error(&delete_bucket_delete_error(FsError::read_only("/ro"))),
+            403
+        );
+
+        let plain_dir = FileStatus::with_name(1, "prefix".to_string(), true);
+        assert!(!is_non_empty_bucket_child(&plain_dir));
+
+        let mut dir_marker = FileStatus::with_name(2, "folder".to_string(), true);
+        dir_marker
+            .x_attr
+            .insert(XATTR_S3_DIR_MARKER.to_string(), b"1".to_vec());
+        assert!(is_non_empty_bucket_child(&dir_marker));
+
+        let regular_file = FileStatus::with_name(3, "object.bin".to_string(), false);
+        assert!(is_non_empty_bucket_child(&regular_file));
     }
 }
