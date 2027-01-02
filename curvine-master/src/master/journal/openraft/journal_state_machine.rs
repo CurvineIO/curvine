@@ -352,6 +352,12 @@ impl JournalStateMachine {
         })
     }
 
+    #[allow(dead_code)]
+    #[allow(dead_code)]
+    pub(crate) fn raft_slot(&self) -> RaftSlot {
+        self.raft.clone()
+    }
+
     // Startup replay applies entries before the journal builder installs the
     // raft slot; snapshot policy and reports only run once the slot exists.
     fn raft_ready(&self) -> bool {

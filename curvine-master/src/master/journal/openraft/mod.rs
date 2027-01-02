@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod sender_task;
+pub use self::sender_task::SenderTask;
+
 mod journal_state_machine;
 pub use self::journal_state_machine::JournalStateMachine;
 
@@ -20,3 +23,6 @@ pub(crate) use self::snapshot_policy::SnapshotPolicy;
 
 mod journal_recorder;
 pub use self::journal_recorder::JournalRecorder;
+
+mod openraft_journal;
+pub use self::openraft_journal::{OpenRaftJournal, OpenRaftShutdown};
