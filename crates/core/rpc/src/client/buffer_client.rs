@@ -105,8 +105,8 @@ impl BufferClient {
             let opt_env = match res {
                 Ok(v) => v,
                 Err(_) => {
-                    if close_idle {
-                        // Channel has no data, and this timeout connection is automatically closed. .
+                    if close_idle && call_map.is_empty() {
+                        // Channel has no data and no in-flight calls; close idle connection.
                         info!("close idle connection: {}", client_state.conn_info());
                         client_state.set_closed();
                         // Dropping the write half alone leaves the socket open
@@ -1007,6 +1007,65 @@ mod drop_tests {
                 .unwrap()
                 .is_empty());
             released(weak).await;
+        });
+    }
+
+    #[test]
+    fn idle_close_waits_for_inflight_requests_before_closing() {
+        let rt = Arc::new(Runtime::new("rpc-idle-inflight-test", 2, 2));
+        rt.block_on(async {
+            let conf = ClientConf {
+                close_idle: true,
+                rpc_timeout_ms: 200,
+                ..Default::default()
+            };
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr: InetAddr = listener.local_addr().unwrap().into();
+            let client = BufferClient::new(rt.clone(), &addr, &conf).await.unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut peer = RpcFrame::with_client(socket, 4096);
+
+            let (callback, response) = oneshot::channel();
+            client
+                .sender
+                .send(Envelope::new(MessageBuilder::new_rpc(1).build(), callback))
+                .await
+                .unwrap();
+            let req = timeout(DEADLINE, peer.receive()).await.unwrap().unwrap();
+            let req_id = req.req_id();
+
+            // Hold the response past two idle windows (`rpc_timeout_ms = 200`).
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(
+                !client.state.is_closed(),
+                "close_idle must not close a connection with an in-flight RPC"
+            );
+
+            timeout(DEADLINE, peer.send(req)).await.unwrap().unwrap();
+            let reply = timeout(DEADLINE, response)
+                .await
+                .unwrap()
+                .unwrap()
+                .expect("in-flight RPC must receive its response");
+            assert_eq!(reply.req_id(), req_id);
+
+            // Once all in-flight calls drain, the connection must still idle-close cleanly.
+            let eof = timeout(DEADLINE, async {
+                loop {
+                    let msg = peer.receive().await.unwrap();
+                    if msg.is_empty() {
+                        break;
+                    }
+                    assert!(msg.is_heartbeat(), "unexpected frame while draining idle");
+                }
+            })
+            .await;
+            assert!(
+                eof.is_ok(),
+                "idle connection should close after calls drain"
+            );
+            assert!(client.state.is_closed());
+            drop(client);
         });
     }
 }
