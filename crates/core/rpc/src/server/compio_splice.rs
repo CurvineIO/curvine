@@ -1319,7 +1319,8 @@ mod tests {
         let Some(runtime) = ring_runtime() else {
             return;
         };
-        let len = 1000 * 1024;
+        // Fits the largest pipe, also with pages of 64KB.
+        let len = 900 * 1024;
         let (path, content) = pattern_file(len);
         let (pool, reads) = (pool(1), reads(FRAME));
         let io = connection(&reads, &pool, &path);
