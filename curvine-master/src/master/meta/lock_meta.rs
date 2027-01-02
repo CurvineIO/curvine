@@ -108,7 +108,12 @@ impl LockMeta {
     }
 
     fn key(lock: &FileLock) -> String {
-        format!("{}{}", lock.client_id, lock.owner_id)
+        format!(
+            "{}:{}:{}",
+            lock.client_id.len(),
+            lock.client_id,
+            lock.owner_id
+        )
     }
 
     pub fn len(&self) -> usize {
@@ -1078,5 +1083,171 @@ mod tests {
         assert!(conflict.is_none());
         assert!(changed);
         assert_eq!(meta.to_vec()[0].client_id, "other-client");
+    }
+
+    #[test]
+    fn plock_unlock_does_not_remove_colliding_owner_lock() {
+        let mut meta = LockMeta::default();
+        let validity = LockValidity::new(60_000, false);
+
+        let mut owner_a = plock("client-1", 23, LockType::WriteLock);
+        owner_a.start = 0;
+        owner_a.end = 100;
+        assert!(meta.set_lock(owner_a, &validity, 1_000).is_none());
+
+        // Concatenating client_id and owner_id without a delimiter collides:
+        // "client-1" + "23" == "client-12" + "3" == "client-123".
+        let mut owner_b_unlock = plock("client-12", 3, LockType::UnLock);
+        owner_b_unlock.start = 0;
+        owner_b_unlock.end = u64::MAX;
+        let (conflict, changed) = meta.set_lock_with_change(owner_b_unlock, &validity, 1_000);
+        assert!(conflict.is_none());
+        assert!(
+            !changed,
+            "unlock from a different (client_id, owner_id) must not remove owner A's write lock"
+        );
+
+        let mut owner_c = plock("client-c", 1, LockType::WriteLock);
+        owner_c.start = 0;
+        owner_c.end = 100;
+        let conflict = meta
+            .find_conflict(&owner_c, &validity, 1_000)
+            .expect("owner A's write lock must still block owner C");
+        assert_eq!(conflict.client_id, "client-1");
+        assert_eq!(conflict.owner_id, 23);
+    }
+
+    #[test]
+    fn plock_shared_read_does_not_trim_colliding_owner_range() {
+        let mut meta = LockMeta::default();
+        let validity = LockValidity::new(60_000, false);
+
+        let mut owner_a = plock("client-1", 23, LockType::ReadLock);
+        owner_a.start = 0;
+        owner_a.end = 100;
+        assert!(meta.set_lock(owner_a, &validity, 1_000).is_none());
+
+        let mut owner_b = plock("client-12", 3, LockType::ReadLock);
+        owner_b.start = 0;
+        owner_b.end = 50;
+        assert!(meta.set_lock(owner_b, &validity, 1_000).is_none());
+
+        let mut owner_b_unlock = plock("client-12", 3, LockType::UnLock);
+        owner_b_unlock.start = 0;
+        owner_b_unlock.end = u64::MAX;
+        let (conflict, changed) = meta.set_lock_with_change(owner_b_unlock, &validity, 1_000);
+        assert!(conflict.is_none());
+        assert!(changed);
+
+        let mut owner_c = plock("client-c", 1, LockType::WriteLock);
+        owner_c.start = 0;
+        owner_c.end = 10;
+        let conflict = meta
+            .find_conflict(&owner_c, &validity, 1_000)
+            .expect("owner A's [0, 100] read lock must remain intact after owner B unlocks");
+        assert_eq!(conflict.client_id, "client-1");
+        assert_eq!(conflict.owner_id, 23);
+        assert_eq!(conflict.start, 0);
+        assert_eq!(conflict.end, 100);
+    }
+
+    #[test]
+    fn flock_unlock_and_shared_read_isolate_colliding_owners() {
+        let mut meta = LockMeta::default();
+        let validity = LockValidity::new(60_000, false);
+
+        let owner_a = FileLock {
+            client_id: "client-1".to_string(),
+            owner_id: 23,
+            pid: 1,
+            acquire_time: 1_000,
+            lock_type: LockType::ReadLock,
+            lock_flags: LockFlags::Flock,
+            start: 0,
+            end: u64::MAX,
+            session_owned: false,
+        };
+        let owner_b = FileLock {
+            client_id: "client-12".to_string(),
+            owner_id: 3,
+            pid: 2,
+            acquire_time: 1_000,
+            lock_type: LockType::ReadLock,
+            lock_flags: LockFlags::Flock,
+            start: 0,
+            end: u64::MAX,
+            session_owned: false,
+        };
+        assert!(meta.set_lock(owner_a, &validity, 1_000).is_none());
+        assert!(meta.set_lock(owner_b, &validity, 1_000).is_none());
+
+        let owner_b_unlock = FileLock {
+            client_id: "client-12".to_string(),
+            owner_id: 3,
+            pid: 2,
+            acquire_time: 1_000,
+            lock_type: LockType::UnLock,
+            lock_flags: LockFlags::Flock,
+            start: 0,
+            end: u64::MAX,
+            session_owned: false,
+        };
+        let (conflict, changed) = meta.set_lock_with_change(owner_b_unlock, &validity, 1_000);
+        assert!(conflict.is_none());
+        assert!(changed);
+
+        let owner_c_write = FileLock {
+            client_id: "client-c".to_string(),
+            owner_id: 1,
+            pid: 3,
+            acquire_time: 1_000,
+            lock_type: LockType::WriteLock,
+            lock_flags: LockFlags::Flock,
+            start: 0,
+            end: u64::MAX,
+            session_owned: false,
+        };
+        let conflict = meta
+            .find_conflict(&owner_c_write, &validity, 1_000)
+            .expect("owner A's flock read lock must survive owner B's acquire and unlock");
+        assert_eq!(conflict.client_id, "client-1");
+        assert_eq!(conflict.owner_id, 23);
+    }
+
+    #[test]
+    fn key_isolation_handles_colons_inside_client_id() {
+        let mut meta = LockMeta::default();
+        let validity = LockValidity::new(60_000, false);
+
+        // Even with a ':' delimiter, ("a:1", 2) vs ("a", 12) or ("a", 1) + ":2"
+        // would risk ambiguity if not length-prefixed.
+        let mut owner_a = plock("a:1", 2, LockType::WriteLock);
+        owner_a.start = 0;
+        owner_a.end = 50;
+        assert!(meta.set_lock(owner_a, &validity, 1_000).is_none());
+
+        let mut owner_b_unlock = plock("a:12", 0, LockType::UnLock);
+        owner_b_unlock.start = 0;
+        owner_b_unlock.end = u64::MAX;
+        assert!(
+            !meta
+                .set_lock_with_change(owner_b_unlock, &validity, 1_000)
+                .1
+        );
+
+        let mut owner_c_unlock = plock("a", 12, LockType::UnLock);
+        owner_c_unlock.start = 0;
+        owner_c_unlock.end = u64::MAX;
+        assert!(
+            !meta
+                .set_lock_with_change(owner_c_unlock, &validity, 1_000)
+                .1
+        );
+
+        assert_ne!(
+            LockMeta::key(&plock("a:1", 2, LockType::ReadLock)),
+            LockMeta::key(&plock("a", 12, LockType::ReadLock))
+        );
+        assert_eq!(meta.len(), 1);
     }
 }
