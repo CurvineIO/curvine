@@ -34,6 +34,9 @@ use tokio::sync::OwnedSemaphorePermit;
 pub enum CompioDispatch {
     /// Served on the shard. The shard writes this response, unless it is empty.
     Handled(Message),
+    /// Served on the shard with a response staged by
+    /// [`CompioConnectionIo::splice_local_file`], which the shard sends.
+    Splice(CompioSpliceResponse),
     /// Not taken. The request, unchanged, goes to `handle` or `async_handle` on
     /// the Tokio runtime, and its response comes back to the shard to be written.
     /// A service avoids this hand-off by leaving connections that send such
@@ -68,8 +71,6 @@ impl CompioConnectionIo {
         }
     }
 
-    // The server calls it from the change that sends staged responses.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn with_splice(mut self, pool: Option<Rc<SplicePool>>) -> Self {
         self.splice = pool;
         self

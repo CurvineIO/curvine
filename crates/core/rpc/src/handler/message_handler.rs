@@ -89,8 +89,9 @@ pub trait MessageHandler: Send + Sync + 'static {
         async { Ok(CompioDispatch::Forward(msg)) }
     }
 
-    /// Called for a `CompioDispatch::Handled` response after it has been written
-    /// or has failed to write. An error closes the connection.
+    /// Called for a `CompioDispatch::Handled` or `CompioDispatch::Splice` response
+    /// after it has been written or has failed to write. An error closes the
+    /// connection.
     ///
     /// An empty response is not sent, but still completes with `Ok`. One over the
     /// frame limit gets `compio_abort_pending` instead. A forced stop can drop

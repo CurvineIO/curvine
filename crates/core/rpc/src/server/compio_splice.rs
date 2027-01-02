@@ -16,15 +16,17 @@
 //! page cache to the socket without a copy through user space.
 
 use super::compio_file::CompioLocalFile;
+use super::compio_frame::SendProgress;
 use crate::message::{Message, PROTOCOL_USIZE};
 use bytes::BytesMut;
+use compio::driver::op::{Interest, PollOnce};
 use compio::driver::SharedFd;
 use curvine_io::{IOError, IOResult};
 use log::debug;
 use std::cell::{OnceCell, RefCell};
 use std::fs::File;
 use std::io::{self, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd};
 use std::rc::Rc;
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
@@ -182,6 +184,57 @@ impl CompioSpliceResponse {
             remaining: prefix.len() + len,
         })
     }
+
+    /// Move the staged frame to `socket`, which must be non-blocking. The pipe
+    /// is used again only if all of it went. After an error, or if this future
+    /// is dropped before it completes, the stream must be discarded.
+    pub(super) async fn send<S: AsFd + 'static>(
+        mut self,
+        socket: SharedFd<S>,
+        progress: &SendProgress,
+    ) -> IOResult<()> {
+        let pipe = self.lease.reader();
+        let failed = |error| IOError::with_msg(error, "Compio splice to the socket");
+        while self.remaining > 0 {
+            match splice_to_socket(&pipe, socket.as_fd(), self.remaining) {
+                Ok(0) => return Err(failed(io::ErrorKind::WriteZero.into())),
+                Ok(sent) => {
+                    self.remaining -= sent;
+                    progress.sent();
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    let writable = PollOnce::new(socket.clone(), Interest::Writable);
+                    compio::runtime::submit(writable).await.0.map_err(failed)?;
+                }
+                Err(error) => return Err(failed(error)),
+            }
+        }
+        self.lease.drained();
+        Ok(())
+    }
+}
+
+/// Splice from `pipe` to the non-blocking `socket` on this thread. It does not
+/// wait, as the data is in the pipe already. The ring would hand the splice to a
+/// kernel worker thread, which costs more than the call.
+///
+/// `splice` has no `MSG_NOSIGNAL`: on a closed socket it raises `SIGPIPE`, which
+/// must be ignored to get `EPIPE` here. Rust does that before `main`; a process
+/// that is not started by Rust has to do it itself.
+fn splice_to_socket(pipe: &File, socket: BorrowedFd<'_>, len: usize) -> io::Result<usize> {
+    // SAFETY: both descriptors are open for the call, which takes no offsets.
+    let sent = unsafe {
+        libc::splice(
+            pipe.as_raw_fd(),
+            std::ptr::null_mut(),
+            socket.as_raw_fd(),
+            std::ptr::null_mut(),
+            len,
+            libc::SPLICE_F_NONBLOCK,
+        )
+    };
+    usize::try_from(sent).map_err(|_| io::Error::last_os_error())
 }
 
 /// The pipes of one Compio shard. Each serves one response at a time.
@@ -204,6 +257,11 @@ impl SplicePool {
 
     pub(super) fn max_frame_size(&self) -> usize {
         self.max_frame_size
+    }
+
+    #[cfg(test)]
+    pub(super) fn idle_pipes(&self) -> usize {
+        self.idle.borrow().len()
     }
 
     /// The pool of the calling shard thread. The first call on a thread sets
