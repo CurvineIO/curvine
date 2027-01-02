@@ -1203,6 +1203,10 @@ mod tests {
             "gcs.service_account",
             "azure.account_key",
             "fs.adapter.api_key",
+            "ufs.data_endpoint.header.authorization",
+            "ufs.data_endpoint.header.cookie",
+            "ufs.data_endpoint.query.key",
+            "ufs.data_endpoint.cloudfront.private_key",
         ] {
             assert_eq!(display_config_value(key, "value"), "******");
         }
@@ -1219,6 +1223,8 @@ mod tests {
             "s3.credentials.disable_ec2_metadata",
             "s3.endpoint_url",
             "cosn.credentials.type",
+            "ufs.data_endpoint",
+            "ufs.data_endpoint.cloudfront.key_pair_id",
         ] {
             assert_eq!(display_config_value(key, "value"), "value");
         }
