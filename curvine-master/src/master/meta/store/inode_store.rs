@@ -1457,6 +1457,11 @@ impl InodeStore {
     /// Release the DB lock, drop the current data dir and reopen it. `source`
     /// is the checkpoint to copy in; `None` reopens an empty store.
     fn reopen(&mut self, source: Option<&str>) -> CommonResult<()> {
+        // Wait for an in-flight preflush (and any other holder) to release the
+        // store before checking the refcount and swapping the DB out.
+        let gate = self.store.flush_gate();
+        let _flush_guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+
         // Check if there are other references to the Arc, which would prevent the lock from being released
         let ref_count = Arc::strong_count(&self.store);
         if ref_count > 1 {
@@ -1680,6 +1685,33 @@ mod tests {
         store.create_checkpoint(2, 5)?;
         assert_eq!(store.store.get_last_inode_id()?, Some(9000));
 
+        Ok(())
+    }
+
+    #[test]
+    fn reopen_waits_for_inflight_preflush() -> CommonResult<()> {
+        let mut store = new_store("reopen-waits-preflush")?;
+        let gate = store.store.flush_gate();
+        let held = Arc::clone(&store.store);
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let flush = std::thread::spawn(move || {
+            let _gate = gate.lock().unwrap_or_else(|e| e.into_inner());
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            drop(held);
+        });
+        started_rx.recv().unwrap();
+
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            release_tx.send(()).unwrap();
+        });
+
+        store.reset()?;
+        releaser.join().unwrap();
+        flush.join().unwrap();
         Ok(())
     }
 

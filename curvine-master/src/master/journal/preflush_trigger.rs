@@ -62,10 +62,12 @@ impl PreflushTrigger {
         if !self.should_flush(entries) {
             return;
         }
+        let gate = store.flush_gate();
         let store = Arc::downgrade(store);
         let triggered = self.triggered.clone();
         let threshold_entries = self.threshold_entries;
         self.rt.spawn_blocking(move || {
+            let _gate = gate.lock().unwrap_or_else(|e| e.into_inner());
             let Some(store) = store.upgrade() else {
                 triggered.set(false);
                 return;
