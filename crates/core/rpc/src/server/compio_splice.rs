@@ -15,16 +15,19 @@
 //! The pipes a Compio shard stages a response in, so that file bytes go from the
 //! page cache to the socket without a copy through user space.
 
+use super::compio_file::CompioLocalFile;
+use crate::message::{Message, PROTOCOL_USIZE};
+use bytes::BytesMut;
 use compio::driver::SharedFd;
 use curvine_io::{IOError, IOResult};
 use log::debug;
 use std::cell::{OnceCell, RefCell};
 use std::fs::File;
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::rc::Rc;
 use std::sync::Arc;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 /// The largest pipe a response is staged in, which is also the kernel's default
 /// limit for a process without privileges.
@@ -105,41 +108,133 @@ impl Pipe {
     }
 }
 
+/// What goes ahead of `len` spliced bytes: the protocol and header of
+/// `response`, which carries no data itself. `None` if the frame would be over
+/// `max_frame_size`.
+pub(super) fn splice_prefix(
+    response: &Message,
+    len: usize,
+    max_frame_size: usize,
+) -> IOResult<Option<BytesMut>> {
+    if !response.data.is_empty() {
+        return Err(IOError::create("a spliced response has data of its own"));
+    }
+    let prefix_len = PROTOCOL_USIZE + response.header_len();
+    // The frame's length field does not count itself.
+    let declared = prefix_len.saturating_add(len) - size_of::<i32>();
+    if declared > max_frame_size {
+        return Ok(None);
+    }
+    let mut prefix = BytesMut::with_capacity(prefix_len);
+    response.encode_protocol_with_len(&mut prefix, len);
+    if let Some(header) = response.header_bytes() {
+        prefix.extend_from_slice(header);
+    }
+    Ok(Some(prefix))
+}
+
+/// Whether a read into a buffer may still serve what `error` stopped: the file
+/// or its filesystem cannot be spliced, or the pipe took less than expected.
+pub(super) fn can_fall_back(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP | libc::EAGAIN)
+    )
+}
+
+/// A response staged in a pipe, ready to be sent. Dropping it unsent discards
+/// the pipe.
+pub struct CompioSpliceResponse {
+    lease: SpliceLease,
+    /// Bytes of the frame still in the pipe.
+    remaining: usize,
+}
+
+impl CompioSpliceResponse {
+    /// Put `prefix` and then `len` bytes of `file` at `offset` into the pipe,
+    /// which must be large enough for both.
+    pub(super) async fn stage(
+        mut lease: SpliceLease,
+        prefix: &[u8],
+        file: &CompioLocalFile,
+        offset: u64,
+        len: usize,
+    ) -> io::Result<Self> {
+        let pipe = lease.writer();
+        // The pipe is empty and larger than the prefix, so this does not block.
+        (&*pipe).write_all(prefix)?;
+
+        let mut staged = 0;
+        while staged < len {
+            let offset = offset.saturating_add(staged as u64);
+            match file.splice_to(pipe.clone(), offset, len - staged).await {
+                Ok(0) => {
+                    let error = "the file ends before the range does";
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, error));
+                }
+                Ok(moved) => staged += moved,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(Self {
+            lease,
+            remaining: prefix.len() + len,
+        })
+    }
+}
+
 /// The pipes of one Compio shard. Each serves one response at a time.
 pub(super) struct SplicePool {
     slots: Arc<Semaphore>,
     idle: RefCell<Vec<Pipe>>,
     max_idle_bytes: usize,
+    max_frame_size: usize,
 }
 
 impl SplicePool {
-    pub(super) fn new(max_pipes: usize, max_idle_bytes: usize) -> Self {
+    pub(super) fn new(max_pipes: usize, max_idle_bytes: usize, max_frame_size: usize) -> Self {
         Self {
             slots: Arc::new(Semaphore::new(max_pipes)),
             idle: RefCell::default(),
             max_idle_bytes,
+            max_frame_size,
         }
+    }
+
+    pub(super) fn max_frame_size(&self) -> usize {
+        self.max_frame_size
     }
 
     /// The pool of the calling shard thread. The first call on a thread sets
     /// its limits; a shard thread serves one server.
-    pub(super) fn of_current_shard(max_pipes: usize, max_idle_bytes: usize) -> Rc<Self> {
+    pub(super) fn of_current_shard(
+        max_pipes: usize,
+        max_idle_bytes: usize,
+        max_frame_size: usize,
+    ) -> Rc<Self> {
         thread_local!(static SHARD: OnceCell<Rc<SplicePool>> = const { OnceCell::new() });
         SHARD.with(|shard| {
             shard
-                .get_or_init(|| Rc::new(Self::new(max_pipes, max_idle_bytes)))
+                .get_or_init(|| Rc::new(Self::new(max_pipes, max_idle_bytes, max_frame_size)))
                 .clone()
         })
     }
 
-    /// An empty pipe of at least `capacity` bytes. Waits while all are in use.
-    /// `None` if the kernel gives no such pipe.
+    /// An empty pipe of at least `capacity` bytes. `None` if all are in use or
+    /// the kernel gives no such pipe. It does not wait for one: a pipe is in use
+    /// until a peer, which may be slow, has taken its response.
     ///
     /// Takes the smallest idle pipe that is large enough, so that a small
     /// request does not leave a large one to grow another pipe.
-    pub(super) async fn acquire(self: &Rc<Self>, capacity: usize) -> IOResult<Option<SpliceLease>> {
-        let slot = self.slots.clone().acquire_owned().await;
-        let slot = slot.map_err(|_| IOError::create("the splice pool is closed"))?;
+    pub(super) fn acquire(self: &Rc<Self>, capacity: usize) -> IOResult<Option<SpliceLease>> {
+        let slot = match self.slots.clone().try_acquire_owned() {
+            Ok(slot) => slot,
+            Err(TryAcquireError::NoPermits) => return Ok(None),
+            Err(TryAcquireError::Closed) => {
+                return Err(IOError::create("the splice pool is closed"))
+            }
+        };
 
         let idle = {
             let mut idle = self.idle.borrow_mut();
@@ -230,16 +325,301 @@ impl Drop for SpliceLease {
 #[cfg(test)]
 mod tests {
     use super::{
-        idle_bytes_per_shard, page_size, splice_capacity, SpliceLease, SplicePool,
-        MAX_IDLE_BYTES_PER_SHARD, MAX_PIPE_BYTES,
+        can_fall_back, idle_bytes_per_shard, page_size, splice_capacity, splice_prefix,
+        CompioSpliceResponse, SpliceLease, SplicePool, MAX_IDLE_BYTES_PER_SHARD, MAX_PIPE_BYTES,
     };
-    use crate::server::compio_test_util::ring_runtime;
+    use crate::message::{Builder, Message, PROTOCOL_USIZE};
+    use crate::server::compio_admission::ReadAdmission;
+    use crate::server::compio_file::CompioLocalFile;
+    use crate::server::compio_test_util::{ring_runtime, temp_file};
+    use crate::server::CompioConnectionIo;
+    use bytes::BytesMut;
+    use curvine_io::DataSlice;
+    use std::fs::File;
+    use std::future::Future;
+    use std::io::{self, Read};
     use std::os::fd::AsRawFd;
+    use std::path::Path;
     use std::rc::Rc;
     use std::time::Duration;
 
+    const FRAME: usize = 16 * 1024 * 1024;
+
     fn descriptor(lease: &SpliceLease) -> i32 {
         lease.reader().as_raw_fd()
+    }
+
+    /// A connection with pipes for frames of up to 16MB, attached to `path`.
+    fn connection(
+        reads: &Rc<ReadAdmission>,
+        pool: &Rc<SplicePool>,
+        path: &Path,
+    ) -> CompioConnectionIo {
+        let io = CompioConnectionIo::new(reads.clone()).with_splice(Some(pool.clone()));
+        io.attach_file(File::open(path).unwrap());
+        io
+    }
+
+    fn pool(pipes: usize) -> Rc<SplicePool> {
+        Rc::new(SplicePool::new(pipes, MAX_IDLE_BYTES_PER_SHARD, FRAME))
+    }
+
+    fn reads(bytes: usize) -> Rc<ReadAdmission> {
+        Rc::new(ReadAdmission::new(1, bytes))
+    }
+
+    fn response() -> Message {
+        Builder::new_rpc(1).req_id(7).build()
+    }
+
+    /// Whether `future` is still waiting after a while. It is dropped then.
+    async fn waits<T>(future: impl Future<Output = T>) -> bool {
+        compio::time::timeout(Duration::from_millis(50), future)
+            .await
+            .is_err()
+    }
+
+    /// What the pipe of `staged` holds.
+    fn drain(staged: &CompioSpliceResponse) -> Vec<u8> {
+        let mut bytes = vec![0; staged.remaining];
+        (&*staged.lease.reader()).read_exact(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn splice_prefix_declares_external_payload_without_owning_it() {
+        let response = Builder::new_rpc(1)
+            .req_id(7)
+            .header(BytesMut::from(&b"header"[..]))
+            .build();
+
+        let prefix = splice_prefix(&response, 100, FRAME).unwrap().unwrap();
+
+        let (protocol, header, data) = Message::decode_protocol(&mut &prefix[..]).unwrap();
+        assert_eq!((protocol.req_id, header, data), (7, 6, 100));
+        assert_eq!(&prefix[PROTOCOL_USIZE..], b"header");
+
+        // The length field does not count itself.
+        let limit = PROTOCOL_USIZE + 6 + 100 - 4;
+        assert!(splice_prefix(&response, 100, limit).unwrap().is_some());
+        assert!(splice_prefix(&response, 100, limit - 1).unwrap().is_none());
+
+        let data = DataSlice::Buffer(BytesMut::from(&b"data"[..]));
+        let owning = Builder::new_rpc(1).data(data).build();
+        assert!(splice_prefix(&owning, 100, FRAME).is_err());
+    }
+
+    #[test]
+    fn file_to_pipe_splice_stages_prefix_and_exact_256k_positional_bytes() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let content: Vec<u8> = (0..300 * 1024).map(|i| (i % 251) as u8).collect();
+        let path = temp_file(&content);
+        let (pool, reads) = (pool(1), reads(1 << 20));
+        let io = connection(&reads, &pool, &path);
+
+        runtime.block_on(async {
+            // Unaligned at both ends, so it reaches into one more page.
+            let (offset, len) = (1234, 256 * 1024);
+            let staged = io.splice_local_file(&response(), offset, len).await;
+            let staged = staged.unwrap().expect("spliced");
+
+            let bytes = drain(&staged);
+            let prefix = splice_prefix(&response(), len, FRAME).unwrap().unwrap();
+            assert_eq!(&bytes[..prefix.len()], &prefix[..]);
+            assert_eq!(&bytes[prefix.len()..], &content[1234..1234 + len]);
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn recoverable_splice_errors_are_classified_as_fallback() {
+        for code in [libc::EINVAL, libc::ENOSYS, libc::EOPNOTSUPP, libc::EAGAIN] {
+            assert!(can_fall_back(&io::Error::from_raw_os_error(code)), "{code}");
+        }
+        for code in [libc::EIO, libc::EBADF, libc::ENOMEM] {
+            assert!(
+                !can_fall_back(&io::Error::from_raw_os_error(code)),
+                "{code}"
+            );
+        }
+        assert!(!can_fall_back(&io::ErrorKind::UnexpectedEof.into()));
+    }
+
+    #[test]
+    fn a_full_pipe_is_a_fallback_and_not_a_retry() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let path = temp_file(&vec![1; 8 * page_size()]);
+        let file = CompioLocalFile::new(File::open(&path).unwrap());
+        let pool = pool(1);
+
+        runtime.block_on(async {
+            let lease = pool.acquire(1).unwrap().unwrap();
+            // One slot, which the prefix takes.
+            let writer = lease.pipe().write.as_raw_fd();
+            // SAFETY: `writer` is an open pipe.
+            let capacity = unsafe { libc::fcntl(writer, libc::F_SETPIPE_SZ, 1) };
+            assert_eq!(capacity as usize, page_size());
+
+            let stage = CompioSpliceResponse::stage(lease, b"prefix", &file, 0, page_size());
+            let staged = compio::time::timeout(Duration::from_secs(10), stage).await;
+            let Err(error) = staged.expect("it kept trying") else {
+                panic!("staged into a full pipe");
+            };
+            assert!(can_fall_back(&error), "{error}");
+            assert!(
+                pool.idle.borrow().is_empty(),
+                "the prefix stayed in the pipe"
+            );
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn unsupported_splice_discards_prefix_pipe_and_reuses_file_for_buffered_fallback() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let (pool, reads) = (pool(1), reads(1024));
+        // Readable, and cannot be spliced.
+        let io = connection(&reads, &pool, Path::new("/proc/self/maps"));
+
+        runtime.block_on(async {
+            let staged = io.splice_local_file(&response(), 0, 16).await.unwrap();
+            assert!(staged.is_none());
+            assert!(
+                pool.idle.borrow().is_empty(),
+                "the prefix stayed in the pipe"
+            );
+            // Nothing of the splice is held: the whole budget is free.
+            assert_eq!(io.read_local_file(0, 16, 1024).await.unwrap().len(), 16);
+        });
+    }
+
+    #[test]
+    fn oversized_splice_selection_returns_exact_buffered_fallback() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let content = vec![5; 2 * MAX_PIPE_BYTES];
+        let path = temp_file(&content);
+        let (pool, reads) = (pool(1), reads(FRAME));
+        let io = connection(&reads, &pool, &path);
+        let small_frames = Rc::new(SplicePool::new(1, MAX_IDLE_BYTES_PER_SHARD, 1024));
+        let limited = connection(&reads, &small_frames, &path);
+
+        runtime.block_on(async {
+            let len = content.len();
+            let staged = io.splice_local_file(&response(), 0, len).await.unwrap();
+            assert!(staged.is_none(), "no pipe holds it");
+            let data = io.read_local_file(0, len, len).await.unwrap();
+            assert_eq!(&data[..], &content[..]);
+
+            let staged = limited.splice_local_file(&response(), 0, 2048).await;
+            assert!(staged.unwrap().is_none(), "over the frame limit");
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_ends_early_fails_the_read() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let path = temp_file(b"0123456789");
+        for two_pages in [false, true] {
+            let (pool, reads) = (pool(1), reads(1024));
+            let io = connection(&reads, &pool, &path);
+            if two_pages {
+                // The size of a new pipe once its user holds too much pipe memory.
+                let lease = pool.acquire(1).unwrap().unwrap();
+                let (writer, size) = (lease.pipe().write.as_raw_fd(), 2 * page_size());
+                // SAFETY: `writer` is an open pipe.
+                let got = unsafe { libc::fcntl(writer, libc::F_SETPIPE_SZ, size as i32) };
+                assert_eq!(got as usize, size);
+            }
+
+            runtime.block_on(async {
+                match io.splice_local_file(&response(), 4, 7).await {
+                    Err(error) => {
+                        assert!(!two_pages);
+                        assert!(error.to_string().contains("ends before"), "{error}");
+                    }
+                    // The prefix and the bytes there are fill two pages, so the
+                    // pipe is full before the end of the file shows.
+                    Ok(None) => {
+                        let error = io.read_local_file(4, 7, 7).await.unwrap_err();
+                        assert!(error.to_string().contains("failed to fill"), "{error}");
+                    }
+                    Ok(Some(_)) => panic!("spliced past the end of the file"),
+                }
+                assert!(pool.idle.borrow().is_empty());
+            });
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_splice_without_a_free_pipe_is_a_fallback_and_holds_nothing() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let path = temp_file(b"0123456789");
+        let (pool, reads) = (pool(1), reads(20));
+        let first = connection(&reads, &pool, &path);
+        let second = connection(&reads, &pool, &path);
+
+        runtime.block_on(async {
+            let staged = first.splice_local_file(&response(), 0, 10).await.unwrap();
+            assert!(staged.is_some());
+            let request = response();
+            let busy = second.splice_local_file(&request, 0, 10);
+            let busy = compio::time::timeout(Duration::from_secs(10), busy).await;
+            let busy = busy.expect("it waited for a pipe").unwrap();
+            assert!(busy.is_none(), "the only pipe is in use");
+
+            // The rest of the budget and the one read slot are free.
+            assert!(!waits(second.read_local_file(0, 10, 10)).await);
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn second_splice_waits_for_pipe_byte_budget_until_first_payload_drops() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let path = temp_file(b"0123456789");
+        let (pool, reads) = (pool(2), reads(10));
+        let first = connection(&reads, &pool, &path);
+        let second = connection(&reads, &pool, &path);
+
+        runtime.block_on(async {
+            let staged = first.splice_local_file(&response(), 0, 10).await.unwrap();
+            assert!(waits(second.splice_local_file(&response(), 0, 1)).await);
+
+            // What the server does once the response is sent or given up.
+            drop(staged);
+            first.release_reads();
+            assert!(!waits(second.splice_local_file(&response(), 0, 1)).await);
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn disabled_connection_has_no_splice_pool() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let io = CompioConnectionIo::new(reads(1024));
+        assert!(!io.splice_enabled());
+        runtime.block_on(async {
+            let staged = io.splice_local_file(&response(), 0, 1).await.unwrap();
+            assert!(staged.is_none());
+        });
     }
 
     #[test]
@@ -263,111 +643,91 @@ mod tests {
 
     #[test]
     fn splice_pool_is_bounded_grows_and_reuses_exclusive_pipe_slots() {
-        let Some(runtime) = ring_runtime() else {
-            return;
-        };
-        let pool = Rc::new(SplicePool::new(1, MAX_IDLE_BYTES_PER_SHARD));
+        let pool = Rc::new(SplicePool::new(1, MAX_IDLE_BYTES_PER_SHARD, 0));
         let large = 64 * page_size() * 2;
 
-        runtime.block_on(async {
-            let mut lease = pool.acquire(page_size()).await.unwrap().unwrap();
-            let first = descriptor(&lease);
-            let second = compio::time::timeout(Duration::from_millis(50), pool.acquire(1)).await;
-            assert!(second.is_err(), "the only pipe was lent twice");
+        let mut lease = pool.acquire(page_size()).unwrap().unwrap();
+        let first = descriptor(&lease);
+        let second = pool.acquire(1).unwrap();
+        assert!(second.is_none(), "the only pipe was lent twice");
 
-            // Filled and drained, it is lent again, and grown.
-            lease.writer();
-            lease.drained();
-            drop(lease);
-            let mut lease = pool.acquire(large).await.unwrap().unwrap();
-            assert_eq!(descriptor(&lease), first);
-            assert!(lease.pipe().capacity >= large);
+        // Filled and drained, it is lent again, and grown.
+        lease.writer();
+        lease.drained();
+        drop(lease);
+        let mut lease = pool.acquire(large).unwrap().unwrap();
+        assert_eq!(descriptor(&lease), first);
+        assert!(lease.pipe().capacity >= large);
 
-            // Left filled, it is not.
-            lease.writer();
-            drop(lease);
-            assert!(pool.idle.borrow().is_empty());
-            let lease = pool.acquire(1).await.unwrap().unwrap();
-            drop(lease);
-            assert_eq!(pool.idle.borrow().len(), 1);
-        });
+        // Left filled, it is not.
+        lease.writer();
+        drop(lease);
+        assert!(pool.idle.borrow().is_empty());
+        let lease = pool.acquire(1).unwrap().unwrap();
+        drop(lease);
+        assert_eq!(pool.idle.borrow().len(), 1);
     }
 
     #[test]
     fn a_pipe_the_kernel_will_not_grow_is_kept() {
-        let Some(runtime) = ring_runtime() else {
-            return;
-        };
-        let pool = Rc::new(SplicePool::new(1, MAX_IDLE_BYTES_PER_SHARD));
+        let pool = pool(1);
 
-        runtime.block_on(async {
-            // A new pipe is kept as well.
-            assert!(pool.acquire(usize::MAX).await.unwrap().is_none());
-            assert_eq!(pool.idle.borrow().len(), 1);
+        // A new pipe is kept as well.
+        assert!(pool.acquire(usize::MAX).unwrap().is_none());
+        assert_eq!(pool.idle.borrow().len(), 1);
 
-            // So is one that comes from the pool.
-            assert!(pool.acquire(usize::MAX).await.unwrap().is_none());
-            assert_eq!(pool.idle.borrow().len(), 1, "the pipe was closed");
-        });
+        // So is one that comes from the pool.
+        assert!(pool.acquire(usize::MAX).unwrap().is_none());
+        assert_eq!(pool.idle.borrow().len(), 1, "the pipe was closed");
     }
 
     #[test]
     fn the_smallest_pipe_that_fits_is_taken() {
-        let Some(runtime) = ring_runtime() else {
-            return;
-        };
-        let pool = Rc::new(SplicePool::new(2, MAX_IDLE_BYTES_PER_SHARD));
+        let pool = pool(2);
         let large = 64 * page_size() * 2;
 
-        runtime.block_on(async {
-            for large_returned_last in [true, false] {
-                let small = pool.acquire(1).await.unwrap().unwrap();
-                let big = pool.acquire(large).await.unwrap().unwrap();
-                let (small_fd, big_fd) = (descriptor(&small), descriptor(&big));
-                if large_returned_last {
-                    drop(small);
-                    drop(big);
-                } else {
-                    drop(big);
-                    drop(small);
-                }
-
-                let lease = pool.acquire(1).await.unwrap().unwrap();
-                assert_eq!(descriptor(&lease), small_fd);
-                let other = pool.acquire(large).await.unwrap().unwrap();
-                assert_eq!(descriptor(&other), big_fd);
+        for large_returned_last in [true, false] {
+            let small = pool.acquire(1).unwrap().unwrap();
+            let big = pool.acquire(large).unwrap().unwrap();
+            let (small_fd, big_fd) = (descriptor(&small), descriptor(&big));
+            if large_returned_last {
+                drop(small);
+                drop(big);
+            } else {
+                drop(big);
+                drop(small);
             }
-        });
+
+            let lease = pool.acquire(1).unwrap().unwrap();
+            assert_eq!(descriptor(&lease), small_fd);
+            let other = pool.acquire(large).unwrap().unwrap();
+            assert_eq!(descriptor(&other), big_fd);
+        }
     }
 
     #[test]
     fn idle_pipes_are_limited_by_their_total_capacity() {
-        let Some(runtime) = ring_runtime() else {
-            return;
-        };
         let large = 64 * page_size() * 2;
-        let pool = Rc::new(SplicePool::new(4, 2 * large));
+        let pool = Rc::new(SplicePool::new(4, 2 * large, FRAME));
 
-        runtime.block_on(async {
-            // The pipes in use are not limited.
-            let mut burst = Vec::new();
-            for _ in 0..4 {
-                burst.push(pool.acquire(large).await.unwrap().unwrap());
-            }
-            drop(burst);
-            assert_eq!(pool.idle.borrow().len(), 2);
+        // The pipes in use are not limited.
+        let mut burst = Vec::new();
+        for _ in 0..4 {
+            burst.push(pool.acquire(large).unwrap().unwrap());
+        }
+        drop(burst);
+        assert_eq!(pool.idle.borrow().len(), 2);
 
-            // All of them can be lent again.
-            let mut burst = Vec::new();
-            for _ in 0..4 {
-                burst.push(pool.acquire(1).await.unwrap().unwrap());
-            }
-            assert!(pool.idle.borrow().is_empty());
-            drop(burst);
-            // Two large pipes and two new ones, which are smaller.
-            let idle: usize = pool.idle.borrow().iter().map(|pipe| pipe.capacity).sum();
-            assert!(idle <= 2 * large, "{idle}");
-        });
+        // All of them can be lent again.
+        let mut burst = Vec::new();
+        for _ in 0..4 {
+            burst.push(pool.acquire(1).unwrap().unwrap());
+        }
+        assert!(pool.idle.borrow().is_empty());
+        drop(burst);
+        // Two large pipes and two new ones, which are smaller.
+        let idle: usize = pool.idle.borrow().iter().map(|pipe| pipe.capacity).sum();
+        assert!(idle <= 2 * large, "{idle}");
     }
 
     #[test]

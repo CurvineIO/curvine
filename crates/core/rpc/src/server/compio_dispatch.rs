@@ -16,6 +16,9 @@
 
 use super::compio_admission::ReadAdmission;
 use super::compio_file::CompioLocalFile;
+use super::compio_splice::{
+    can_fall_back, splice_capacity, splice_prefix, CompioSpliceResponse, SplicePool,
+};
 use crate::message::Message;
 use crate::server::io_metrics::{ShardMetrics, StageTimer};
 use bytes::BytesMut;
@@ -48,6 +51,8 @@ pub struct CompioConnectionIo {
     /// Byte budget of the read buffers in the response being built.
     held: RefCell<Vec<HeldBytes>>,
     read_time: Cell<Duration>,
+    /// The shard's pipes, when splice is enabled.
+    splice: Option<Rc<SplicePool>>,
     metrics: Option<ShardMetrics>,
 }
 
@@ -58,8 +63,16 @@ impl CompioConnectionIo {
             reads,
             held: RefCell::default(),
             read_time: Cell::new(Duration::ZERO),
+            splice: None,
             metrics: None,
         }
+    }
+
+    // The server calls it from the change that sends staged responses.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn with_splice(mut self, pool: Option<Rc<SplicePool>>) -> Self {
+        self.splice = pool;
+        self
     }
 
     pub(super) fn with_metrics(mut self, metrics: Option<ShardMetrics>) -> Self {
@@ -102,8 +115,7 @@ impl CompioConnectionIo {
 
         let metrics = self.metrics.as_ref();
         let waiting = StageTimer::start(metrics.map(|metrics| &metrics.admission));
-        let bytes = self.reads.bytes(len.max(response_len)).await?;
-        let bytes = HeldBytes::new(bytes, metrics.map(|metrics| &metrics.read_bytes));
+        let bytes = self.take_bytes(len.max(response_len)).await?;
         // Before the bytes are stored, so a read given up here returns them.
         let _operation = match len {
             0 => None,
@@ -111,7 +123,7 @@ impl CompioConnectionIo {
         };
         drop(waiting);
 
-        self.held.borrow_mut().push(bytes);
+        self.hold(bytes);
         if len == 0 {
             // The caller has the bytes already, or pads the whole response.
             self.read_time.set(Duration::ZERO);
@@ -125,8 +137,78 @@ impl CompioConnectionIo {
         data
     }
 
-    /// How long the last [`Self::read_local_file`] spent on the file, without
-    /// its wait for the shard's limits.
+    /// Whether [`Self::splice_local_file`] can serve a read.
+    pub fn splice_enabled(&self) -> bool {
+        self.splice.is_some()
+    }
+
+    /// Stage `response`, followed by `len` bytes of the attached file from
+    /// `offset`, in a pipe, so that they are sent without a copy through user
+    /// space. `response` must carry no data.
+    ///
+    /// `None` if this read cannot be spliced: splice is not enabled, no pipe is
+    /// free or can hold it, or the file does not support it. Nothing has been
+    /// sent or is held then, and [`Self::read_local_file`] can serve it.
+    ///
+    /// Does not wait for a pipe, but waits for the shard's limits, as
+    /// [`Self::read_local_file`] does. Call it once for a request: a second call
+    /// could wait forever for what the first result holds.
+    pub async fn splice_local_file(
+        &self,
+        response: &Message,
+        offset: u64,
+        len: usize,
+    ) -> IOResult<Option<CompioSpliceResponse>> {
+        let Some(pool) = self.splice.as_ref().filter(|_| len > 0) else {
+            return Ok(None);
+        };
+        let file = self.file.borrow().clone();
+        let file = file.ok_or_else(|| IOError::create("no file is attached to the connection"))?;
+        let Some(prefix) = splice_prefix(response, len, pool.max_frame_size())? else {
+            return Ok(None);
+        };
+        let Some(capacity) = splice_capacity(prefix.len(), offset, len) else {
+            return Ok(None);
+        };
+
+        let metrics = self.metrics.as_ref();
+        let waiting = StageTimer::start(metrics.map(|metrics| &metrics.admission));
+        let Some(pipe) = pool.acquire(capacity)? else {
+            return Ok(None);
+        };
+        let bytes = self.take_bytes(len).await?;
+        let _operation = self.reads.operation().await?;
+        drop(waiting);
+
+        let _in_flight = metrics.map(|metrics| InFlight::new(&metrics.read_ops));
+        let _reading = StageTimer::start(metrics.map(|metrics| &metrics.io));
+        let started = Instant::now();
+        let staged = CompioSpliceResponse::stage(pipe, &prefix, &file, offset, len).await;
+        self.read_time.set(started.elapsed());
+        match staged {
+            Ok(staged) => {
+                self.hold(bytes);
+                Ok(Some(staged))
+            }
+            Err(error) if can_fall_back(&error) => Ok(None),
+            Err(error) => Err(IOError::with_msg(error, "Compio file splice")),
+        }
+    }
+
+    /// Wait for `len` bytes of the shard's budget.
+    async fn take_bytes(&self, len: usize) -> IOResult<HeldBytes> {
+        let permit = self.reads.bytes(len).await?;
+        let gauge = self.metrics.as_ref().map(|metrics| &metrics.read_bytes);
+        Ok(HeldBytes::new(permit, gauge))
+    }
+
+    /// Keep `bytes` until the response is sent.
+    fn hold(&self, bytes: HeldBytes) {
+        self.held.borrow_mut().push(bytes);
+    }
+
+    /// How long the last read or splice spent on the file, without its wait for
+    /// the shard's limits.
     pub fn last_read_time(&self) -> Duration {
         self.read_time.get()
     }
