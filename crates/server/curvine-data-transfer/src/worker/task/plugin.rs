@@ -21,7 +21,7 @@
 
 use super::{ProgressReporter, TaskContext};
 use curvine_error::FsResult;
-use curvine_model::{TransferKind, TransferTaskResult, WorkerTaskProgress};
+use curvine_model::{TransferKind, TransferTaskInfo, TransferTaskResult, WorkerTaskProgress};
 use curvine_transfer_client::TransferClient;
 use std::future::Future;
 use std::pin::Pin;
@@ -122,6 +122,12 @@ pub trait JobPlugin: Send + Sync {
 
     /// The resource class declared by this plugin.
     fn resource_class(&self) -> ResourceClass;
+
+    /// Whether this task copies data. A task that does not is admitted on a
+    /// count slot alone, outside the byte gates and the cluster-wide budget.
+    fn copies_data(&self, _task: &TransferTaskInfo) -> bool {
+        true
+    }
 
     /// Create an executor with its framework-owned context and report sink.
     fn create_executor(

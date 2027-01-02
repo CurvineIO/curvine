@@ -99,8 +99,11 @@ impl WorkerService {
         // so a submit only fails once the master's rpc timeout expires.
         let transfer_rt = Self::transfer_runtime(conf, &rt);
 
-        let task_manager =
+        let mut task_manager =
             TaskManager::with_rt(transfer_rt.clone(), conf, worker_session_id.clone())?;
+        // With a cluster-wide transfer budget the worker reports to the transfer
+        // service that owns it; otherwise this does nothing.
+        task_manager.start_quota_sync(store.worker_id()?);
 
         let replication_manager = WorkerReplicationManager::new(
             &store,

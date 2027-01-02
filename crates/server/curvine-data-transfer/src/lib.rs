@@ -14,6 +14,7 @@
 
 use curvine_alloc as _;
 pub mod common;
+pub mod concurrency;
 #[cfg(feature = "transfer")]
 pub mod transfer;
 pub mod worker;
