@@ -160,10 +160,12 @@ mod tests {
         };
         let path = temp_file(b"0123456789");
         runtime.block_on(async {
-            let reads = Rc::new(ReadAdmission::new(1, 64));
+            let reads = Rc::new(ReadAdmission::new(1, 4));
             let io = connection(&reads, &path);
             let in_flight = reads.operation().await.unwrap();
             assert!(waits(io.read_local_file(0, 4, 4)).await);
+            // The abandoned read gave back its bytes, which are the whole budget.
+            assert!(!waits(reads.bytes(4)).await);
             drop(in_flight);
             assert_eq!(&io.read_local_file(0, 4, 4).await.unwrap()[..], b"0123");
         });

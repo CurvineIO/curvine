@@ -88,6 +88,9 @@ impl CompioConnectionIo {
         let file = file.ok_or_else(|| IOError::create("no file is attached to the connection"))?;
 
         let bytes = self.reads.bytes(len.max(response_len)).await?;
+        // Before the bytes are stored, so a read given up here returns them.
+        let _operation = self.reads.operation().await?;
+
         let mut held = self.held.take();
         match &mut held {
             Some(held) => held.merge(bytes),
@@ -95,7 +98,6 @@ impl CompioConnectionIo {
         }
         self.held.replace(held);
 
-        let _operation = self.reads.operation().await?;
         let started = Instant::now();
         let data = file.read_exact(offset, len, response_len).await;
         self.read_time.set(started.elapsed());
