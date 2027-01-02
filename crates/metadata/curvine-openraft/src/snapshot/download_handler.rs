@@ -25,17 +25,21 @@ pub struct SnapshotDownloadHandler {
     reader: Option<FileReader>,
     chunk_size: usize,
     next_seq: i32,
+    checkpoint_root: String,
 }
 
 impl SnapshotDownloadHandler {
     /// One handler serves one connection, so it also tracks the chunk
     /// sequence: a retried or duplicated read would desynchronize the
     /// additive checksum silently.
-    pub fn new(chunk_size: usize) -> Self {
+    ///
+    /// `checkpoint_root` confines served directories.
+    pub fn new(chunk_size: usize, checkpoint_root: impl Into<String>) -> Self {
         Self {
             reader: None,
             chunk_size,
             next_seq: 0,
+            checkpoint_root: checkpoint_root.into(),
         }
     }
 
@@ -51,9 +55,11 @@ impl SnapshotDownloadHandler {
         };
         let file = ProtoUtils::snapshot_file_info_from_proto(file.clone());
 
-        let path = RaftUtils::confined_file(&req.dir, &file.path)?;
+        // Confine to the checkpoint root so a forged request cannot read arbitrary paths.
+        let dir = RaftUtils::confined_dir(&self.checkpoint_root, &req.dir)?;
+        let path = RaftUtils::confined_file(&dir, &file.path)?;
 
-        file.check_file(&req.dir)?;
+        file.check_file(&dir)?;
         let reader = FileReader::from_file(&path, req.offset, self.effective_chunk_size(&req))?;
 
         debug!(
@@ -151,8 +157,17 @@ mod tests {
 
     use super::*;
 
-    fn new_handler(chunk_size: usize) -> SnapshotDownloadHandler {
-        SnapshotDownloadHandler::new(chunk_size)
+    /// A test directory's parent is its checkpoint root.
+    fn root_of(dir: &str) -> String {
+        Path::new(dir)
+            .parent()
+            .expect("test dir has a parent")
+            .display()
+            .to_string()
+    }
+
+    fn new_handler(chunk_size: usize, dir: &str) -> SnapshotDownloadHandler {
+        SnapshotDownloadHandler::new(chunk_size, root_of(dir))
     }
 
     fn temp_snapshot(name: &str, file_name: &str, data: &[u8]) -> (String, SnapshotFileInfo) {
@@ -191,7 +206,7 @@ mod tests {
         let (dir, file) = temp_snapshot("stream", "000005.sst", &data);
         let expected_mtime = file.mtime;
 
-        let mut handler = new_handler(1024);
+        let mut handler = new_handler(1024, &dir);
         let open = handler.handle(&open_request(&dir, &file, 0)).unwrap();
         assert!(open.is_success());
         let header: SnapshotDownloadResponseProto = open.parse_header().unwrap();
@@ -237,7 +252,7 @@ mod tests {
     #[tokio::test]
     async fn protocol_errors_reject_out_of_order_duplicate_and_stale_requests() {
         let (dir, file) = temp_snapshot("order", "000001.sst", b"payload");
-        let mut handler = new_handler(4);
+        let mut handler = new_handler(4, &dir);
         assert!(handler
             .handle(&open_request(&dir, &file, 0))
             .unwrap()
@@ -256,7 +271,7 @@ mod tests {
         let _ = FileUtils::delete_path(&dir, true);
 
         let (dir, file) = temp_snapshot("duplicate", "000001.sst", b"payload");
-        let mut handler = new_handler(4);
+        let mut handler = new_handler(4, &dir);
         assert!(handler
             .handle(&open_request(&dir, &file, 0))
             .unwrap()
@@ -284,7 +299,7 @@ mod tests {
             use std::io::Write;
             file_handle.write_all(b"!").unwrap();
         }
-        let mut handler = new_handler(4);
+        let mut handler = new_handler(4, &dir);
         let stale = handler.handle(&open_request(&dir, &file, 0)).unwrap();
         assert!(!stale.is_success());
         let err = stale
@@ -303,7 +318,7 @@ mod tests {
         let (dir, file) = temp_snapshot("missing", "000001.sst", b"payload");
         let missing = format!("{dir}-missing");
 
-        let mut handler = new_handler(4);
+        let mut handler = new_handler(4, &dir);
         let failed = handler.handle(&open_request(&missing, &file, 0)).unwrap();
         assert!(!failed.is_success());
         let err = failed
@@ -319,11 +334,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_directory_outside_the_checkpoint_root_is_refused() {
+        let (dir, file) = temp_snapshot("escape", "000001.sst", b"payload");
+        // Root is a sibling of the served directory, so it cannot contain it.
+        let root = Utils::test_sub_dir(format!("openraft-dl-root-{}", Utils::rand_id()));
+
+        let mut handler = SnapshotDownloadHandler::new(4, &root);
+        let escaped = handler.handle(&open_request(&dir, &file, 0)).unwrap();
+        assert!(!escaped.is_success());
+        let err = escaped
+            .check_error_ext::<LabError>()
+            .expect_err("a directory outside the root must be refused");
+        assert!(
+            err.to_string().contains("escapes the checkpoint root"),
+            "unexpected error: {}",
+            err
+        );
+
+        let _ = FileUtils::delete_path(&dir, true);
+        let _ = FileUtils::delete_path(&root, true);
+    }
+
+    #[tokio::test]
     async fn an_advertised_chunk_limit_caps_the_source_read() {
         let data: Vec<u8> = (0..5000).map(|i| (i % 251) as u8).collect();
         let (dir, file) = temp_snapshot("cap", "000005.sst", &data);
 
-        let mut handler = new_handler(1024);
+        let mut handler = new_handler(1024, &dir);
         // The receiver advertises a smaller limit than the sender's own chunk size.
         let open = Builder::new()
             .request(RequestStatus::Open)

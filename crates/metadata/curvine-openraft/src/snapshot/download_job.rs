@@ -300,6 +300,7 @@ mod tests {
 
     struct DownloadTestService {
         chunk_size: usize,
+        checkpoint_root: String,
         stats: Arc<DownloadStats>,
         open_delay: Duration,
         corrupt_checksum: bool,
@@ -317,7 +318,10 @@ mod tests {
 
         fn get_message_handler(&self, _: Option<ConnState>) -> Self::Item {
             DownloadTestHandler {
-                inner: Mutex::new(SnapshotDownloadHandler::new(self.chunk_size)),
+                inner: Mutex::new(SnapshotDownloadHandler::new(
+                    self.chunk_size,
+                    self.checkpoint_root.clone(),
+                )),
                 stats: self.stats.clone(),
                 open_delay: self.open_delay,
                 corrupt_checksum: self.corrupt_checksum,
@@ -403,6 +407,11 @@ mod tests {
         let stats = Arc::new(DownloadStats::default());
         let service = DownloadTestService {
             chunk_size: 1024,
+            checkpoint_root: Path::new(&source)
+                .parent()
+                .expect("source has a parent")
+                .display()
+                .to_string(),
             stats: stats.clone(),
             open_delay: Duration::from_millis(150),
             corrupt_checksum: false,
@@ -457,6 +466,11 @@ mod tests {
         let port = NetUtils::hold_available_port();
         let service = DownloadTestService {
             chunk_size: 1024,
+            checkpoint_root: Path::new(&source)
+                .parent()
+                .expect("source has a parent")
+                .display()
+                .to_string(),
             stats: Arc::new(DownloadStats::default()),
             open_delay: Duration::ZERO,
             corrupt_checksum: true,

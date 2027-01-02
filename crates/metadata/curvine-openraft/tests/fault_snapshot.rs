@@ -236,6 +236,7 @@ async fn truncate_and_fetch_fault_points_fire_and_recover() {
     }
 
     let conf = test_conf();
+    let checkpoint_root = conf.db_conf().checkpoint_dir;
     let snap_dir = conf.get_checkpoint_path(1);
     std::fs::create_dir_all(&snap_dir).unwrap();
     std::fs::write(Path::new(&snap_dir).join("000001.sst"), b"payload").unwrap();
@@ -257,7 +258,7 @@ async fn truncate_and_fetch_fault_points_fire_and_recover() {
     )
     .unwrap()
     .with_source_node_id(1);
-    let fetched = SnapshotFetcher::new(1, &conf, factory.clone(), data.clone())
+    let fetched = SnapshotFetcher::new(1, &conf, factory.clone(), data.clone(), &checkpoint_root)
         .unwrap()
         .fetch()
         .await
@@ -283,7 +284,7 @@ async fn truncate_and_fetch_fault_points_fire_and_recover() {
         .return_error("injected fetch failure")
         .unwrap();
     faults.configure("fail-before-fetch", rule).unwrap();
-    let err = SnapshotFetcher::new(1, &conf, factory, data)
+    let err = SnapshotFetcher::new(1, &conf, factory, data, &checkpoint_root)
         .unwrap()
         .fetch()
         .await

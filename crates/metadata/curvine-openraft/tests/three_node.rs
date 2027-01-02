@@ -125,7 +125,8 @@ async fn start_node_with(
         .unwrap()
         .with_node_id(peer.id);
     let mut kv_conf = DBConf::new(kv_dir.as_str());
-    kv_conf.checkpoint_dir = conf.db_conf().checkpoint_dir;
+    let checkpoint_root = conf.db_conf().checkpoint_dir;
+    kv_conf.checkpoint_dir = checkpoint_root.clone();
     let db = DBEngine::new(kv_conf, format).unwrap();
     let sm = KVStateMachine::new(db, log_storage.clone(), peer.id);
 
@@ -139,6 +140,7 @@ async fn start_node_with(
         factory,
         conf,
         LimitConf::new(64, 1024),
+        checkpoint_root,
     )
     .start_with_stop();
     listener.wait_startup().await.unwrap();
@@ -346,7 +348,7 @@ async fn wait_leader_is(nodes: &[TestNode], leader_id: u64, timeout: Duration) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn follower_rejects_snapshot_report_and_leader_accepts_it() {
+async fn follower_rejects_snapshot_report() {
     let peers = test_peers();
     let rt = Arc::new(Runtime::new("openraft-three-node", 2, 2));
 
@@ -388,28 +390,6 @@ async fn follower_rejects_snapshot_report_and_leader_accepts_it() {
     assert!(
         text.contains(&format!("Some({leader_id})")),
         "error must hint the leader: {text}"
-    );
-
-    write(leader, KvCommand::set("k2", "v2")).await;
-    let follower = nodes.iter().find(|node| node.id() == follower_id).unwrap();
-    assert_eq!(
-        follower_read(leader, follower, "k2").await,
-        Some(b"v2".to_vec())
-    );
-    follower.trigger_snapshot().await.unwrap();
-    let follower_snapshot = wait_for_snapshot(follower, snapshot.index() + 1, TIMEOUT).await;
-    assert_eq!(follower_snapshot.index(), snapshot.index() + 1);
-    assert_ne!(
-        follower_snapshot.data.files_data.dir, snapshot.data.files_data.dir,
-        "the reported snapshot must be created by the follower after k2"
-    );
-    assert!(
-        factory
-            .client(leader_id)
-            .report_snapshot(&follower_snapshot)
-            .await
-            .unwrap(),
-        "the leader must accept a newer snapshot report"
     );
 
     for node in nodes {

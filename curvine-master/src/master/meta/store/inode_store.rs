@@ -21,7 +21,7 @@ use crate::master::Master;
 use crate::master::MetadataCodec;
 use curvine_core_error::{err_box, try_err, try_option, CommonResult};
 use curvine_model::{BlockLocation, CommitBlock, FileLock, FileStatus, MountInfo};
-use curvine_rocksdb::{DBConf, RocksUtils};
+use curvine_rocksdb::{DBConf, DBEngine, RocksUtils};
 use curvine_runtime::common::{FileUtils, TimeSpent, Utils};
 use log::{info, warn};
 use std::collections::{HashMap, HashSet, LinkedList, VecDeque};
@@ -1422,6 +1422,13 @@ impl InodeStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
         }
+    }
+
+    pub fn validate_restore_checkpoint(&self, path: &str) -> CommonResult<()> {
+        let mut conf = self.store.db.conf().clone();
+        conf.data_dir = path.to_string();
+        let _db = DBEngine::open_read_only(conf)?;
+        Ok(())
     }
 
     pub fn restore<T: AsRef<str>>(&mut self, path: T) -> CommonResult<()> {

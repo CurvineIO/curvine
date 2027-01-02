@@ -41,8 +41,9 @@ impl<SM: SnapshotReportHandler> RaftServer<SM> {
         factory: RaftClientFactory,
         conf: Arc<JournalConf>,
         limit: LimitConf,
+        checkpoint_root: String,
     ) -> Self {
-        Self::build(node_id, raft, factory, conf, limit)
+        Self::build(node_id, raft, factory, conf, limit, checkpoint_root)
     }
 
     fn build(
@@ -51,6 +52,7 @@ impl<SM: SnapshotReportHandler> RaftServer<SM> {
         factory: RaftClientFactory,
         conf: Arc<JournalConf>,
         limit: LimitConf,
+        checkpoint_root: String,
     ) -> Self {
         let server_conf = conf.new_server_conf();
         let service = RaftService {
@@ -59,6 +61,7 @@ impl<SM: SnapshotReportHandler> RaftServer<SM> {
             factory,
             conf,
             limit,
+            checkpoint_root,
         };
         Self {
             server: RpcServer::new(server_conf, service),
@@ -81,6 +84,7 @@ pub struct RaftService<SM: SnapshotReportHandler> {
     factory: RaftClientFactory,
     conf: Arc<JournalConf>,
     limit: LimitConf,
+    checkpoint_root: String,
 }
 
 impl<SM: SnapshotReportHandler> HandlerService for RaftService<SM> {
@@ -92,8 +96,10 @@ impl<SM: SnapshotReportHandler> HandlerService for RaftService<SM> {
             raft: self.raft.clone(),
             factory: self.factory.clone(),
             conf: self.conf.clone(),
+            checkpoint_root: self.checkpoint_root.clone(),
             download_handler: Arc::new(Mutex::new(SnapshotDownloadHandler::new(
                 self.conf.snapshot_read_chunk_size,
+                self.checkpoint_root.clone(),
             ))),
         }
     }
@@ -112,6 +118,7 @@ pub struct RaftHandler<SM: SnapshotReportHandler> {
     raft: LabRaft<SM>,
     factory: RaftClientFactory,
     conf: Arc<JournalConf>,
+    checkpoint_root: String,
     download_handler: Arc<Mutex<SnapshotDownloadHandler>>,
 }
 
@@ -125,19 +132,6 @@ impl<SM: SnapshotReportHandler> RaftHandler<SM> {
         }
 
         let snapshot = req.snapshot;
-        let mut data = SnapshotFetcher::new(
-            self.node_id,
-            &self.conf,
-            self.factory.clone(),
-            snapshot.data,
-        )?
-        .fetch()
-        .await?;
-        data.node_id = self.node_id;
-        let snapshot = crate::StoredSnapshot {
-            meta: snapshot.meta,
-            data,
-        };
         let accepted = self
             .raft
             .with_state_machine(move |sm| {
@@ -225,6 +219,7 @@ impl<SM: SnapshotReportHandler> MessageHandler for RaftHandler<SM> {
                     &self.conf,
                     self.factory.clone(),
                     req.snapshot.snapshot,
+                    &self.checkpoint_root,
                 )?
                 .fetch()
                 .await?;
