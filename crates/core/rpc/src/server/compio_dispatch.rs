@@ -195,10 +195,11 @@ impl CompioConnectionIo {
     ///
     /// `None` if splice is not enabled, or no pipe is free or can hold the read.
     /// A file that does not support splice is read into a buffer while the
-    /// response is sent. The file is read during the send, so a file that cannot
-    /// be read fails it, which closes the connection:
-    /// [`CompioSpliceResponse::file_report`] tells that apart from a peer that is
-    /// gone. Call it once for a request, as [`Self::splice_local_file`].
+    /// response is sent. The file is read during the send, so only that finds
+    /// out that it cannot be read. The client gets an error response then, and
+    /// `MessageHandler::compio_abort_pending` is called. The connection closes
+    /// only if that fails, or the send does. Call it once for a request, as
+    /// [`Self::splice_local_file`].
     pub async fn link_local_file(
         &self,
         response: &Message,
@@ -275,7 +276,8 @@ impl CompioConnectionIo {
     }
 
     /// How long the last read or splice spent on the file, without its wait for
-    /// the shard's limits.
+    /// the shard's limits. Zero for a linked response, which reads the file only
+    /// while it is sent: [`CompioSpliceResponse::file_report`] has its time.
     pub fn last_read_time(&self) -> Duration {
         self.read_time.get()
     }
