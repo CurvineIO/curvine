@@ -2696,6 +2696,7 @@ impl MasterFilesystem {
 
     pub fn create_leader_snapshot(&self, force: bool) -> FsResult<LeaderSnapshotInfo> {
         let fs_dir = self.fs_dir.read();
+        self.master_monitor.check_serving()?;
         fs_dir.create_snapshot(force)
     }
 

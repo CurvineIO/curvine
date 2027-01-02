@@ -226,6 +226,7 @@ impl MasterHandler {
             | RpcCode::RestoreTrash
             | RpcCode::EmptyTrash
             | RpcCode::Free
+            | RpcCode::CreateLeaderSnapshot
             | RpcCode::WorkerBlockReport => true,
 
             _ => false,
@@ -2736,6 +2737,18 @@ mod tests {
         assert!(MasterHandler::is_metadata_mutation(
             &ctx,
             RpcCode::WorkerBlockReport
+        ));
+    }
+
+    #[test]
+    fn create_leader_snapshot_is_gated_while_replay_is_pending() {
+        let msg = Builder::new_rpc(RpcCode::CreateLeaderSnapshot as i8)
+            .proto_header(CreateLeaderSnapshotRequest { force: true })
+            .build();
+        let ctx = RpcContext::new(&msg);
+        assert!(MasterHandler::is_metadata_mutation(
+            &ctx,
+            RpcCode::CreateLeaderSnapshot
         ));
     }
 
