@@ -245,15 +245,6 @@ impl KVStateMachine {
         self.log_storage.save_snapshot(snapshot).await
     }
 
-    fn same_directory(a: &str, b: &str) -> bool {
-        let resolve = |path: &str| {
-            std::fs::canonicalize(path)
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|_| path.to_string())
-        };
-        resolve(a) == resolve(b)
-    }
-
     async fn remove_checkpoint_dir(&self, dir: &str) {
         let dir = match RaftUtils::confined_dir(&self.checkpoint_dir(), dir) {
             Ok(dir) => dir,
@@ -272,7 +263,7 @@ impl KVStateMachine {
 
     async fn remove_unselected_checkpoint(&self, candidate: &str) {
         match self.log_storage.read_snapshot().await {
-            Ok(Some(current)) if Self::same_directory(current.data_dir(), candidate) => return,
+            Ok(Some(current)) if RaftUtils::same_directory(current.data_dir(), candidate) => return,
             Ok(_) => {}
             Err(e) => {
                 warn!(
@@ -295,7 +286,7 @@ impl KVStateMachine {
         let old_dir = previous.data_dir().to_string();
         if old_dir.is_empty()
             || !FileUtils::exists(&old_dir)
-            || Self::same_directory(&old_dir, new_dir)
+            || RaftUtils::same_directory(&old_dir, new_dir)
         {
             return;
         }
@@ -455,6 +446,10 @@ impl crate::snapshot::SnapshotReportHandler for KVStateMachine {
         let previous = self.save_snapshot(snapshot).await?;
         self.remove_previous(previous, &new_dir).await;
         Ok(true)
+    }
+
+    async fn remove_unselected_staging_dir(&mut self, dir: &str) {
+        self.remove_unselected_checkpoint(dir).await;
     }
 }
 

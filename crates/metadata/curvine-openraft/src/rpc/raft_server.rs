@@ -16,7 +16,10 @@ use std::sync::{Arc, Mutex};
 
 use crate::codec::{FullSnapshot, LabCodec, ReportSnapshotRequest, ReportSnapshotResponse};
 use crate::rpc::{RaftClientFactory, RaftCode};
-use crate::snapshot::{SnapshotDownloadHandler, SnapshotFetcher, SnapshotReportHandler};
+use crate::snapshot::{
+    FetchedSnapshot, SnapshotDownloadHandler, SnapshotFetcher, SnapshotReportHandler,
+    StagingCleanup, StagingDir,
+};
 use crate::{Config, LabError, LabRaft, LabResult};
 use curvine_config::JournalConf;
 use curvine_core_error::{err_box, err_ext};
@@ -55,6 +58,7 @@ impl<SM: SnapshotReportHandler> RaftServer<SM> {
         checkpoint_root: String,
     ) -> Self {
         let server_conf = conf.new_server_conf();
+        let cleanup = StagingCleanup::new();
         let service = RaftService {
             node_id,
             raft,
@@ -62,10 +66,12 @@ impl<SM: SnapshotReportHandler> RaftServer<SM> {
             conf,
             limit,
             checkpoint_root,
+            cleanup: cleanup.clone(),
         };
-        Self {
-            server: RpcServer::new(server_conf, service),
-        }
+        let server = RpcServer::new(server_conf, service);
+        // Report the stop only after the scheduled staging cleanups finished.
+        server.add_shutdown_hook(move || cleanup.drain_blocking());
+        Self { server }
     }
 
     pub fn start(self) -> ServerStateListener {
@@ -85,6 +91,7 @@ pub struct RaftService<SM: SnapshotReportHandler> {
     conf: Arc<JournalConf>,
     limit: LimitConf,
     checkpoint_root: String,
+    cleanup: StagingCleanup,
 }
 
 impl<SM: SnapshotReportHandler> HandlerService for RaftService<SM> {
@@ -97,6 +104,7 @@ impl<SM: SnapshotReportHandler> HandlerService for RaftService<SM> {
             factory: self.factory.clone(),
             conf: self.conf.clone(),
             checkpoint_root: self.checkpoint_root.clone(),
+            cleanup: self.cleanup.clone(),
             download_handler: Arc::new(Mutex::new(SnapshotDownloadHandler::new(
                 self.conf.snapshot_read_chunk_size,
                 self.checkpoint_root.clone(),
@@ -119,6 +127,7 @@ pub struct RaftHandler<SM: SnapshotReportHandler> {
     factory: RaftClientFactory,
     conf: Arc<JournalConf>,
     checkpoint_root: String,
+    cleanup: StagingCleanup,
     download_handler: Arc<Mutex<SnapshotDownloadHandler>>,
 }
 
@@ -132,12 +141,43 @@ impl<SM: SnapshotReportHandler> RaftHandler<SM> {
         }
 
         let snapshot = req.snapshot;
+        let FetchedSnapshot { mut data, staging } = SnapshotFetcher::new(
+            self.node_id,
+            &self.conf,
+            self.factory.clone(),
+            snapshot.data,
+            &self.checkpoint_root,
+            self.cleanup.clone(),
+        )?
+        .fetch()
+        .await?;
+        // Leadership can change while the download is in flight; never adopt a
+        // report on a node that is no longer the leader. A fresh download is
+        // never the selected snapshot, so dropping it removes the directory.
+        if !self.raft.is_leader() {
+            drop(staging);
+            return Err(self.leader_hint().await);
+        }
+        data.node_id = self.node_id;
+        let snapshot = crate::StoredSnapshot {
+            meta: snapshot.meta,
+            data,
+        };
+
+        // The state machine settles the staging directory inside its own
+        // operation, so a report connection that resets while the operation is
+        // pending neither leaks a rejected directory nor removes a selected one.
         let accepted = self
             .raft
             .with_state_machine(move |sm| {
-                Box::pin(async move { sm.handle_report_snapshot(snapshot).await })
+                Box::pin(async move {
+                    let result = sm.handle_report_snapshot(snapshot).await;
+                    settle_staging(sm, staging, &result).await;
+                    result
+                })
             })
-            .await??;
+            .await
+            .map_err(LabError::from)??;
 
         Ok(ReportSnapshotResponse { accepted })
     }
@@ -162,6 +202,27 @@ impl<SM: SnapshotReportHandler> RaftHandler<SM> {
             None => LabError::leader_not_ready(),
         }
     }
+}
+
+/// Releases a fetched staging directory once the state machine handled the
+/// report: a selected snapshot keeps its directory, a rejected or failed one
+/// is removed unless the state machine reports it is still the selected
+/// snapshot.
+async fn settle_staging<SM: SnapshotReportHandler>(
+    sm: &mut SM,
+    staging: Option<StagingDir>,
+    result: &LabResult<bool>,
+) {
+    let Some(staging) = staging else {
+        return;
+    };
+    if matches!(result, Ok(true)) {
+        staging.keep();
+        return;
+    }
+    let dir = staging.dir().to_string();
+    sm.remove_unselected_staging_dir(&dir).await;
+    staging.keep();
 }
 
 impl<SM: SnapshotReportHandler> MessageHandler for RaftHandler<SM> {
@@ -214,15 +275,20 @@ impl<SM: SnapshotReportHandler> MessageHandler for RaftHandler<SM> {
                 // Every chunk RPC carries its own io timeout, so the fetch is
                 // already bounded; a wall-clock cap over the whole download
                 // would only falsely fail a large but healthy transfer.
-                let mut data = SnapshotFetcher::new(
+                let FetchedSnapshot { mut data, staging } = SnapshotFetcher::new(
                     self.node_id,
                     &self.conf,
                     self.factory.clone(),
                     req.snapshot.snapshot,
                     &self.checkpoint_root,
+                    self.cleanup.clone(),
                 )?
                 .fetch()
                 .await?;
+                // The receiver keeps the downloaded files it will install.
+                if let Some(staging) = staging {
+                    staging.keep();
+                }
                 data.node_id = self.node_id;
 
                 let snapshot = Snapshot {

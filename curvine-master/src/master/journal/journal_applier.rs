@@ -103,6 +103,11 @@ impl JournalApplier {
         fs_dir.create_checkpoint(id)
     }
 
+    pub fn checkpoint_dir(&self) -> String {
+        let fs_dir = self.fs_dir.read();
+        fs_dir.store.checkpoint_dir()
+    }
+
     pub fn validate_checkpoint(&self, dir: &str) -> CommonResult<()> {
         let fs_dir = self.fs_dir.read();
         fs_dir.store.validate_restore_checkpoint(dir)
