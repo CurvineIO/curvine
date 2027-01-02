@@ -1,0 +1,201 @@
+// Copyright 2025 OPPO.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Positional reads of a local file on a Compio shard's ring.
+
+use bytes::BytesMut;
+use compio::buf::{BufResult, IntoInner, IoBuf, IoBufMut};
+use compio::driver::op::{BufResultExt, ReadAt};
+use compio::driver::SharedFd;
+use compio::io::{AsyncReadAt, AsyncReadAtExt};
+use curvine_io::{IOError, IOResult};
+use std::cell::Cell;
+use std::fs::File;
+use std::os::fd::{AsFd, BorrowedFd};
+
+thread_local!(static READS_IN_FLIGHT: Cell<usize> = const { Cell::new(0) });
+
+/// File reads of the calling shard that the kernel may still be working on.
+pub(super) fn reads_in_flight() -> usize {
+    READS_IN_FLIGHT.get()
+}
+
+/// The descriptor of one read. The driver owns it until the read completes, not
+/// until the future is dropped, so it counts the read for that long.
+struct ReadFd(SharedFd<File>);
+
+impl ReadFd {
+    fn new(fd: SharedFd<File>) -> Self {
+        READS_IN_FLIGHT.set(READS_IN_FLIGHT.get() + 1);
+        Self(fd)
+    }
+}
+
+impl Drop for ReadFd {
+    fn drop(&mut self) {
+        READS_IN_FLIGHT.set(READS_IN_FLIGHT.get() - 1);
+    }
+}
+
+impl AsFd for ReadFd {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+/// A file read at explicit offsets. Its cursor is neither used nor moved, so
+/// the descriptor can be shared with code that reads it elsewhere.
+#[derive(Clone)]
+pub(super) struct CompioLocalFile {
+    fd: SharedFd<File>,
+}
+
+impl CompioLocalFile {
+    pub(super) fn new(file: File) -> Self {
+        Self {
+            fd: SharedFd::new(file),
+        }
+    }
+
+    /// Read exactly `len` bytes starting at `offset`.
+    pub(super) async fn read_exact(&self, offset: u64, len: usize) -> IOResult<BytesMut> {
+        // The kernel's offset is signed, and -1 means "read at the cursor".
+        if i64::try_from(offset).is_err() {
+            return Err(IOError::create(format!(
+                "Compio file read: offset {offset} is out of range"
+            )));
+        }
+        // The slice stops the read at `len` even if the allocation is larger.
+        let buffer = BytesMut::with_capacity(len).slice(..len);
+        let BufResult(result, buffer) = self.read_exact_at(buffer, offset).await;
+        match result {
+            Ok(()) => Ok(buffer.into_inner()),
+            Err(error) => Err(IOError::with_msg(error, "Compio file read")),
+        }
+    }
+}
+
+impl AsyncReadAt for CompioLocalFile {
+    async fn read_at<T: IoBufMut>(&self, buffer: T, pos: u64) -> BufResult<usize, T> {
+        // The driver owns the buffer and the descriptor until the read completes,
+        // also when this future is dropped. Dropping the runtime frees them, so a
+        // shard checks `reads_in_flight` first.
+        let read = ReadAt::new(ReadFd::new(self.fd.clone()), pos, buffer);
+        let result = compio::runtime::submit(read).await.into_inner();
+        // SAFETY: the kernel initialized the number of bytes it reports.
+        unsafe { result.map_advanced() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{reads_in_flight, CompioLocalFile};
+    use crate::server::compio_test_util::{ring_runtime, temp_file};
+    use std::fs::File;
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn positional_reads_do_not_move_the_source_cursor() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let path = temp_file(b"0123456789");
+        let mut source = std::fs::File::open(&path).unwrap();
+        source.seek(SeekFrom::Start(4)).unwrap();
+        let file = CompioLocalFile::new(source.try_clone().unwrap());
+
+        runtime.block_on(async {
+            assert_eq!(&file.read_exact(7, 3).await.unwrap()[..], b"789");
+            assert_eq!(&file.read_exact(0, 10).await.unwrap()[..], b"0123456789");
+            assert!(file.read_exact(10, 0).await.unwrap().is_empty());
+        });
+
+        assert_eq!(source.stream_position().unwrap(), 4);
+        let mut next = [0; 2];
+        source.read_exact(&mut next).unwrap();
+        assert_eq!(&next, b"45");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn an_offset_the_kernel_cannot_seek_to_is_rejected() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let path = temp_file(b"0123456789");
+        let mut source = std::fs::File::open(&path).unwrap();
+        source.seek(SeekFrom::Start(4)).unwrap();
+        let file = CompioLocalFile::new(source.try_clone().unwrap());
+
+        runtime.block_on(async {
+            // To the kernel, `u64::MAX` means "read at the cursor".
+            for offset in [i64::MAX as u64 + 1, u64::MAX] {
+                let error = file.read_exact(offset, 3).await.unwrap_err();
+                assert!(error.to_string().contains("out of range"), "{error}");
+            }
+        });
+
+        assert_eq!(source.stream_position().unwrap(), 4);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_dropped_read_is_counted_until_the_driver_is_done_with_it() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        // A read of an empty socket stays in flight.
+        let (_source, empty) = UnixStream::pair().unwrap();
+        let file = CompioLocalFile::new(File::from(OwnedFd::from(empty)));
+
+        runtime.block_on(async {
+            let mut read = Box::pin(file.read_exact(0, 4));
+            assert!(futures::poll!(read.as_mut()).is_pending());
+            // Lets the driver hand the read to the kernel.
+            compio::time::sleep(Duration::from_millis(1)).await;
+            assert_eq!(reads_in_flight(), 1);
+
+            // This only asks for a cancel: the kernel still has the buffer.
+            drop(read);
+            assert_eq!(reads_in_flight(), 1);
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while reads_in_flight() > 0 {
+                assert!(Instant::now() < deadline, "the read was never released");
+                compio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+    }
+
+    #[test]
+    fn a_read_past_the_end_of_the_file_fails() {
+        let Some(runtime) = ring_runtime() else {
+            return;
+        };
+        let path = temp_file(b"0123456789");
+        let file = CompioLocalFile::new(std::fs::File::open(&path).unwrap());
+
+        runtime.block_on(async {
+            // One starts inside the file and reads short first, one starts outside.
+            for offset in [8, 20] {
+                let error = file.read_exact(offset, 4).await.unwrap_err();
+                assert!(error.to_string().contains("failed to fill"), "{error}");
+            }
+        });
+        std::fs::remove_file(path).unwrap();
+    }
+}
