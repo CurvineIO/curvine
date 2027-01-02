@@ -314,11 +314,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_missing_snapshot_directory_is_refused() {
+        let (dir, file) = temp_snapshot("missing", "000001.sst", b"payload");
+        let missing = format!("{dir}-missing");
+
+        let mut handler = new_handler(4, &dir);
+        let failed = handler.handle(&open_request(&missing, &file, 0)).unwrap();
+        assert!(!failed.is_success());
+        let err = failed
+            .check_error_ext::<LabError>()
+            .expect_err("a missing snapshot directory must be refused");
+        assert!(
+            err.to_string().contains("invalid snapshot directory"),
+            "unexpected error: {}",
+            err
+        );
+
+        let _ = FileUtils::delete_path(&dir, true);
+    }
+
+    #[tokio::test]
     async fn a_directory_outside_the_checkpoint_root_is_refused() {
         let (dir, file) = temp_snapshot("escape", "000001.sst", b"payload");
         // Root is a sibling of the served directory, so it cannot contain it.
         let root = Utils::test_sub_dir(format!("openraft-dl-root-{}", Utils::rand_id()));
-        FileUtils::create_dir(&root, true).unwrap();
 
         let mut handler = SnapshotDownloadHandler::new(4, &root);
         let escaped = handler.handle(&open_request(&dir, &file, 0)).unwrap();
