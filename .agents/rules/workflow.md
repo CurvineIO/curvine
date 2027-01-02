@@ -47,7 +47,7 @@ commit messages then reference the PR number instead.
 ## PR body sections
 
 1. **Summary**
-2. **Issue Describe / Design** (root cause / repro / fix for bugs)
+2. **Issue Describe / Design** (for bugs: root cause, a concrete failure story with setup / expected behavior / actual behavior, repro, fix approach)
 3. **Changes** (table: module, change, impact)
 4. **Test verified** (table: case, result, notes)
 5. **Dependencies** (related PRs / issues)
