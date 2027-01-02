@@ -1558,6 +1558,10 @@ pub async fn handle_multipart_complete_session<
     let bucket = raw[0];
     let key = raw[1];
     let upload_id = req.get_query("uploadId");
+    let complete_opts = MultiUploadObjectCompleteOption {
+        if_match: req.get_header("if-match"),
+        if_none_match: req.get_header("if-none-match"),
+    };
 
     if let Some(upload_id) = upload_id {
         match req.body().await {
@@ -1583,10 +1587,7 @@ pub async fn handle_multipart_complete_session<
                                 key.to_string(),
                                 upload_id.clone(),
                                 data,
-                                MultiUploadObjectCompleteOption {
-                                    if_match: None,
-                                    if_none_match: None,
-                                },
+                                complete_opts,
                             )
                             .await
                         {
@@ -3049,5 +3050,94 @@ mod tests {
         assert_eq!(part_sha256(None), None);
         // A real digest is verified, not skipped.
         assert_eq!(part_sha256(Some("abc")), Some("abc"));
+    }
+
+    struct RecordingCompleteHandler {
+        recorded: std::sync::Mutex<Option<(Option<String>, Option<String>)>>,
+        fail_precondition: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl MultiUploadObjectHandler for RecordingCompleteHandler {
+        async fn handle_create_session(&self, _b: String, _k: String) -> Result<String, String> {
+            unreachable!()
+        }
+
+        async fn handle_upload_part<R: crate::utils::io::PollRead + Send>(
+            &self,
+            _b: String,
+            _k: String,
+            _u: String,
+            _p: u32,
+            _body: &mut R,
+            _expect: crate::utils::temp_storage::StageExpect<'_>,
+        ) -> Result<String, String> {
+            unreachable!()
+        }
+
+        async fn handle_complete(
+            &self,
+            _bucket: String,
+            _key: String,
+            _upload_id: String,
+            _data: Vec<(String, u32)>,
+            opts: MultiUploadObjectCompleteOption,
+        ) -> Result<String, String> {
+            *self.recorded.lock().unwrap() = (opts.if_match, opts.if_none_match).into();
+            if self.fail_precondition {
+                Err("PreconditionFailed: destination condition not met".to_string())
+            } else {
+                Ok("\"etag-1\"".to_string())
+            }
+        }
+
+        async fn handle_abort(&self, _b: String, _k: String, _u: String) -> Result<(), String> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_multipart_forwards_conditional_write_headers() {
+        let xml = r#"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>"abc"</ETag></Part></CompleteMultipartUpload>"#;
+
+        let handler = RecordingCompleteHandler {
+            recorded: std::sync::Mutex::new(None),
+            fail_precondition: true,
+        };
+        let req = crate::http::axum::Request::from(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/bucket/key?uploadId=u1")
+                .header("if-match", "\"old-etag\"")
+                .header("if-none-match", "*")
+                .body(axum::body::Body::from(xml))
+                .unwrap(),
+        );
+        let mut resp = crate::http::axum::Response::default();
+        handle_multipart_complete_session(req, &mut resp, &handler).await;
+        let response: axum::response::Response = resp.into();
+        assert_eq!(response.status(), 412);
+        assert_eq!(
+            *handler.recorded.lock().unwrap(),
+            Some((Some("\"old-etag\"".to_string()), Some("*".to_string())))
+        );
+
+        // Negative control: unconditional request passes None headers and answers 200.
+        let ok_handler = RecordingCompleteHandler {
+            recorded: std::sync::Mutex::new(None),
+            fail_precondition: false,
+        };
+        let req = crate::http::axum::Request::from(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/bucket/key?uploadId=u1")
+                .body(axum::body::Body::from(xml))
+                .unwrap(),
+        );
+        let mut resp = crate::http::axum::Response::default();
+        handle_multipart_complete_session(req, &mut resp, &ok_handler).await;
+        let response: axum::response::Response = resp.into();
+        assert_eq!(response.status(), 200);
+        assert_eq!(*ok_handler.recorded.lock().unwrap(), Some((None, None)));
     }
 }
