@@ -32,8 +32,8 @@ mod master_actor;
 pub use self::master_actor::MasterActor;
 
 mod fs_retry_cache;
-pub(crate) use self::fs_retry_cache::RetryCompletionGuard;
 pub use self::fs_retry_cache::{FsRetryCache, OperationStatus};
+pub(crate) use self::fs_retry_cache::{RetryAttemptScope, RetryCompletionGuard};
 
 mod full_block_report;
 
