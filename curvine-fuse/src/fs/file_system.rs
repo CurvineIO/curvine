@@ -184,6 +184,11 @@ pub trait FileSystem: Send + Sync + 'static {
         async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
     }
 
+    /// Best-effort async cleanup before the session unmounts.
+    fn shutdown(&self) -> impl Future<Output = FuseResult<()>> + Send {
+        async move { Ok(()) }
+    }
+
     fn unmount(&self) {}
 
     fn get_lk(&self, op: GetLk<'_>) -> impl Future<Output = FuseResult<fuse_lk_out>> + Send {

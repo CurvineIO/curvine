@@ -40,10 +40,35 @@ use curvine_model::{
 };
 use curvine_runtime::common::{FastHashMap, LocalTime};
 use curvine_runtime::sync::{AsyncMutex, AsyncSharedMap, AtomicCounter, RwLockHashMap};
-use futures::stream::{self, StreamExt};
+use futures::stream::{self, FuturesUnordered, StreamExt};
 use log::{debug, error, info, warn};
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::Arc;
+
+struct UnfinishedWriters {
+    inos: HashSet<u64>,
+}
+
+impl UnfinishedWriters {
+    fn finish(&mut self, ino: u64) {
+        self.inos.remove(&ino);
+    }
+}
+
+impl Drop for UnfinishedWriters {
+    fn drop(&mut self) {
+        if self.inos.is_empty() {
+            return;
+        }
+        let mut inos: Vec<u64> = self.inos.drain().collect();
+        inos.sort_unstable();
+        warn!(
+            "writer completion still pending at shutdown deadline; unfinished inos={:?}",
+            inos
+        );
+    }
+}
 
 #[derive(Clone, Copy)]
 struct ProbeSnapshot {
@@ -525,6 +550,57 @@ impl NodeState {
             existing_writer.flush(None).await?;
         }
         Ok(())
+    }
+
+    /// Best-effort completion of every writer still active at session shutdown.
+    ///
+    /// Completion runs concurrently so one stalled writer does not consume the
+    /// whole shutdown window before the remaining writers are attempted. Each
+    /// result is logged as soon as it resolves, and writers still unfinished
+    /// when the shutdown future is dropped at its deadline are listed. The
+    /// first failure is returned only after every writer has resolved.
+    pub async fn complete_writers(&self) -> FuseResult<()> {
+        let inos = self.writers.keys();
+        let mut pending = UnfinishedWriters {
+            inos: inos.iter().copied().collect(),
+        };
+
+        let mut tasks = FuturesUnordered::new();
+        for ino in inos {
+            tasks.push(async move {
+                let result = self
+                    .writers
+                    .with_resource_result(&ino, |writer| async move {
+                        writer.complete(None).await?;
+                        Ok::<(), FsError>(())
+                    })
+                    .await;
+                (ino, result)
+            });
+        }
+
+        let mut first_error: Option<FuseError> = None;
+        while let Some((ino, result)) = tasks.next().await {
+            pending.finish(ino);
+            match result {
+                Ok(Some(())) => debug!("completed writer ino={} during shutdown", ino),
+                Ok(None) => debug!("writer ino={} removed before shutdown completion", ino),
+                Err(err) => {
+                    warn!(
+                        "failed to complete writer ino={} during shutdown: {}",
+                        ino, err
+                    );
+                    if first_error.is_none() {
+                        first_error = Some(err.into());
+                    }
+                }
+            }
+        }
+
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     pub async fn new_handle(
@@ -1863,6 +1939,8 @@ impl NodeState {
 
 #[cfg(test)]
 mod test {
+    #[cfg(target_os = "linux")]
+    use crate::fs::fuse_writer::TestCompleteBehavior;
     use crate::fs::state::file_handle::FileHandle;
     use crate::fs::state::node_state::ProbeSnapshot;
     use crate::fs::state::{DirHandle, NodeState};
@@ -1890,6 +1968,49 @@ mod test {
     use curvine_runtime::common::{DurationUnit, FastHashMap, Utils};
     use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
     use std::sync::Arc;
+
+    #[cfg(target_os = "linux")]
+    mod complete_log_capture {
+        use std::sync::{Mutex, Once};
+
+        struct CaptureLogger {
+            records: Mutex<Vec<String>>,
+        }
+
+        static LOGGER: CaptureLogger = CaptureLogger {
+            records: Mutex::new(Vec::new()),
+        };
+        static INIT: Once = Once::new();
+
+        impl log::Log for CaptureLogger {
+            fn enabled(&self, metadata: &log::Metadata) -> bool {
+                metadata.level() <= log::LevelFilter::Trace
+            }
+
+            fn log(&self, record: &log::Record) {
+                if self.enabled(record.metadata()) {
+                    self.records.lock().unwrap().push(format!(
+                        "{} {}",
+                        record.level(),
+                        record.args()
+                    ));
+                }
+            }
+
+            fn flush(&self) {}
+        }
+
+        pub(super) fn init() {
+            INIT.call_once(|| {
+                let _ = log::set_logger(&LOGGER);
+                log::set_max_level(log::LevelFilter::Trace);
+            });
+        }
+
+        pub(super) fn snapshot() -> Vec<String> {
+            LOGGER.records.lock().unwrap().clone()
+        }
+    }
 
     fn file_handle(ino: u64, fh: u64) -> Arc<FileHandle> {
         Arc::new(FileHandle::new_backend(
@@ -3246,6 +3367,229 @@ mod test {
             assert!(!released.has_writer());
             assert!(state.find_handle(1, handle.fh()).is_err());
             assert!(!state.has_open_handles(1));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn complete_writers_finalizes_active_writers() {
+        let mut conf = ClusterConf::default();
+        conf.fuse.metrics_enabled = false;
+        let rt = Arc::new(AsyncRuntime::single());
+        let task_rt = rt.clone();
+        rt.block_on(async move {
+            let state =
+                NodeState::new(UnifiedFileSystem::with_rt(conf, task_rt.clone()).unwrap()).unwrap();
+            let path =
+                std::env::temp_dir().join(format!("fuse-complete-writers-{}", Utils::rand_id()));
+            let local =
+                LocalWriter::new(&Path::from_str(path.to_str().unwrap()).unwrap(), 1).unwrap();
+            let status = local.status().clone();
+            let writer = Arc::new(FuseWriter::new(
+                &state.conf,
+                task_rt.clone(),
+                UnifiedWriter::Local(local),
+            ));
+            state.insert_shared_writer_for_test(1, writer.clone()).await;
+            state
+                .insert_handle_with_writer(1, None, Some(writer.clone()), status)
+                .await;
+            writer
+                .write(0, Bytes::from_static(b"abc"), None)
+                .await
+                .unwrap();
+
+            state.complete_writers().await.unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"abc");
+            std::fs::remove_file(path).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn complete_writers_surfaces_writer_failure() {
+        let mut conf = ClusterConf::default();
+        conf.fuse.metrics_enabled = false;
+        let rt = Arc::new(AsyncRuntime::single());
+        let task_rt = rt.clone();
+        rt.block_on(async move {
+            let state =
+                NodeState::new(UnifiedFileSystem::with_rt(conf, task_rt.clone()).unwrap()).unwrap();
+            let local = LocalWriter::new(&Path::from_str("/dev/full").unwrap(), 1).unwrap();
+            let writer = Arc::new(FuseWriter::new(
+                &state.conf,
+                task_rt,
+                UnifiedWriter::Local(local),
+            ));
+            state.insert_shared_writer_for_test(1, writer.clone()).await;
+            writer
+                .write(0, Bytes::from_static(b"x"), None)
+                .await
+                .unwrap();
+
+            let err = state
+                .complete_writers()
+                .await
+                .expect_err("a writer with a failed backend write must report completion failure");
+            assert!(!err.to_string().is_empty());
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn complete_writers_continues_after_a_writer_failure() {
+        let mut conf = ClusterConf::default();
+        conf.fuse.metrics_enabled = false;
+        let rt = Arc::new(AsyncRuntime::single());
+        let task_rt = rt.clone();
+        rt.block_on(async move {
+            let state =
+                NodeState::new(UnifiedFileSystem::with_rt(conf, task_rt.clone()).unwrap()).unwrap();
+            let path =
+                std::env::temp_dir().join(format!("fuse-complete-writers-{}", Utils::rand_id()));
+            let good_local =
+                LocalWriter::new(&Path::from_str(path.to_str().unwrap()).unwrap(), 1).unwrap();
+            let good_status = good_local.status().clone();
+            let good = Arc::new(FuseWriter::new(
+                &state.conf,
+                task_rt.clone(),
+                UnifiedWriter::Local(good_local),
+            ));
+            let bad_local = LocalWriter::new(&Path::from_str("/dev/full").unwrap(), 1).unwrap();
+            let bad = Arc::new(FuseWriter::new(
+                &state.conf,
+                task_rt,
+                UnifiedWriter::Local(bad_local),
+            ));
+
+            state.insert_shared_writer_for_test(1, bad.clone()).await;
+            state.insert_shared_writer_for_test(2, good.clone()).await;
+            state
+                .insert_handle_with_writer(2, None, Some(good.clone()), good_status)
+                .await;
+            bad.write(0, Bytes::from_static(b"x"), None).await.unwrap();
+            good.write(0, Bytes::from_static(b"ok"), None)
+                .await
+                .unwrap();
+
+            let err = state
+                .complete_writers()
+                .await
+                .expect_err("the failed writer must still be reported");
+            assert!(!err.to_string().is_empty());
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                b"ok",
+                "another writer must still be finalized after one fails"
+            );
+            std::fs::remove_file(path).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn complete_writers_logs_failure_before_stalled_writer_deadline() {
+        use std::time::{Duration, Instant};
+
+        complete_log_capture::init();
+        let mut conf = ClusterConf::default();
+        conf.fuse.metrics_enabled = false;
+        let rt = Arc::new(AsyncRuntime::single());
+        let task_rt = rt.clone();
+        rt.block_on(async move {
+            let state =
+                NodeState::new(UnifiedFileSystem::with_rt(conf, task_rt.clone()).unwrap()).unwrap();
+            let dir = std::env::temp_dir()
+                .join(format!("fuse-complete-writers-mixed-{}", Utils::rand_id()));
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let good_path = dir.join("good");
+            let good_local =
+                LocalWriter::new(&Path::from_str(good_path.to_str().unwrap()).unwrap(), 1).unwrap();
+            let good_status = good_local.status().clone();
+            let good_ino = 410_000_001;
+            let good = Arc::new(FuseWriter::new(
+                &state.conf,
+                task_rt.clone(),
+                UnifiedWriter::Local(good_local),
+            ));
+            good.write(0, Bytes::from_static(b"ok"), None)
+                .await
+                .unwrap();
+
+            let bad_path = dir.join("bad");
+            let bad_local =
+                LocalWriter::new(&Path::from_str(bad_path.to_str().unwrap()).unwrap(), 1).unwrap();
+            let bad_ino = 420_000_002;
+            let bad = Arc::new(FuseWriter::new(
+                &state.conf,
+                task_rt.clone(),
+                UnifiedWriter::Local(bad_local),
+            ));
+            bad.set_test_complete_behavior(TestCompleteBehavior::Fail);
+
+            let stuck_path = dir.join("stuck");
+            let stuck_local =
+                LocalWriter::new(&Path::from_str(stuck_path.to_str().unwrap()).unwrap(), 1)
+                    .unwrap();
+            let stuck_ino = 430_000_003;
+            let stuck = Arc::new(FuseWriter::new(
+                &state.conf,
+                task_rt,
+                UnifiedWriter::Local(stuck_local),
+            ));
+            stuck.set_test_complete_behavior(TestCompleteBehavior::Stuck);
+
+            state
+                .insert_shared_writer_for_test(good_ino, good.clone())
+                .await;
+            state
+                .insert_handle_with_writer(good_ino, None, Some(good), good_status)
+                .await;
+            state.insert_shared_writer_for_test(bad_ino, bad).await;
+            state.insert_shared_writer_for_test(stuck_ino, stuck).await;
+
+            let logs_before = complete_log_capture::snapshot().len();
+            let started = Instant::now();
+            let result =
+                tokio::time::timeout(Duration::from_millis(200), state.complete_writers()).await;
+            let elapsed = started.elapsed();
+
+            assert!(result.is_err(), "the stalled writer must hit the deadline");
+            assert!(
+                elapsed >= Duration::from_millis(150),
+                "shutdown must wait for the stalled writer up to the deadline, got {elapsed:?}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "shutdown must remain bounded, got {elapsed:?}"
+            );
+            assert_eq!(std::fs::read(&good_path).unwrap(), b"ok");
+
+            let logs = complete_log_capture::snapshot();
+            let failure_marker = format!("ino={} during shutdown", bad_ino);
+            let failure_idx = logs[logs_before..]
+                .iter()
+                .position(|line| {
+                    line.contains("WARN")
+                        && line.contains(&failure_marker)
+                        && line.contains("injected complete failure")
+                })
+                .map(|idx| idx + logs_before)
+                .expect("the completed writer failure must be logged immediately");
+            let pending_marker = format!("unfinished inos=[{stuck_ino}]");
+            let pending_idx = logs[logs_before..]
+                .iter()
+                .position(|line| line.contains("WARN") && line.contains(&pending_marker))
+                .map(|idx| idx + logs_before)
+                .expect("the deadline must list the unfinished writer");
+            assert!(
+                failure_idx < pending_idx,
+                "the completed failure must be logged before the deadline: {:?}",
+                logs[logs_before..].to_vec()
+            );
+
+            std::fs::remove_dir_all(dir).unwrap();
         });
     }
 

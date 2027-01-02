@@ -50,6 +50,14 @@ struct QueuedWriteTask {
     queue_guard: Option<ActiveGuard>,
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TestCompleteBehavior {
+    Normal,
+    Fail,
+    Stuck,
+}
+
 pub struct FuseWriter {
     path: Path,
     sender: AsyncSender<QueuedWriteTask>,
@@ -68,6 +76,8 @@ pub struct FuseWriter {
     /// continuous concurrent writers).
     enqueue_gate: tokio::sync::Mutex<()>,
     metrics_enabled: bool,
+    #[cfg(test)]
+    test_complete_behavior: std::sync::Mutex<TestCompleteBehavior>,
 }
 
 #[inline]
@@ -121,7 +131,14 @@ impl FuseWriter {
             write_ver,
             enqueue_gate: tokio::sync::Mutex::new(()),
             metrics_enabled,
+            #[cfg(test)]
+            test_complete_behavior: std::sync::Mutex::new(TestCompleteBehavior::Normal),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_complete_behavior(&self, behavior: TestCompleteBehavior) {
+        *self.test_complete_behavior.lock().unwrap() = behavior;
     }
 
     pub fn write_ver(&self) -> u64 {
@@ -230,6 +247,19 @@ impl FuseWriter {
         reply: Option<FuseResponse>,
         set_attr_opts: Option<SetAttrOpts>,
     ) -> FsResult<()> {
+        #[cfg(test)]
+        {
+            let behavior = *self.test_complete_behavior.lock().unwrap();
+            match behavior {
+                TestCompleteBehavior::Normal => {}
+                TestCompleteBehavior::Fail => {
+                    return Err(FsError::common("injected complete failure"));
+                }
+                TestCompleteBehavior::Stuck => {
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
         let fun = async {
             let (rx, tx) = CallChannel::channel();
             self.send_queued_task(WriteTask::Complete(rx, reply, set_attr_opts))
@@ -556,6 +586,7 @@ mod tests {
             write_ver,
             enqueue_gate: tokio::sync::Mutex::new(()),
             metrics_enabled,
+            test_complete_behavior: std::sync::Mutex::new(super::TestCompleteBehavior::Normal),
         }
     }
 
