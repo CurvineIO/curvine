@@ -51,6 +51,49 @@ func cleanupReadinessProcess(proc *FuseProcess, logPath string) {
 	}
 }
 
+func TestLaunchFuseProcessDebugSwitch(t *testing.T) {
+	useFakeFuseBinary(t)
+	for _, tc := range []struct {
+		name  string
+		env   string
+		param string
+		want  int
+	}{
+		{"both enabled", "true", "true", 1},
+		{"numeric env and parameter", "1", "true", 1},
+		{"environment only", "1", "", 1},
+		{"parameter only", "", "true", 1},
+		{"false leaves environment enabled", "true", "false", 1},
+		{"neither enabled", "", "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("FUSE_DEBUG_ENABLED", tc.env)
+			req, logPath := launchReadinessRequest(t, fmt.Sprintf("debug-%d", time.Now().UnixNano()))
+			if tc.param != "" {
+				req.FuseParams = map[string]string{"debug": tc.param}
+			}
+			fm := &FuseManager{
+				processAliveFn:     func(int) bool { return true },
+				verifyMountPointFn: func(string) error { return nil },
+			}
+			proc, err := fm.launchFuseProcess(context.Background(), req)
+			defer cleanupReadinessProcess(proc, logPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := 0
+			for _, arg := range proc.Cmd.Args[1:] {
+				if arg == "-d" || arg == "--debug" {
+					got++
+				}
+			}
+			if got != tc.want {
+				t.Fatalf("got %d debug switches, want %d in %q", got, tc.want, proc.Cmd.Args)
+			}
+		})
+	}
+}
+
 func TestLaunchFuseProcessReturnsWhenMountIsAlreadyReady(t *testing.T) {
 	useFakeFuseBinary(t)
 	req, logPath := launchReadinessRequest(t, fmt.Sprintf("ready-fast-%d", time.Now().UnixNano()))
