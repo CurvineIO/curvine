@@ -111,9 +111,17 @@ impl ByteUnit {
             }
         };
 
+        // u64::MAX rounds up to 2^64 in IEEE-754 f64, so require strict < 2^64.
+        const MAX_U64_EXCLUSIVE_F64: f64 = 18_446_744_073_709_551_616.0;
         match size.parse::<f64>() {
-            Ok(n) => Ok(ByteUnit((n * unit as f64) as u64)),
-            Err(_) => err_box!("invalid size string: {}", size_str),
+            Ok(n) if n.is_finite() && !n.is_sign_negative() => {
+                let scaled = n * unit as f64;
+                if !scaled.is_finite() || scaled < 0.0 || scaled >= MAX_U64_EXCLUSIVE_F64 {
+                    return err_box!("invalid size string: {}", size_str);
+                }
+                Ok(ByteUnit(scaled as u64))
+            }
+            _ => err_box!("invalid size string: {}", size_str),
         }
     }
 
@@ -250,6 +258,29 @@ mod tests {
         assert_eq!(ByteUnit::from_str("0").unwrap().as_byte(), 0);
         assert_eq!(ByteUnit::from_str("1.5KB").unwrap().as_byte(), 1536);
         assert_eq!(ByteUnit::from_str("5e-1KB").unwrap().as_byte(), 512);
+    }
+
+    #[test]
+    fn rejects_overflowing_and_non_finite_sizes() {
+        for input in [
+            "16384PB",
+            "1e309GB",
+            "1e20",
+            "1e20B",
+            "18446744073709551616B",
+        ] {
+            assert!(
+                ByteUnit::from_str(input).is_err(),
+                "expected overflow error for {input}"
+            );
+        }
+
+        assert_eq!(
+            ByteUnit::from_str("18446744073709551615B")
+                .unwrap()
+                .as_byte(),
+            u64::MAX
+        );
     }
 
     #[test]
